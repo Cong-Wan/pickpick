@@ -1,0 +1,354 @@
+<!--
+version: 1.0
+author: wilbur
+decription: lumix261220 照片集的相似分组结果查看页，直接引用原片路径
+-->
+
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>pickpick 相似分组结果 · lumix261220</title>
+<style>
+  :root {
+    color-scheme: light;
+    --bg: #f5f5f7;
+    --card: #ffffff;
+    --text: #1d1d1f;
+    --muted: #6e6e73;
+    --line: #e5e5ea;
+    --accent: #0a84ff;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    font: 14px/1.5 -apple-system, "PingFang SC", "Helvetica Neue", Arial, sans-serif;
+    background: var(--bg);
+    color: var(--text);
+  }
+  header { padding: 24px 28px 6px; }
+  h1 { font-size: 20px; margin: 0 0 4px; }
+  h2 { font-size: 16px; margin: 22px 0 10px; }
+  .sub { color: var(--muted); margin: 0; }
+  .stats { display: flex; flex-wrap: wrap; gap: 10px; padding: 14px 28px 4px; }
+  .stat {
+    background: var(--card);
+    border: 1px solid var(--line);
+    border-radius: 10px;
+    padding: 10px 14px;
+    min-width: 108px;
+  }
+  .stat b { display: block; font-size: 20px; font-variant-numeric: tabular-nums; }
+  .stat span { color: var(--muted); font-size: 12px; }
+  main { padding: 0 28px 260px; }
+  .group, details {
+    background: var(--card);
+    border: 1px solid var(--line);
+    border-radius: 12px;
+    padding: 12px 14px;
+    margin-bottom: 10px;
+  }
+  #similar { display: grid; grid-template-columns: repeat(auto-fill, minmax(392px, 1fr)); gap: 10px; }
+  #similar .group { margin-bottom: 0; }
+  .groupHead { display: flex; align-items: baseline; gap: 10px; margin-bottom: 8px; }
+  .groupHead h3 { font-size: 14px; margin: 0; }
+  .groupHead .meta { color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
+  .row { display: flex; flex-wrap: wrap; gap: 10px; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(172px, 1fr)); gap: 10px; }
+  .thumb {
+    margin: 0;
+    width: 172px;
+    padding: 2px;
+    position: relative;
+    cursor: pointer;
+    border: 2px solid transparent;
+    border-radius: 8px;
+  }
+  .thumb img {
+    display: block;
+    width: 164px;
+    height: 220px;
+    object-fit: contain;
+    background: #1c1c1e;
+    border-radius: 6px;
+  }
+  .thumb figcaption {
+    font-size: 12px;
+    color: var(--muted);
+    text-align: center;
+    padding-top: 3px;
+    font-variant-numeric: tabular-nums;
+  }
+  .thumb.selected { border-color: var(--accent); }
+  .thumb .tag {
+    position: absolute;
+    top: 6px;
+    left: 6px;
+    background: rgba(0, 0, 0, 0.62);
+    color: #fff;
+    font-size: 11px;
+    padding: 1px 6px;
+    border-radius: 4px;
+  }
+  summary { cursor: pointer; font-weight: 600; }
+  table { border-collapse: collapse; width: 100%; margin-top: 10px; font-variant-numeric: tabular-nums; }
+  th, td { text-align: left; padding: 4px 8px; border-bottom: 1px solid var(--line); }
+  th { color: var(--muted); font-weight: 500; font-size: 12px; }
+  tbody tr { cursor: pointer; }
+  tbody tr:hover { background: #f0f4ff; }
+  #tray {
+    position: fixed;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    display: none;
+    padding: 10px 20px 14px;
+    background: rgba(255, 255, 255, 0.96);
+    border-top: 1px solid var(--line);
+    backdrop-filter: blur(8px);
+  }
+  #tray.open { display: block; }
+  .stage { display: flex; gap: 12px; justify-content: center; }
+  .stage img { height: 38vh; max-width: 48vw; object-fit: contain; background: #1c1c1e; border-radius: 6px; }
+  .info { text-align: center; margin-top: 8px; font-variant-numeric: tabular-nums; }
+  button {
+    font: inherit;
+    border: 1px solid var(--line);
+    background: var(--card);
+    border-radius: 8px;
+    padding: 3px 12px;
+    margin-left: 10px;
+    cursor: pointer;
+  }
+</style>
+</head>
+<body>
+<header>
+  <h1>pickpick 相似分组结果 · lumix261220</h1>
+  <p class="sub">拍摄日 2026-12-20 · 算法版本 1.0.0 · 配置指纹 aed239a0c61618e1 · 缩略图直接引用原片路径，点击两张照片可在底部并排对比，按 Esc 清空</p>
+</header>
+
+<section class="stats">
+  <div class="stat"><b>136</b><span>逻辑照片</span></div>
+  <div class="stat"><b>9180</b><span>照片对</span></div>
+  <div class="stat"><b>27</b><span>相似组</span></div>
+  <div class="stat"><b>65</b><span>相似组内照片</span></div>
+  <div class="stat"><b>71</b><span>正常组照片</span></div>
+  <div class="stat"><b>98</b><span>similar 照片对</span></div>
+  <div class="stat"><b>465</b><span>different 照片对</span></div>
+  <div class="stat"><b>8617</b><span>uncertain 照片对</span></div>
+  <div class="stat"><b>45.7 秒</b><span>全量分析耗时</span></div>
+</section>
+
+<main>
+  <h2>相似组</h2>
+  <div id="similar"></div>
+
+  <h2>正常组</h2>
+  <div id="normal" class="grid"></div>
+
+  <h2>照片对明细</h2>
+  <details>
+    <summary>判为 similar 的 98 个照片对（点击一行在底部对比）</summary>
+    <table>
+      <thead><tr><th>照片对</th><th>综合分</th><th>分组结果</th></tr></thead>
+      <tbody id="pairs"></tbody>
+    </table>
+  </details>
+</main>
+
+<div id="tray"></div>
+
+<script>
+const photoDir = "file:///Users/wilbur/project/lumix261220/";
+
+const timesText = `P1004658:18:40:42 P1004659:18:41:05 P1004660:18:41:07 P1004661:18:41:08 P1004662:18:42:03 P1004663:18:42:23 P1004664:18:42:26 P1004665:18:42:29 P1004666:18:42:33 P1004667:18:42:58 P1004668:18:42:59 P1004669:18:43:07 P1004670:18:43:19 P1004671:18:44:16 P1004672:18:44:36 P1004673:18:44:58 P1004674:18:45:09 P1004675:18:45:22 P1004677:18:46:09 P1004678:18:46:37 P1004679:18:46:40 P1004681:18:49:41 P1004682:18:49:58 P1004683:18:50:22 P1004684:18:50:24 P1004685:18:50:33 P1004686:18:50:35 P1004687:18:50:38 P1004688:18:50:41 P1004689:18:50:43 P1004690:18:50:52 P1004691:18:50:52 P1004692:18:50:54 P1004693:18:50:54 P1004694:18:50:55 P1004695:18:50:57 P1004696:18:50:58 P1004697:18:51:00 P1004698:18:51:02 P1004699:18:51:05 P1004708:18:52:23 P1004709:18:52:39 P1004710:18:52:52 P1004711:18:52:53 P1004712:18:53:02 P1004713:18:53:06 P1004714:18:53:31 P1004715:18:53:38 P1004716:18:53:43 P1004717:18:53:47 P1004718:18:53:56 P1004719:18:54:02 P1004720:18:54:03 P1004721:18:54:15 P1004722:18:54:26 P1004723:18:54:31 P1004724:18:54:40 P1004725:18:54:44 P1004726:18:54:47 P1004727:18:54:49 P1004728:18:54:50 P1004729:18:54:51 P1004730:18:54:52 P1004731:18:54:54 P1004732:18:54:56 P1004733:18:56:06 P1004734:18:56:25 P1004735:18:56:30 P1004736:18:56:32 P1004737:18:56:33 P1004738:18:56:37 P1004739:18:56:39 P1004740:18:56:42 P1004741:18:56:47 P1004742:18:56:49 P1004743:18:56:52 P1004744:18:56:53 P1004745:18:56:57 P1004746:18:57:00 P1004747:18:57:04 P1004748:18:57:07 P1004749:18:57:33 P1004750:18:57:34 P1004751:18:57:39 P1004752:18:57:42 P1004753:18:58:29 P1004754:18:58:32 P1004755:18:58:35 P1004756:18:58:36 P1004757:18:58:38 P1004758:18:58:40 P1004759:18:58:41 P1004760:18:58:44 P1004761:18:58:46 P1004762:19:00:21 P1004763:19:00:50 P1004764:19:00:53 P1004765:19:00:58 P1004766:19:01:30 P1004767:19:01:35 P1004768:19:01:40 P1004769:19:01:52 P1004770:19:01:53 P1004771:19:02:05 P1004772:19:02:12 P1004773:19:02:18 P1004785:19:09:08 P1004786:19:09:20 P1004787:19:09:34 P1004788:19:10:00 P1004789:19:10:08 P1004790:19:10:16 P1004791:19:10:37 P1004792:19:10:42 P1004793:19:10:52 P1004794:19:10:56 P1004795:19:11:01 P1004796:19:11:27 P1004797:19:11:37 P1004798:19:12:11 P1004799:19:12:20 P1004800:19:12:40 P1004801:19:14:11 P1004802:19:14:31 P1004803:19:14:50 P1004804:19:15:11 P1004805:19:15:34 P1004806:19:16:01 P1004807:19:16:11 P1004808:19:16:12 P1004809:19:16:19 P1004810:19:16:24 P1004811:19:16:28 P1004812:19:16:34 P1004813:19:16:36 P1004814:19:19:03`;
+
+// 每行：组 ID | 组内最低综合分 | 最低分照片对 | 成员（按拍摄时间）
+const groupsText = `g39a99ac714a2e0b7|0.916|4660-4661|P1004660 P1004661
+g6ae288d4b89f1eed|0.799|4674-4675|P1004674 P1004675
+g880570f1bc4c1ced|0.906|4692-4693|P1004692 P1004693
+g837ea1e6ac1c43cf|0.977|4710-4711|P1004710 P1004711
+gef9f74bf60f026b3|0.816|4712-4713|P1004712 P1004713
+g34afc27f6b9104b3|0.992|4716-4717|P1004716 P1004717
+gd229d600f8075169|0.882|4724-4725|P1004724 P1004725
+gbbf0af26d7083372|0.808|4727-4729|P1004726 P1004727 P1004728 P1004729
+g0b823abcb0e28fd3|0.852|4733-4734|P1004733 P1004734
+g662614da5639bfd3|0.944|4736-4737|P1004736 P1004737
+g4ba9f9180d6530ef|0.986|4738-4739|P1004738 P1004739
+ge3517ae337c48291|0.876|4741-4742|P1004741 P1004742
+g7730280a82efc62d|1.000|4743-4744|P1004743 P1004744
+g0c30bb9de9d0339d|0.865|4747-4748|P1004747 P1004748
+g97702c0d3b5f726a|1.000|4749-4750|P1004749 P1004750
+g7acd596bd4935767|0.849|4751-4752|P1004751 P1004752
+gce976b75af363f43|0.955|4753-4754|P1004753 P1004754
+g277695f6af06cb07|0.898|4756-4761|P1004755 P1004756 P1004757 P1004758 P1004759 P1004760 P1004761
+ga5af542068ec4ece|0.891|4763-4765|P1004763 P1004764 P1004765
+g3f5beb3be4396ad1|0.918|4767-4768|P1004767 P1004768
+g59ef86fe2d21b216|1.000|4769-4770|P1004769 P1004770
+gef5b5e5abca4c25f|0.926|4771-4772|P1004771 P1004772
+g79a1a0dc56149fa9|0.823|4785-4786|P1004785 P1004786
+g8f11cedeb7b7cf7f|0.821|4791-4792|P1004791 P1004792
+g2892365d11c74f23|0.830|4796-4797|P1004796 P1004797
+g05d53c139ff0b093|1.000|4807-4808|P1004807 P1004808
+gf1e49a514b57222c|0.834|4809-4813|P1004809 P1004810 P1004811 P1004812 P1004813`;
+
+const normalText = `P1004658 P1004659 P1004662 P1004663 P1004664 P1004665 P1004666 P1004667 P1004668 P1004669 P1004670 P1004671 P1004672 P1004673 P1004677 P1004678 P1004679 P1004681 P1004682 P1004683 P1004684 P1004685 P1004686 P1004687 P1004688 P1004689 P1004690 P1004691 P1004694 P1004695 P1004696 P1004697 P1004698 P1004699 P1004708 P1004709 P1004714 P1004715 P1004718 P1004719 P1004720 P1004721 P1004722 P1004723 P1004730 P1004731 P1004732 P1004735 P1004740 P1004745 P1004746 P1004762 P1004766 P1004773 P1004787 P1004788 P1004789 P1004790 P1004793 P1004794 P1004795 P1004798 P1004799 P1004800 P1004801 P1004802 P1004803 P1004804 P1004805 P1004806 P1004814`;
+
+// 判为 similar 的照片对：末四位-末四位:综合分
+const pairsText = `4660-4661:0.916 4674-4675:0.799 4692-4693:0.906 4710-4711:0.977 4712-4713:0.816 4716-4717:0.992 4722-4728:0.774 4723-4724:0.788 4723-4726:0.818 4723-4727:0.795 4723-4728:0.763 4724-4725:0.882 4724-4726:0.777 4724-4727:0.751 4726-4727:1.000 4726-4728:0.868 4726-4729:0.816 4726-4731:0.824 4727-4728:0.927 4727-4729:0.808 4727-4731:0.797 4728-4729:0.897 4728-4730:0.830 4728-4731:0.860 4733-4734:0.852 4734-4735:0.763 4736-4737:0.944 4738-4739:0.986 4741-4742:0.876 4743-4744:1.000 4747-4748:0.865 4749-4750:1.000 4751-4752:0.849 4752-4754:0.751 4752-4755:0.772 4752-4756:0.761 4752-4757:0.775 4752-4758:0.781 4752-4759:0.790 4752-4760:0.799 4752-4761:0.751 4753-4754:0.955 4753-4755:0.862 4753-4756:0.877 4753-4757:0.803 4753-4758:0.837 4753-4759:0.828 4753-4760:0.821 4754-4755:0.917 4754-4756:0.959 4754-4757:0.886 4754-4758:0.895 4754-4759:0.884 4754-4760:0.873 4754-4761:0.799 4755-4756:1.000 4755-4757:0.954 4755-4758:0.926 4755-4759:0.965 4755-4760:0.944 4755-4761:0.908 4756-4757:0.983 4756-4758:0.953 4756-4759:0.965 4756-4760:0.956 4756-4761:0.898 4757-4758:1.000 4757-4759:1.000 4757-4760:1.000 4757-4761:0.912 4758-4759:0.985 4758-4760:0.998 4758-4761:0.915 4759-4760:1.000 4759-4761:0.931 4760-4761:0.916 4763-4764:0.966 4763-4765:0.891 4764-4765:0.935 4767-4768:0.918 4768-4769:0.888 4768-4770:0.879 4769-4770:1.000 4771-4772:0.926 4785-4786:0.823 4791-4792:0.821 4796-4797:0.830 4807-4808:1.000 4809-4810:0.926 4809-4811:0.883 4809-4812:0.942 4809-4813:0.834 4810-4811:0.970 4810-4812:0.919 4810-4813:0.892 4811-4812:0.899 4811-4813:0.915 4812-4813:0.990`;
+
+const times = new Map();
+for (const item of timesText.split(/\s+/)) {
+  const cut = item.indexOf(":");
+  times.set(item.slice(0, cut), item.slice(cut + 1));
+}
+
+const groups = groupsText.split("\n").map((line) => {
+  const [id, min, low, members] = line.split("|");
+  return { id, min: Number(min), low: low.split("-").map((d) => "P100" + d), members: members.split(" ") };
+});
+
+const groupOf = new Map();
+groups.forEach((group, index) => group.members.forEach((photoId) => groupOf.set(photoId, index)));
+
+const pairs = new Map();
+for (const item of pairsText.split(/\s+/)) {
+  const [pair, score] = item.split(":");
+  const [first, second] = pair.split("-").map((d) => "P100" + d);
+  pairs.set(first + "|" + second, Number(score));
+}
+
+const pairKey = (first, second) => (first < second ? first + "|" + second : second + "|" + first);
+const shortId = (photoId) => photoId.slice(-4);
+const sameGroup = (first, second) => groupOf.has(first) && groupOf.get(first) === groupOf.get(second);
+
+const tray = document.getElementById("tray");
+let selected = [];
+
+function createThumb(photoId, isLowPair) {
+  const figure = document.createElement("figure");
+  figure.className = "thumb";
+  figure.dataset.id = photoId;
+  const image = document.createElement("img");
+  image.loading = "lazy";
+  image.decoding = "async";
+  image.alt = photoId;
+  image.src = photoDir + photoId + ".JPG";
+  const caption = document.createElement("figcaption");
+  caption.textContent = shortId(photoId) + " · " + (times.get(photoId) || "");
+  figure.append(image, caption);
+  if (isLowPair) {
+    const tag = document.createElement("span");
+    tag.className = "tag";
+    tag.textContent = "最低分对";
+    figure.append(tag);
+  }
+  figure.addEventListener("click", () => toggleSelect(photoId));
+  return figure;
+}
+
+function renderGroups() {
+  const container = document.getElementById("similar");
+  groups.forEach((group, index) => {
+    const card = document.createElement("section");
+    card.className = "group";
+    const head = document.createElement("div");
+    head.className = "groupHead";
+    const title = document.createElement("h3");
+    title.textContent = "相似组 " + (index + 1) + " · " + group.members.length + " 张";
+    const meta = document.createElement("span");
+    meta.className = "meta";
+    meta.textContent = "最低分 " + group.min.toFixed(3) + "（" + shortId(group.low[0]) + " ↔ " + shortId(group.low[1]) + "） · " + group.id;
+    head.append(title, meta);
+    const row = document.createElement("div");
+    row.className = "row";
+    group.members.forEach((photoId) => row.append(createThumb(photoId, group.members.length > 2 && group.low.includes(photoId))));
+    card.append(head, row);
+    container.append(card);
+  });
+}
+
+function renderNormal() {
+  const container = document.getElementById("normal");
+  normalText.split(/\s+/).forEach((photoId) => container.append(createThumb(photoId, false)));
+}
+
+function renderPairs() {
+  const body = document.getElementById("pairs");
+  const rows = [...pairs.entries()].sort((left, right) => right[1] - left[1]);
+  rows.forEach(([key, score]) => {
+    const [first, second] = key.split("|");
+    const row = document.createElement("tr");
+    [shortId(first) + " ↔ " + shortId(second), score.toFixed(3), sameGroup(first, second) ? "同一相似组" : "未成组"].forEach((text) => {
+      const cell = document.createElement("td");
+      cell.textContent = text;
+      row.append(cell);
+    });
+    row.addEventListener("click", () => setSelection([first, second]));
+    body.append(row);
+  });
+}
+
+function setSelection(photoIds) {
+  selected = photoIds.slice(0, 2);
+  document.querySelectorAll(".thumb.selected").forEach((node) => node.classList.remove("selected"));
+  selected.forEach((photoId) => {
+    const node = document.querySelector('.thumb[data-id="' + photoId + '"]');
+    if (node) {
+      node.classList.add("selected");
+    }
+  });
+  renderTray();
+}
+
+function toggleSelect(photoId) {
+  const next = selected.includes(photoId) ? selected.filter((id) => id !== photoId) : [...selected, photoId].slice(-2);
+  setSelection(next);
+}
+
+function renderTray() {
+  tray.replaceChildren();
+  tray.classList.toggle("open", selected.length > 0);
+  if (selected.length === 0) {
+    return;
+  }
+  const stage = document.createElement("div");
+  stage.className = "stage";
+  selected.forEach((photoId) => {
+    const image = document.createElement("img");
+    image.alt = photoId;
+    image.src = photoDir + photoId + ".JPG";
+    stage.append(image);
+  });
+  const info = document.createElement("div");
+  info.className = "info";
+  if (selected.length === 1) {
+    info.textContent = shortId(selected[0]) + " · " + (times.get(selected[0]) || "") + " · 再选一张进行对比";
+  } else {
+    const [first, second] = selected;
+    const score = pairs.get(pairKey(first, second));
+    const scoreText = score === undefined ? "未判为 similar" : "综合分 " + score.toFixed(3);
+    const groupText = sameGroup(first, second) ? "同一相似组" : "不在同一相似组";
+    info.textContent = shortId(first) + " ↔ " + shortId(second) + " · " + scoreText + " · " + groupText;
+  }
+  const clear = document.createElement("button");
+  clear.textContent = "清空";
+  clear.addEventListener("click", () => setSelection([]));
+  info.append(clear);
+  tray.append(stage, info);
+}
+
+document.addEventListener("keydown", (event) => {
+  if (event.key === "Escape") {
+    setSelection([]);
+  }
+});
+
+renderGroups();
+renderNormal();
+renderPairs();
+</script>
+</body>
+</html>

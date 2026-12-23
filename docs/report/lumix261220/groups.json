@@ -1,0 +1,43 @@
+{
+  "algorithmVersion": "1.0.0",
+  "featureFingerprint": "c156268f2bd0f2be",
+  "evidenceFingerprint": "ae1a412120842a95",
+  "configFingerprint": "aed239a0c61618e1",
+  "days": [
+    {
+      "dayKey": "2026-12-20",
+      "timeFallbackCount": 0,
+      "normalMembers": ["P1004658", "P1004659", "P1004662", "P1004663", "P1004664", "P1004665", "P1004666", "P1004667", "P1004668", "P1004669", "P1004670", "P1004671", "P1004672", "P1004673", "P1004677", "P1004678", "P1004679", "P1004681", "P1004682", "P1004683", "P1004684", "P1004685", "P1004686", "P1004687", "P1004688", "P1004689", "P1004690", "P1004691", "P1004694", "P1004695", "P1004696", "P1004697", "P1004698", "P1004699", "P1004708", "P1004709", "P1004714", "P1004715", "P1004718", "P1004719", "P1004720", "P1004721", "P1004722", "P1004723", "P1004730", "P1004731", "P1004732", "P1004735", "P1004740", "P1004745", "P1004746", "P1004762", "P1004766", "P1004773", "P1004787", "P1004788", "P1004789", "P1004790", "P1004793", "P1004794", "P1004795", "P1004798", "P1004799", "P1004800", "P1004801", "P1004802", "P1004803", "P1004804", "P1004805", "P1004806", "P1004814"],
+      "similarGroups": [
+        {"groupId": "g39a99ac714a2e0b7", "members": ["P1004660", "P1004661"], "minPairScore": 0.9155844646, "minPairFirst": "P1004660", "minPairSecond": "P1004661"},
+        {"groupId": "g6ae288d4b89f1eed", "members": ["P1004674", "P1004675"], "minPairScore": 0.7993169251, "minPairFirst": "P1004674", "minPairSecond": "P1004675"},
+        {"groupId": "g880570f1bc4c1ced", "members": ["P1004692", "P1004693"], "minPairScore": 0.9061543559, "minPairFirst": "P1004692", "minPairSecond": "P1004693"},
+        {"groupId": "g837ea1e6ac1c43cf", "members": ["P1004710", "P1004711"], "minPairScore": 0.977228799, "minPairFirst": "P1004710", "minPairSecond": "P1004711"},
+        {"groupId": "gef9f74bf60f026b3", "members": ["P1004712", "P1004713"], "minPairScore": 0.8159970758, "minPairFirst": "P1004712", "minPairSecond": "P1004713"},
+        {"groupId": "g34afc27f6b9104b3", "members": ["P1004716", "P1004717"], "minPairScore": 0.9923649165, "minPairFirst": "P1004716", "minPairSecond": "P1004717"},
+        {"groupId": "gd229d600f8075169", "members": ["P1004724", "P1004725"], "minPairScore": 0.8822833726, "minPairFirst": "P1004724", "minPairSecond": "P1004725"},
+        {"groupId": "gbbf0af26d7083372", "members": ["P1004726", "P1004727", "P1004728", "P1004729"], "minPairScore": 0.8078897764, "minPairFirst": "P1004727", "minPairSecond": "P1004729"},
+        {"groupId": "g0b823abcb0e28fd3", "members": ["P1004733", "P1004734"], "minPairScore": 0.852014444, "minPairFirst": "P1004733", "minPairSecond": "P1004734"},
+        {"groupId": "g662614da5639bfd3", "members": ["P1004736", "P1004737"], "minPairScore": 0.9441107271, "minPairFirst": "P1004736", "minPairSecond": "P1004737"},
+        {"groupId": "g4ba9f9180d6530ef", "members": ["P1004738", "P1004739"], "minPairScore": 0.986145381, "minPairFirst": "P1004738", "minPairSecond": "P1004739"},
+        {"groupId": "ge3517ae337c48291", "members": ["P1004741", "P1004742"], "minPairScore": 0.8756488511, "minPairFirst": "P1004741", "minPairSecond": "P1004742"},
+        {"groupId": "g7730280a82efc62d", "members": ["P1004743", "P1004744"], "minPairScore": 1, "minPairFirst": "P1004743", "minPairSecond": "P1004744"},
+        {"groupId": "g0c30bb9de9d0339d", "members": ["P1004747", "P1004748"], "minPairScore": 0.8647005552, "minPairFirst": "P1004747", "minPairSecond": "P1004748"},
+        {"groupId": "g97702c0d3b5f726a", "members": ["P1004749", "P1004750"], "minPairScore": 1, "minPairFirst": "P1004749", "minPairSecond": "P1004750"},
+        {"groupId": "g7acd596bd4935767", "members": ["P1004751", "P1004752"], "minPairScore": 0.8490226921, "minPairFirst": "P1004751", "minPairSecond": "P1004752"},
+        {"groupId": "gce976b75af363f43", "members": ["P1004753", "P1004754"], "minPairScore": 0.9550944618, "minPairFirst": "P1004753", "minPairSecond": "P1004754"},
+        {"groupId": "g277695f6af06cb07", "members": ["P1004755", "P1004756", "P1004757", "P1004758", "P1004759", "P1004760", "P1004761"], "minPairScore": 0.8979785369, "minPairFirst": "P1004756", "minPairSecond": "P1004761"},
+        {"groupId": "ga5af542068ec4ece", "members": ["P1004763", "P1004764", "P1004765"], "minPairScore": 0.8911720574, "minPairFirst": "P1004763", "minPairSecond": "P1004765"},
+        {"groupId": "g3f5beb3be4396ad1", "members": ["P1004767", "P1004768"], "minPairScore": 0.9183032796, "minPairFirst": "P1004767", "minPairSecond": "P1004768"},
+        {"groupId": "g59ef86fe2d21b216", "members": ["P1004769", "P1004770"], "minPairScore": 1, "minPairFirst": "P1004769", "minPairSecond": "P1004770"},
+        {"groupId": "gef5b5e5abca4c25f", "members": ["P1004771", "P1004772"], "minPairScore": 0.9260399417, "minPairFirst": "P1004771", "minPairSecond": "P1004772"},
+        {"groupId": "g79a1a0dc56149fa9", "members": ["P1004785", "P1004786"], "minPairScore": 0.8234569732, "minPairFirst": "P1004785", "minPairSecond": "P1004786"},
+        {"groupId": "g8f11cedeb7b7cf7f", "members": ["P1004791", "P1004792"], "minPairScore": 0.8212257355, "minPairFirst": "P1004791", "minPairSecond": "P1004792"},
+        {"groupId": "g2892365d11c74f23", "members": ["P1004796", "P1004797"], "minPairScore": 0.8300836991, "minPairFirst": "P1004796", "minPairSecond": "P1004797"},
+        {"groupId": "g05d53c139ff0b093", "members": ["P1004807", "P1004808"], "minPairScore": 1, "minPairFirst": "P1004807", "minPairSecond": "P1004808"},
+        {"groupId": "gf1e49a514b57222c", "members": ["P1004809", "P1004810", "P1004811", "P1004812", "P1004813"], "minPairScore": 0.8343209127, "minPairFirst": "P1004809", "minPairSecond": "P1004813"}
+      ],
+      "failures": []
+    }
+  ]
+}
