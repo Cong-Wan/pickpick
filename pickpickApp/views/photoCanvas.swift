@@ -1,6 +1,6 @@
-// version: 1.2
+// version: 1.3
 // author: wilbur
-// decription: 照片画布、RGB 颜色曲线小框、画布工具条与双击、拖动输入
+// decription: 照片画布、画布左上角 RGB 颜色曲线小框、画布工具条与双击、拖动输入
 
 import AppKit
 import SwiftUI
@@ -38,8 +38,6 @@ struct photoCanvas: View {
         GeometryReader { proxy in
             let kept = shown.flatMap { key.keeps($0.0) ? $0.1 : nil }
             let currentHistogram = histogram.flatMap { key.keeps($0.key) ? $0.value : nil }
-            let histogramOrigin = histogramPlacement(canvas: proxy.size, pixels: kept?.pixels, rotation: rotation,
-                                                     zoom: state.viewer.zoom, pan: state.viewer.pan)
             canvasSurface(store: store, photoId: photoId, pixels: kept?.pixels, rotation: rotation,
                           zoom: state.viewer.zoom, pan: state.viewer.pan)
                 .frame(width: proxy.size.width, height: proxy.size.height)
@@ -47,7 +45,8 @@ struct photoCanvas: View {
                 .overlay(alignment: .topLeading) {
                     if let currentHistogram {
                         rgbHistogramBox(histogram: currentHistogram)
-                            .offset(x: histogramOrigin.x, y: histogramOrigin.y)
+                            .padding(.top, histogramCanvasMargin)
+                            .padding(.leading, histogramCanvasMargin)
                             .allowsHitTesting(false)
                     }
                 }
@@ -255,22 +254,7 @@ struct canvasPlacement {
     }
 }
 
-func histogramPlacement(canvas: CGSize, pixels: CGImage?, rotation: Int, zoom: Double, pan: CGSize) -> CGPoint {
-    let margin: CGFloat = 12
-    let box = rgbHistogramBoxSize
-    let maxX = max(margin, canvas.width - box.width - margin)
-    let maxY = max(margin, canvas.height - box.height - margin)
-    guard let pixels else { return CGPoint(x: margin, y: margin) }
-    let placement = canvasPlacement(canvas: canvas, pixels: pixels, rotation: rotation, zoom: zoom, pan: pan)
-    guard placement.scale > 0 else { return CGPoint(x: margin, y: margin) }
-    let turned = rotation % 180 != 0
-    let width = CGFloat(turned ? pixels.height : pixels.width) * placement.scale
-    let height = CGFloat(turned ? pixels.width : pixels.height) * placement.scale
-    let left = canvas.width / 2 + placement.offset.width - width / 2
-    let top = canvas.height / 2 + placement.offset.height - height / 2
-    return CGPoint(x: min(maxX, max(margin, left + margin)),
-                   y: min(maxY, max(margin, top + margin)))
-}
+let histogramCanvasMargin: CGFloat = 12
 
 func canvasDraw(_ pixels: CGImage, in context: CGContext, bounds: CGRect, rotation: Int, zoom: Double, pan: CGSize) {
     let placement = canvasPlacement(canvas: bounds.size, pixels: pixels, rotation: rotation, zoom: zoom, pan: pan)

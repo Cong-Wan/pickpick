@@ -1,6 +1,6 @@
-// version: 1.0
+// version: 1.1
 // author: wilbur
-// decription: 放回原处后的图库重新扫描与分组恢复构造
+// decription: 放回原处后的图库重新扫描、分组与拍摄信息恢复构造
 
 import Foundation
 
@@ -70,8 +70,11 @@ enum trashRestoreBuilder {
         var newPhotos: [photoAsset] = []
         var newPhotosById: [String: photoAsset] = [:]
         for scannedPhoto in input.scannedManifest.photos {
-            guard let oldPhoto = oldById[scannedPhoto.id],
-                  sameNames(oldPhoto, scannedPhoto) else { return nil }
+            guard let manifestPhoto = oldById[scannedPhoto.id],
+                  sameNames(manifestPhoto, scannedPhoto) else { return nil }
+            let oldPhoto = input.preDeletePhotosById[scannedPhoto.id].flatMap {
+                sameNames($0, scannedPhoto) ? $0 : nil
+            } ?? manifestPhoto
             var files: [sourceFile] = []
             for file in scannedPhoto.files {
                 var enriched = file

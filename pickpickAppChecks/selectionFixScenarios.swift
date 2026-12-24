@@ -1,6 +1,6 @@
-// version: 1.1
+// version: 1.2
 // author: wilbur
-// decription: 正常组取样、分析状态、待删除清单、放回原处、返回定位与选片列表保留的集成检查
+// decription: 正常组取样、分析状态、待删除清单复原、放回原处、返回定位与选片列表保留的集成检查
 
 import Foundation
 
@@ -156,6 +156,17 @@ enum selectionFixScenarios {
         } else {
             log.fail("第二次打开清单缺少喜欢冲突照片")
         }
+        if let candidateNow = store.state.trash?.manifest.candidates.first(where: { $0.photoId == first }) {
+            store.send(.toggleTrashPhoto(candidateNow.photoId))
+            store.send(.trashClearSelectedMarks)
+            log.expect(store.state.reviews.photo(first).disposition == .pending
+                       && !store.state.reviews.photo(first).liked
+                       && store.state.trash == nil && store.state.dialog == nil
+                       && store.state.notice?.contains("取消") == true,
+                       "待删除清单可在与核对删除同级处取消所选删除标记并恢复为待处理")
+        } else {
+            log.fail("待删除清单缺少可复原的普通候选照片")
+        }
         store.send(.dismissDialog)
         let review = photoReviewState(disposition: .deleted, liked: true, likeRevision: 4, rotation: 90)
         let projected = try projectedSelection(library: library, snapshot: snapshot,
@@ -205,11 +216,17 @@ enum selectionFixScenarios {
             newRevision: restoredRevision)
         switch trashRestoreBuilder.build(restoreInput) {
         case .ready(let restored):
+            let restoredPhoto = restored.photosById[first]
+            let originalPhoto = store.state.photosById[first]
             log.expect(restored.snapshot.manifestRevision == restoredRevision
                        && restored.snapshot.days == snapshot.days
                        && restored.reviews.photo(first).disposition == .pending
                        && restored.remainingPhotos == 2,
                        "放回原处构造恢复原分组并将放回照片恢复待选")
+            log.expect(restoredPhoto?.captured == originalPhoto?.captured
+                       && restoredPhoto?.captured.source != .missing
+                       && restoredPhoto?.files.allSatisfy { $0.pixelWidth > 0 && $0.pixelHeight > 0 } == true,
+                       "放回原处构造保留拍摄时间与原图尺寸属性")
         case .invalid(let message):
             log.fail("放回原处构造失败：\(message)")
         }

@@ -1,6 +1,6 @@
-// version: 1.0
+// version: 1.1
 // author: wilbur
-// decription: 原图角落的 RGB 颜色直方图计算与曲线小框
+// decription: 画布角落的 RGB 颜色直方图计算与曲线小框
 
 import CoreGraphics
 import SwiftUI

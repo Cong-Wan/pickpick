@@ -1,6 +1,6 @@
-// version: 1.2
+// version: 1.4
 // author: wilbur
-// decription: 单窗口状态入口：候选导入、会话切换、分析请求、预览定位与选片操作
+// decription: 单窗口状态入口：候选导入、会话切换、分析请求、预览定位、选片操作与待删除复原
 
 import AppKit
 import Foundation
@@ -91,9 +91,9 @@ final class appStore: appController {
             switch dialog {
             case .trashManifest:
                 switch action {
-                case .toggleTrashPhoto, .toggleTrashGroup, .trashRequestConfirm, .trashClearConflictMark,
-                     .trashReturnToPreview, .dismissDialog, .cancel, .dismissNotice,
-                     .windowClosed, .windowReopened:
+                case .toggleTrashPhoto, .toggleTrashGroup, .trashRequestConfirm, .trashClearDeleteMark,
+                     .trashClearSelectedMarks, .trashClearConflictMark, .trashReturnToPreview,
+                     .dismissDialog, .cancel, .dismissNotice, .windowClosed, .windowReopened:
                     break
                 default: return
                 }
@@ -157,6 +157,8 @@ final class appStore: appController {
         case .trashRequestConfirm: requestTrashConfirm()
         case .trashBackToManifest: backToTrashManifest()
         case .trashConfirmSubmit: submitTrashConfirm()
+        case .trashClearDeleteMark(let id): clearTrashDeleteMark(id)
+        case .trashClearSelectedMarks: clearSelectedTrashMarks()
         case .trashClearConflictMark(let id): clearTrashConflictMark(id)
         case .trashReturnToPreview(let id): returnToPreviewFromTrash(id)
         case .trashDismissResult: dismissTrashResult()
@@ -178,7 +180,6 @@ final class appStore: appController {
               photo.libraryId == library.manifest.libraryId else {
             throw imageServiceError.invalidRequest("请求的照片不属于当前图库")
         }
-        let gateName = selectedName(photo, source: request.source)
         while state.trash?.blocksImageRequests == true {
             try await Task.sleep(for: .milliseconds(30))
         }
@@ -186,7 +187,7 @@ final class appStore: appController {
         guard state.library?.revision == request.revision,
               self.session?.library.revision == request.revision,
               state.photosById[request.photoId] != nil else {
-            throw imageServiceError.invalidated(photoId: request.photoId, relativeName: gateName)
+            throw CancellationError()
         }
         activeImageRequests += 1
         defer { activeImageRequests -= 1 }
@@ -1552,15 +1553,45 @@ final class appStore: appController {
         state.dialog = .trashManifest(context)
     }
 
+    private func clearTrashDeleteMark(_ photoId: String) {
+        guard let trash = state.trash, trash.phase == .manifest,
+              case .trashManifest(let context) = state.dialog,
+              context.manifestId == trash.manifest.id,
+              let candidate = trash.manifest.candidates.first(where: { $0.photoId == photoId }) else { return }
+        clearTrashMark(candidate)
+    }
+
     private func clearTrashConflictMark(_ photoId: String) {
         guard let trash = state.trash, trash.phase == .manifest,
               case .trashManifest(let context) = state.dialog,
               context.manifestId == trash.manifest.id,
               let candidate = trash.manifest.conflicts.first(where: { $0.photoId == photoId }) else { return }
-        guard state.library?.revision == trash.manifest.manifestRevision else { return }
-        reviewEngine.clearDeleteMark(photoId: photoId, book: &state.reviews)
+        clearTrashMark(candidate)
+    }
+
+    private func clearTrashMark(_ candidate: trashCandidate) {
+        guard let trash = state.trash, state.library?.revision == trash.manifest.manifestRevision else { return }
+        guard reviewEngine.clearDeleteMark(photoId: candidate.photoId, book: &state.reviews) else { return }
         buildTrashManifest(dayKey: trash.manifest.dayKey,
-                           notice: "已取消 \(candidate.displayName) 的删除标记，请重新核对清单")
+                           notice: "已取消 \(candidate.displayName) 的删除标记，恢复为待处理")
+    }
+
+    private func clearSelectedTrashMarks() {
+        guard let trash = state.trash, trash.phase == .manifest,
+              case .trashManifest(let context) = state.dialog,
+              context.manifestId == trash.manifest.id,
+              context.operationId == trash.manifest.operationId,
+              state.library?.revision == trash.manifest.manifestRevision else { return }
+        let selected = trash.manifest.candidates.filter { trash.selectedIds.contains($0.photoId) }
+        guard !selected.isEmpty else { return }
+        var cleared = 0
+        for candidate in selected where reviewEngine.clearDeleteMark(photoId: candidate.photoId,
+                                                                     book: &state.reviews) {
+            cleared += 1
+        }
+        guard cleared > 0 else { return }
+        buildTrashManifest(dayKey: trash.manifest.dayKey,
+                           notice: "已取消 \(cleared) 张照片的删除标记，恢复为待处理")
     }
 
     private func returnToPreviewFromTrash(_ photoId: String?) {

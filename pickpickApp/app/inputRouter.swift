@@ -1,4 +1,4 @@
-// version: 1.2
+// version: 1.3
 // author: wilbur
 // decription: 窗口级键盘、触控板手势与鼠标多击序列的统一路由
 
@@ -127,7 +127,8 @@ final class inputRouter {
             case .trashManifest:
                 switch action {
                 case .dismissDialog, .cancel, .dismissNotice, .toggleTrashPhoto, .toggleTrashGroup,
-                     .trashRequestConfirm, .trashClearConflictMark, .trashReturnToPreview:
+                     .trashRequestConfirm, .trashClearDeleteMark, .trashClearSelectedMarks,
+                     .trashClearConflictMark, .trashReturnToPreview:
                     break
                 default: return
                 }

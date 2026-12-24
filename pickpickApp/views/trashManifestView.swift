@@ -1,6 +1,6 @@
-// version: 1.1
+// version: 1.3
 // author: wilbur
-// decription: 当日待删除清单、确认与执行弹窗内容
+// decription: 当日待删除清单、逐张及按所选取消删除标记复原、确认与执行弹窗内容
 
 import SwiftUI
 
@@ -214,46 +214,64 @@ struct trashManifestView: View {
     }
 
     private func candidateRow(_ candidate: trashCandidate, selected: Bool) -> some View {
-        Button {
-            store.send(.toggleTrashPhoto(candidate.photoId))
-        } label: {
-            HStack(alignment: .top, spacing: 12) {
-                Image(systemName: selected ? "checkmark.square.fill" : "square")
-                    .font(.system(size: 17))
-                    .foregroundStyle(selected ? theme.accent : theme.secondary)
-                    .frame(width: 24, height: 24)
-                photoThumbnail(store: store, photoId: candidate.photoId)
-                    .frame(width: 54, height: 54)
-                    .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
-                VStack(alignment: .leading, spacing: 4) {
-                    HStack(spacing: 8) {
-                        Text(candidate.displayName)
-                            .font(.system(size: 13, weight: .medium))
-                            .foregroundStyle(theme.text)
-                            .lineLimit(1)
-                            .truncationMode(.middle)
-                        Text(candidate.isPaired ? "成对 · \(candidate.fileCount) 个文件" : "单文件")
-                            .font(.system(size: 11))
-                            .foregroundStyle(theme.secondary)
-                        if candidate.isResidual {
-                            Text("配对仅剩一个文件，待核对")
-                                .font(.system(size: 11, weight: .medium))
-                                .foregroundStyle(theme.delete)
+        HStack(alignment: .top, spacing: 12) {
+            Button {
+                store.send(.toggleTrashPhoto(candidate.photoId))
+            } label: {
+                HStack(alignment: .top, spacing: 12) {
+                    Image(systemName: selected ? "checkmark.square.fill" : "square")
+                        .font(.system(size: 17))
+                        .foregroundStyle(selected ? theme.accent : theme.secondary)
+                        .frame(width: 24, height: 24)
+                    photoThumbnail(store: store, photoId: candidate.photoId)
+                        .frame(width: 54, height: 54)
+                        .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack(spacing: 8) {
+                            Text(candidate.displayName)
+                                .font(.system(size: 13, weight: .medium))
+                                .foregroundStyle(theme.text)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                            Text(candidate.isPaired ? "成对 · \(candidate.fileCount) 个文件" : "单文件")
+                                .font(.system(size: 11))
+                                .foregroundStyle(theme.secondary)
+                            if candidate.isResidual {
+                                Text("配对仅剩一个文件，待核对")
+                                    .font(.system(size: 11, weight: .medium))
+                                    .foregroundStyle(theme.delete)
+                            }
                         }
+                        filesLine(candidate)
                     }
-                    filesLine(candidate)
+                    Spacer(minLength: 0)
                 }
-                Spacer(minLength: 0)
+                .padding(.vertical, 6)
+                .padding(.horizontal, 8)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
             }
-            .padding(.vertical, 6)
-            .padding(.horizontal, 8)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .fill(selected ? theme.selected : Color.clear))
-            .contentShape(Rectangle())
+            .buttonStyle(.plain)
+            .accessibilityLabel(selected ? "取消选择 \(candidate.displayName)" : "选择 \(candidate.displayName)")
+            viewerButton(look: .quiet) {
+                store.send(.trashClearDeleteMark(candidate.photoId))
+            } label: { _ in
+                HStack(spacing: 6) {
+                    Image(systemName: "arrow.uturn.backward")
+                        .font(.system(size: 13))
+                    Text("取消删除标记")
+                        .font(.system(size: 12, weight: .medium))
+                }
+                .frame(height: 28)
+                .padding(.horizontal, 6)
+            }
+            .help("取消删除标记，恢复为待处理")
+            .accessibilityLabel("取消 \(candidate.displayName) 的删除标记")
+            .padding(.top, 6)
+            .padding(.trailing, 4)
         }
-        .buttonStyle(.plain)
-        .accessibilityLabel(selected ? "取消选择 \(candidate.displayName)" : "选择 \(candidate.displayName)")
+        .background(RoundedRectangle(cornerRadius: 8, style: .continuous)
+            .fill(selected ? theme.selected : Color.clear))
     }
 
     private func filesLine(_ candidate: trashCandidate) -> some View {
@@ -295,6 +313,8 @@ struct trashManifestView: View {
             HStack(spacing: 10) {
                 Spacer(minLength: 0)
                 trashActionButton(store: store, action: .dismissDialog, title: "取消", prominent: false)
+                trashActionButton(store: store, action: .trashClearSelectedMarks, title: "取消删除标记",
+                                  prominent: false, enabled: !selectedCandidates.isEmpty)
                 trashActionButton(store: store, action: .trashRequestConfirm, title: "核对移入废纸篓…",
                                   prominent: true, enabled: !selectedCandidates.isEmpty)
             }

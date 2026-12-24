@@ -1,6 +1,6 @@
-// version: 1.2
+// version: 1.3
 // author: wilbur
-// decription: 窗口路由、界面可读状态和统一操作入口
+// decription: 窗口路由、界面可读状态和统一操作入口（含待删除逐张取消标记）
 
 import Foundation
 import Observation
@@ -97,7 +97,8 @@ enum appAction: Equatable, Sendable {
     case consumeLibraryFocus
     case openTrashManifest, toggleTrashPhoto(String), toggleTrashGroup(String)
     case trashRequestConfirm, trashBackToManifest, trashConfirmSubmit
-    case trashClearConflictMark(String), trashReturnToPreview(String?), trashDismissResult
+    case trashClearDeleteMark(String), trashClearSelectedMarks, trashClearConflictMark(String)
+    case trashReturnToPreview(String?), trashDismissResult
     case trashRestoreFiles
     case windowClosed, windowReopened
 }
