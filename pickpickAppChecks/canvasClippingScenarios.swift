@@ -1,6 +1,6 @@
-// version: 1.0
+// version: 1.1
 // author: wilbur
-// decription: 选片问题 5 画布裁剪的离屏像素边界与 AppKit 视图裁剪回归检查
+// decription: 画布裁剪离屏像素边界、AppKit 视图裁剪与 RGB 颜色曲线回归检查
 
 import AppKit
 import CoreGraphics
@@ -41,6 +41,20 @@ enum canvasClippingScenarios {
         log.expect(view.issues.isEmpty,
                    "AppKit 视图裁剪：canvasSurface.makeNSView 创建 \(view.observed)"
                    + (view.issues.isEmpty ? "" : "；\(view.issues.summary)"))
+        if let sample = makeImage(width: 320, height: 240) {
+            let histogram = rgbHistogram.compute(from: sample)
+            let redPeak = histogram.red.max() ?? 0
+            let greenPeak = histogram.green.max() ?? 0
+            let bluePeak = histogram.blue.max() ?? 0
+            log.expect(max(redPeak, greenPeak, bluePeak) > 0.9
+                       && redPeak > 0.1 && greenPeak > 0.1 && bluePeak > 0.1
+                       && histogram.red.allSatisfy { $0 >= 0 && $0 <= 1 }
+                       && histogram.green.allSatisfy { $0 >= 0 && $0 <= 1 }
+                       && histogram.blue.allSatisfy { $0 >= 0 && $0 <= 1 },
+                       "RGB 颜色曲线从小框采样生成且归一化在 0 至 1")
+        } else {
+            log.fail("RGB 颜色曲线样本图像创建失败")
+        }
     }
 
     private static func pixelRegression() -> canvasPixelReport {

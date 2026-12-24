@@ -1,6 +1,6 @@
-// version: 1.1
+// version: 1.2
 // author: wilbur
-// decription: 首页的顶栏、拖放区、示例图库和随文件操作能力变化的只读提示，以及本组页面共用的原型色值与基础控件
+// decription: 首页的顶栏、拖放区和随文件操作能力变化的只读提示，以及本组页面共用的原型色值与基础控件
 
 import ImageIO
 import SwiftUI
@@ -33,13 +33,6 @@ enum galleryTint {
     static let badgeFill = hex(0x0C0C0FB5)
     static let badgeEdge = hex(0xFFFFFF23)
     static let badgeShadow = hex(0x16233933)
-    static let overlayNear = hex(0x04050723)
-    static let overlayFar = hex(0x040507CF)
-    static let sampleEdge = hex(0xFFFFFF1C)
-    static let sampleSubtitle = hex(0xFFFFFFE0)
-    static let arrowFill = hex(0xFFFFFF19)
-    static let arrowEdge = hex(0xFFFFFF30)
-    static let arrowFillHover = hex(0xFFFFFF40)
     static let printShadow = hex(0x16233924)
 
     static func hex(_ value: UInt32) -> Color {
@@ -357,11 +350,8 @@ struct homeView: View {
     private var landing: some View {
         VStack(spacing: 0) {
             Spacer(minLength: 0)
-            VStack(spacing: 0) {
-                dropZone
-                examples
-            }
-            .frame(maxWidth: 940)
+            dropZone
+                .frame(maxWidth: 940)
             Spacer(minLength: 0)
         }
         .frame(minHeight: max(0, metrics.size.height - topBarHeight - footHeight - (metrics.short ? 26 : 40) - 24))
@@ -381,11 +371,11 @@ struct homeView: View {
                     .font(.system(size: titleSize, weight: .semibold))
                     .tracking(titleSize * 0.02)
                     .foregroundStyle(theme.text)
-                Text("支持 JPG、PNG 等图片，可读取 RAW 内嵌预览")
+                Text("支持 JPG、PNG、CR2、RW2；同名 JPG 与 RAW 自动配对")
                     .font(.system(size: 14))
                     .foregroundStyle(theme.secondary)
                     .padding(.top, 9)
-                    .help("RAW 文件支持读取 CR2、RW2 中的内嵌 JPEG")
+                    .help("RAW 文件通过系统显影读取完整原图")
                 chooseLabel
                     .padding(.top, metrics.short ? 20 : 26)
             }
@@ -501,31 +491,6 @@ struct homeView: View {
     }
 
     @MainActor
-    private var examples: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            Text("示例图库")
-                .font(.system(size: 16, weight: .semibold))
-                .tracking(0.32)
-                .foregroundStyle(theme.text)
-                .padding(.bottom, metrics.short ? 12 : 15)
-            HStack(spacing: metrics.narrow ? 12 : 18) {
-                ForEach(Array(store.albums.enumerated()), id: \.element.id) { index, album in
-                    homeSampleCard(store: store, album: album, image: covers[album.cover],
-                                   position: UnitPoint(x: 0.5, y: index == 1 ? 0.45 : (index == 2 ? 0.4 : 0.5)),
-                                   height: min(max(140, metrics.size.height * 0.194), 188),
-                                   verticalPadding: metrics.narrow ? 15 : 18,
-                                   horizontalPadding: metrics.narrow ? 15 : 20,
-                                   arrowSize: metrics.narrow ? 26 : 30)
-                }
-            }
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(.top, metrics.short ? 24 : min(max(26, metrics.size.height * 0.041), 44))
-        .accessibilityElement(children: .contain)
-        .accessibilityLabel("示例图库")
-    }
-
-    @MainActor
     private var foot: some View {
         HStack(spacing: 12) {
             gallerySafetyNote(mode: galleryFileActionMode(manifest: store.state.manifest, source: store.state.snapshot?.source,
@@ -541,7 +506,7 @@ struct homeView: View {
 
     @MainActor
     private func loadCovers() async {
-        let names = ["ridge", "forest", "peak"] + store.albums.map(\.cover)
+        let names = ["ridge", "forest", "peak"]
         let root = store.resourceRoot
         await withTaskGroup(of: (String, CGImage?).self) { group in
             for name in names {
@@ -566,82 +531,6 @@ struct homeView: View {
         let provider = urls[0]
         store.importDrop { try await homeDropDirectory(from: provider) }
         return true
-    }
-}
-
-private struct homeSampleCard: View {
-    let store: any appController
-    let album: sampleAlbum
-    let image: CGImage?
-    let position: UnitPoint
-    let height: CGFloat
-    let verticalPadding: CGFloat
-    let horizontalPadding: CGFloat
-    let arrowSize: CGFloat
-    @State private var hovering = false
-
-    var body: some View {
-        Button {
-            store.send(.openSample(album.id))
-        } label: {
-            ZStack(alignment: .bottom) {
-                coverImage
-                    .scaleEffect(hovering ? 1.06 : 1)
-                    .animation(.easeOut(duration: 0.4), value: hovering)
-                LinearGradient(stops: [
-                    .init(color: Color.clear, location: 0.15),
-                    .init(color: galleryTint.overlayNear, location: 0.4),
-                    .init(color: galleryTint.overlayFar, location: 1)
-                ], startPoint: .top, endPoint: .bottom)
-                HStack(alignment: .bottom) {
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text(album.name)
-                            .font(.system(size: 17, weight: .semibold))
-                            .foregroundStyle(Color.white)
-                        Text("\(album.count) 张照片 · \(album.days) 天")
-                            .font(.system(size: 12))
-                            .foregroundStyle(galleryTint.sampleSubtitle)
-                    }
-                    .shadow(color: Color.black.opacity(0.27), radius: 2, x: 0, y: 1)
-                    Spacer(minLength: 0)
-                    ZStack {
-                        Circle().fill(hovering ? galleryTint.arrowFillHover : galleryTint.arrowFill)
-                        Circle().strokeBorder(galleryTint.arrowEdge, lineWidth: 1)
-                        galleryGlyph("arrow.right", size: 16).foregroundStyle(Color.white)
-                    }
-                    .frame(width: arrowSize, height: arrowSize)
-                    .padding(.bottom, 4)
-                }
-                .padding(.vertical, verticalPadding)
-                .padding(.horizontal, horizontalPadding)
-            }
-            .frame(maxWidth: .infinity)
-            .frame(height: height)
-            .overlay(RoundedRectangle(cornerRadius: 13, style: .continuous).strokeBorder(galleryTint.sampleEdge, lineWidth: 1))
-            .clipShape(RoundedRectangle(cornerRadius: 13, style: .continuous))
-            .contentShape(RoundedRectangle(cornerRadius: 13, style: .continuous))
-        }
-        .buttonStyle(.plain)
-        .onHover { hovering = $0 }
-        .accessibilityLabel("\(album.name)，\(album.count) 张照片，\(album.days) 天")
-    }
-
-    private var coverImage: some View {
-        GeometryReader { proxy in
-            if let image {
-                let width = CGFloat(image.width)
-                let imageHeight = CGFloat(image.height)
-                let scale = max(proxy.size.width / width, proxy.size.height / imageHeight)
-                let shown = CGSize(width: width * scale, height: imageHeight * scale)
-                Image(decorative: image, scale: 1)
-                    .resizable()
-                    .frame(width: shown.width, height: shown.height)
-                    .offset(x: (proxy.size.width - shown.width) * (position.x - 0.5),
-                            y: (proxy.size.height - shown.height) * (position.y - 0.5))
-            } else {
-                theme.canvas
-            }
-        }
     }
 }
 

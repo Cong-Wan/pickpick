@@ -1,4 +1,4 @@
-// version: 1.1
+// version: 1.2
 // author: wilbur
 // decription: 窗口路由、界面可读状态和统一操作入口
 
@@ -59,6 +59,7 @@ struct appState {
     var photosById: [String: photoAsset] = [:]
     var selectedDayKey: String?
     var selectedGroupId: String?
+    var libraryFocusGroupId: String?
     var reviews = reviewBook()
     var viewer = viewerState()
     var progress: workProgress?
@@ -93,9 +94,11 @@ enum appAction: Equatable, Sendable {
     case selectPhoto(String), movePhoto(Int), toggleLike, toggleFavorites
     case setSource(displaySource), rotate(Int), zoom(Double), fit, pan(CGSize)
     case selectDay(String), openGroup(String), decide(reviewDecision), chooseTemplate(String), undo
+    case consumeLibraryFocus
     case openTrashManifest, toggleTrashPhoto(String), toggleTrashGroup(String)
     case trashRequestConfirm, trashBackToManifest, trashConfirmSubmit
     case trashClearConflictMark(String), trashReturnToPreview(String?), trashDismissResult
+    case trashRestoreFiles
     case windowClosed, windowReopened
 }
 

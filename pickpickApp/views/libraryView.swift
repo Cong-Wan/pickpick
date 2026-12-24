@@ -1,6 +1,6 @@
-// version: 1.1
+// version: 1.2
 // author: wilbur
-// decription: 日期分组页的顶栏、日期与状态侧栏、图库进度、当日分组与右侧分组区域
+// decription: 日期分组页的顶栏、日期与状态侧栏、图库进度、当日分组、返回定位与右侧分组区域
 
 import SwiftUI
 
@@ -322,6 +322,12 @@ struct libraryView: View {
             .onChange(of: store.state.selectedDayKey) { _, _ in
                 proxy.scrollTo("libraryDayTop", anchor: .top)
             }
+            .task(id: store.state.libraryFocusGroupId) {
+                guard let groupId = store.state.libraryFocusGroupId else { return }
+                await Task.yield()
+                proxy.scrollTo(groupId, anchor: .center)
+                store.send(.consumeLibraryFocus)
+            }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
@@ -387,6 +393,7 @@ struct libraryView: View {
                               timeRange: libraryTimeRange(dayKey: day.dayKey, memberIds: group.memberIds,
                                                           photos: store.state.photosById),
                               cardWidth: libraryContentWidth(metrics))
+                    .id(group.groupId)
             } else {
                 noGroup(libraryNormalEmptyText(day: day, source: store.state.snapshot?.source))
             }
@@ -413,6 +420,7 @@ struct libraryView: View {
                                                                   photos: store.state.photosById),
                                       cardWidth: single ? min(520, libraryContentWidth(metrics)) : track)
                             .frame(maxWidth: single ? min(520, libraryContentWidth(metrics)) : .infinity, alignment: .leading)
+                            .id(group.groupId)
                     }
                 }
             }

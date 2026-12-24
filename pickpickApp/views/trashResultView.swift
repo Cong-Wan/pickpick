@@ -1,6 +1,6 @@
-// version: 1.0
+// version: 1.1
 // author: wilbur
-// decription: 移入废纸篓结果弹窗：已移入、未处理、失败、待核实与恢复指引
+// decription: 移入废纸篓结果弹窗：已移入、未处理、失败、待核实、放回原处与恢复指引
 
 import SwiftUI
 
@@ -13,14 +13,27 @@ struct trashResultView: View {
 
     var body: some View {
         if let trash = store.state.trash, let result = trash.result {
+            let restoring = trash.phase == .restoring
+            let restore = trash.restoreResult
             VStack(alignment: .leading, spacing: 0) {
-                header(result)
+                header(result, restoring: restoring)
                 ScrollView(.vertical) {
                     VStack(alignment: .leading, spacing: 14) {
-                        info(result)
-                        publishSummary(result)
+                        info(result, restore: restore)
+                        if let restore {
+                            restoreSummary(restore)
+                        }
+                        if restoring {
+                            restoreProgress(trash.restoreProgress)
+                        }
+                        if restore?.libraryUpdated != true {
+                            publishSummary(result)
+                        }
                         resultSection("已移入废纸篓", symbol: "trash", files: result.movedFiles,
                                       emptyText: "没有文件被移入废纸篓")
+                        if let restore {
+                            restoreSection(restore)
+                        }
                         resultSection("未处理", symbol: "clock", files: result.unprocessedFiles,
                                       emptyText: "没有未处理文件")
                         resultSection("失败", symbol: "exclamationmark.triangle", files: result.failedFiles,
@@ -32,7 +45,7 @@ struct trashResultView: View {
                     .padding(.horizontal, 24)
                     .padding(.vertical, 16)
                 }
-                footer(result)
+                footer(result, restore: restore, restoring: restoring)
             }
             .frame(width: cardWidth)
             .frame(maxHeight: maxHeight)
@@ -47,7 +60,7 @@ struct trashResultView: View {
         }
     }
 
-    private func header(_ result: trashResult) -> some View {
+    private func header(_ result: trashResult, restoring: Bool) -> some View {
         HStack(spacing: 12) {
             VStack(alignment: .leading, spacing: 4) {
                 Text("移入废纸篓结果")
@@ -58,22 +71,22 @@ struct trashResultView: View {
                     .foregroundStyle(theme.secondary)
             }
             Spacer(minLength: 0)
-            viewerButton(look: .dialogClose) {
+            viewerButton(isEnabled: !restoring, look: .dialogClose) {
                 store.send(.trashDismissResult)
             } label: { _ in
                 Image(systemName: "xmark")
                     .font(.system(size: 12, weight: .medium))
                     .frame(width: 28, height: 28)
             }
-            .help("完成")
-            .accessibilityLabel("完成")
+            .help(restoring ? "正在放回原处" : "完成")
+            .accessibilityLabel(restoring ? "正在放回原处" : "完成")
         }
         .padding(.horizontal, 24)
         .padding(.top, 22)
         .padding(.bottom, 12)
     }
 
-    private func info(_ result: trashResult) -> some View {
+    private func info(_ result: trashResult, restore: trashRestoreResult?) -> some View {
         VStack(alignment: .leading, spacing: 4) {
             Text(result.directoryPath)
                 .font(.system(size: 12))
@@ -83,6 +96,9 @@ struct trashResultView: View {
                 .help(result.directoryPath)
             HStack(spacing: 14) {
                 countBadge("已移入", result.movedFiles.count, color: theme.keep)
+                if let restore {
+                    countBadge("已放回", restore.restoredFiles.count, color: theme.accent)
+                }
                 countBadge("未处理", result.unprocessedFiles.count, color: theme.secondary)
                 countBadge("失败", result.failedFiles.count, color: theme.delete)
                 countBadge("待核实", result.verificationFiles.count, color: theme.delete)
@@ -110,6 +126,46 @@ struct trashResultView: View {
                 .foregroundStyle(theme.text)
                 .monospacedDigit()
         }
+    }
+
+    private func restoreSummary(_ restore: trashRestoreResult) -> some View {
+        let failed = !restore.failedFiles.isEmpty || !restore.skippedFiles.isEmpty
+        let color = failed ? theme.delete : theme.keep
+        return Text(restore.message)
+            .font(.system(size: 13, weight: .medium))
+            .foregroundStyle(theme.text)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(12)
+            .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(theme.background))
+            .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .strokeBorder(color.opacity(0.35), lineWidth: 1))
+    }
+
+    private func restoreProgress(_ progress: trashProgressState?) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                galleryGlyph("arrow.uturn.backward", size: 14)
+                    .foregroundStyle(theme.accent)
+                Text(progress?.title ?? "正在放回原处")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(theme.text)
+                Spacer(minLength: 0)
+                if let progress {
+                    Text("\(progress.completedFiles) / \(progress.totalFiles)")
+                        .font(.system(size: 12))
+                        .foregroundStyle(theme.secondary)
+                        .monospacedDigit()
+                }
+            }
+            galleryBar(fraction: progress?.fraction)
+            Text(progress?.detail ?? "正在处理")
+                .font(.system(size: 12))
+                .foregroundStyle(theme.secondary)
+                .lineLimit(2)
+        }
+        .padding(12)
+        .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(theme.background))
+        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(theme.divider, lineWidth: 1))
     }
 
     private func publishSummary(_ result: trashResult) -> some View {
@@ -144,7 +200,7 @@ struct trashResultView: View {
             text = parts.joined(separator: "；")
             color = requiresReview ? theme.delete : theme.secondary
         case .failed(let message):
-            text = "已移入的文件不会恢复；但图库清单未更新：\(message)"
+            text = "图库清单未更新：\(message)"
             color = theme.delete
         }
         return Text(text)
@@ -204,6 +260,44 @@ struct trashResultView: View {
         }
     }
 
+    private func restoreSection(_ restore: trashRestoreResult) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 7) {
+                galleryGlyph("arrow.uturn.backward", size: 14)
+                    .foregroundStyle(theme.secondary)
+                Text("放回原处结果")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(theme.text)
+                Text("\(restore.restoredFiles.count) / \(restore.files.count)")
+                    .font(.system(size: 12))
+                    .foregroundStyle(theme.secondary)
+                    .monospacedDigit()
+            }
+            ForEach(restore.files) { file in
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("\(file.displayName) · \(file.relativeName)")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(theme.text)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    Text(file.originalURL.path)
+                        .font(.system(size: 11))
+                        .foregroundStyle(theme.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        .help(file.originalURL.path)
+                    Text(restoreStatusText(file.status))
+                        .font(.system(size: 12))
+                        .foregroundStyle(restoreStatusColor(file.status))
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .padding(8)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(theme.background.opacity(0.7)))
+            }
+        }
+    }
+
     private func guidance(_ result: trashResult) -> some View {
         VStack(alignment: .leading, spacing: 5) {
             Text("恢复指引")
@@ -249,14 +343,46 @@ struct trashResultView: View {
         }
     }
 
-    private func footer(_ result: trashResult) -> some View {
-        HStack(spacing: 10) {
+    private func restoreStatusText(_ status: trashRestoreFileStatus) -> String {
+        switch status {
+        case .restored: return "已放回原处"
+        case .skipped(let reason): return "未放回：\(reason)"
+        case .failed(let message): return "失败：\(message)"
+        }
+    }
+
+    private func restoreStatusColor(_ status: trashRestoreFileStatus) -> Color {
+        switch status {
+        case .restored: return theme.keep
+        case .skipped: return theme.secondary
+        case .failed: return theme.delete
+        }
+    }
+
+    private func canRestore(_ result: trashResult, _ restore: trashRestoreResult?) -> Bool {
+        if restore?.allRestored == true { return false }
+        return result.movedFiles.contains { file in
+            if case .moved(let url, let available) = file.status { return available && url != nil }
+            return false
+        }
+    }
+
+    private func footer(_ result: trashResult, restore: trashRestoreResult?, restoring: Bool) -> some View {
+        let available = canRestore(result, restore)
+        let restoredAll = restore?.allRestored == true
+        return HStack(spacing: 10) {
             Spacer(minLength: 0)
+            if !result.movedFiles.isEmpty {
+                trashActionButton(store: store, action: .trashRestoreFiles,
+                                  title: restoredAll ? "已放回原处" : "放回原处",
+                                  prominent: false, enabled: available && !restoring)
+            }
             if result.requiresReview || result.residualCount > 0 {
                 trashActionButton(store: store, action: .trashReturnToPreview(nil),
-                                  title: "返回预览核对", prominent: false)
+                                  title: "返回预览核对", prominent: false, enabled: !restoring)
             }
-            trashActionButton(store: store, action: .trashDismissResult, title: "完成", prominent: true)
+            trashActionButton(store: store, action: .trashDismissResult, title: "完成", prominent: true,
+                              enabled: !restoring)
         }
         .padding(.horizontal, 24)
         .padding(.top, 12)

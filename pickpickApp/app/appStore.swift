@@ -1,4 +1,4 @@
-// version: 1.1
+// version: 1.2
 // author: wilbur
 // decription: 单窗口状态入口：候选导入、会话切换、分析请求、预览定位与选片操作
 
@@ -55,7 +55,7 @@ final class appStore: appController {
 
     var isTrashExecuting: Bool {
         guard let phase = state.trash?.phase else { return false }
-        return phase == .executing || phase == .finalizing
+        return phase == .executing || phase == .finalizing || phase == .restoring
     }
 
     #if appFlowCheck
@@ -106,8 +106,8 @@ final class appStore: appController {
                 }
             case .trashResult:
                 switch action {
-                case .trashDismissResult, .trashReturnToPreview, .dismissDialog, .cancel, .dismissNotice,
-                     .windowClosed, .windowReopened:
+                case .trashDismissResult, .trashReturnToPreview, .trashRestoreFiles, .dismissDialog, .cancel,
+                     .dismissNotice, .windowClosed, .windowReopened:
                     break
                 default: return
                 }
@@ -147,6 +147,7 @@ final class appStore: appController {
         case .pan(let offset): pan(offset)
         case .selectDay(let key): selectDay(key)
         case .openGroup(let id): openGroup(id)
+        case .consumeLibraryFocus: state.libraryFocusGroupId = nil
         case .decide(let decision): decide(decision)
         case .chooseTemplate(let id): chooseTemplate(id)
         case .undo: undo()
@@ -159,6 +160,7 @@ final class appStore: appController {
         case .trashClearConflictMark(let id): clearTrashConflictMark(id)
         case .trashReturnToPreview(let id): returnToPreviewFromTrash(id)
         case .trashDismissResult: dismissTrashResult()
+        case .trashRestoreFiles: restoreTrashFiles()
         case .windowClosed: windowClosed()
         case .windowReopened: windowReopened()
         }
@@ -880,16 +882,24 @@ final class appStore: appController {
             var rows = [workProgressRow(title: "提取特征", detail: photoDetail,
                                         fraction: fraction(progress.photosDone, progress.photosTotal))]
             var parts = ["提取特征 \(photoDetail)"]
-            if progress.comparedPairsTotal > 0 {
-                let comparedDetail = "\(countText(progress.comparedPairsDone)) / \(countText(progress.comparedPairsTotal))"
+            if progress.comparedPairsTotal > 0 || progress.comparedPairsDone > 0 || progress.skippedPairs > 0 {
+                let comparedDetail: String
+                let comparedFraction: Double?
+                if progress.comparedPairsTotal > 0 {
+                    comparedDetail = "\(countText(progress.comparedPairsDone)) / \(countText(progress.comparedPairsTotal))"
+                    comparedFraction = fraction(progress.comparedPairsDone, progress.comparedPairsTotal)
+                } else {
+                    comparedDetail = "已比较 \(countText(progress.comparedPairsDone)) 对"
+                    comparedFraction = nil
+                }
                 rows.append(workProgressRow(title: "候选精比较", detail: comparedDetail,
-                                            fraction: fraction(progress.comparedPairsDone, progress.comparedPairsTotal)))
+                                            fraction: comparedFraction))
                 parts.append("候选精比较 \(comparedDetail)")
                 if progress.skippedPairs > 0 {
                     rows.append(workProgressRow(title: "跳过照片对", detail: countText(progress.skippedPairs), fraction: nil))
                     parts.append("跳过 \(countText(progress.skippedPairs))")
                 }
-            } else if progress.pairsTotal > 0 {
+            } else if progress.pairsDone > 0, progress.pairsTotal > 0 {
                 let pairDetail = "\(countText(progress.pairsDone)) / \(countText(progress.pairsTotal))"
                 rows.append(workProgressRow(title: "比较照片对", detail: pairDetail,
                                             fraction: fraction(progress.pairsDone, progress.pairsTotal)))
@@ -1142,8 +1152,12 @@ final class appStore: appController {
     private func back() {
         switch state.route {
         case .review, .buffer:
+            let groupId = state.selectedGroupId
             enter(.groups)
             resolveSelection()
+            if let groupId, state.selectedGroupId == groupId {
+                state.libraryFocusGroupId = groupId
+            }
         case .groups, .preview:
             enter(.home)
         case .failure:
@@ -1309,6 +1323,7 @@ final class appStore: appController {
         guard validSnapshot?.days.contains(where: { $0.dayKey == key }) == true else { return }
         state.selectedDayKey = key
         state.selectedGroupId = nil
+        state.libraryFocusGroupId = nil
     }
 
     private func openGroup(_ groupId: String) {
@@ -1321,6 +1336,7 @@ final class appStore: appController {
               let group = day.groups.first(where: { $0.groupId == groupId }) else { return }
         state.selectedDayKey = day.dayKey
         state.selectedGroupId = groupId
+        state.libraryFocusGroupId = nil
         enter(state.reviews.pending(in: group).isEmpty ? .buffer : .review)
         resetZoom()
     }
@@ -1563,10 +1579,13 @@ final class appStore: appController {
     private func dismissTrashResult() {
         guard let trash = state.trash, trash.phase == .result, !isTrashExecuting else { return }
         let result = trash.result
+        let restore = trash.restoreResult
         state.trash = nil
         state.dialog = nil
         guard let result else { return }
-        if result.emptyLibrary {
+        if let restore {
+            state.notice = restore.message
+        } else if result.emptyLibrary {
             state.notice = "图库中的照片已全部移入废纸篓"
         } else if result.residualCount > 0 {
             state.notice = "有 \(result.residualCount) 张照片配对仅剩一个文件，待核对"
@@ -1651,12 +1670,264 @@ final class appStore: appController {
         next.progress = trashProgressState(title: "正在核对目标文件",
                                            detail: "已选 \(selected.count) 张照片，共 \(allFiles.count) 个文件",
                                            completedFiles: 0, totalFiles: allFiles.count, fraction: 0)
+        next.preDeleteLibrary = library
+        next.preDeleteSnapshot = state.snapshot
+        next.preDeleteReviews = state.reviews
+        next.preDeletePhotosById = state.photosById
+        next.preDeleteResidualPhotoIds = state.residualPhotoIds
+        next.preDeleteGroupingNote = state.filteredGroupingNote
+        next.preDeleteSelectedDayKey = state.selectedDayKey
+        next.preDeleteSelectedGroupId = state.selectedGroupId
         state.trash = next
         state.dialog = .trashExecuting(context)
         trashControl = control
         trashTask = Task { [weak self] in
             guard let self else { return }
             await self.runTrashOperation(request: request, context: context)
+        }
+    }
+
+    private func restoreTrashFiles() {
+        guard !isTrashExecuting, let trash = state.trash, trash.phase == .result,
+              let result = trash.result,
+              case .trashResult(let context) = state.dialog,
+              context.manifestId == trash.manifest.id,
+              context.operationId == trash.manifest.operationId,
+              let session, let library = state.library,
+              session.library.revision == library.revision,
+              library.manifest.libraryId == trash.manifest.libraryId,
+              let root = library.manifest.root,
+              root == trash.manifest.root else { return }
+        let prior = trash.restoreResult?.files ?? []
+        var priorByKey: [String: trashRestoreFileResult] = [:]
+        for item in prior { priorByKey[item.relativeName] = item }
+        var targets: [trashRestoreTarget] = []
+        for file in result.movedFiles {
+            if let done = priorByKey[file.relativeName], done.status.isRestored { continue }
+            if case .moved(let resultURL, let targetAvailable) = file.status,
+               targetAvailable, let resultURL {
+                targets.append(trashRestoreTarget(photoId: file.photoId, displayName: file.displayName,
+                                                  relativeName: file.relativeName,
+                                                  originalURL: file.originalURL, trashedURL: resultURL))
+            }
+        }
+        guard !targets.isEmpty else {
+            let combined = combinedRestoreFiles(result: result, prior: prior, outcome: [])
+            let allDone = combined.contains { $0.status.isRestored }
+            let message = allDone ? "已移入的文件都已放回原处" : "没有可自动放回的文件；请到系统废纸篓中手动恢复"
+            state.trash?.restoreResult = trashRestoreResult(files: combined, libraryUpdated: false, message: message)
+            return
+        }
+        let control = trashOperationControl()
+        let request = trashRestoreRequest(operationId: trash.manifest.operationId,
+                                          libraryId: library.manifest.libraryId, root: root,
+                                          manifestRevision: library.revision, targets: targets,
+                                          control: control)
+        var next = trash
+        next.phase = .restoring
+        next.restoreProgress = trashProgressState(title: "正在放回原处",
+                                                  detail: "共 \(targets.count) 个文件",
+                                                  completedFiles: 0, totalFiles: targets.count, fraction: 0)
+        state.trash = next
+        state.dialog = .trashResult(context)
+        trashControl = control
+        trashTask = Task { [weak self] in
+            guard let self else { return }
+            await self.runTrashRestore(request: request, context: context, result: result, prior: prior)
+        }
+    }
+
+    private func combinedRestoreFiles(result: trashResult, prior: [trashRestoreFileResult],
+                                      outcome: [trashRestoreFileResult]) -> [trashRestoreFileResult] {
+        var byKey: [String: trashRestoreFileResult] = [:]
+        for item in prior { byKey[item.relativeName] = item }
+        for item in outcome { byKey[item.relativeName] = item }
+        return result.movedFiles.map { file in
+            if let item = byKey[file.relativeName] { return item }
+            return trashRestoreFileResult(photoId: file.photoId, displayName: file.displayName,
+                                          relativeName: file.relativeName, originalURL: file.originalURL,
+                                          status: .skipped(reason: "系统未返回可用的废纸篓位置，无法自动放回"))
+        }
+    }
+
+    private func updateTrashRestoreProgress(operationId: UUID, snapshot: trashProgressState) {
+        guard let trash = state.trash, trash.manifest.operationId == operationId,
+              trash.phase == .restoring else { return }
+        state.trash?.restoreProgress = snapshot
+    }
+
+    private func runTrashRestore(request: trashRestoreRequest, context: trashDialogContext,
+                                 result: trashResult, prior: [trashRestoreFileResult]) async {
+        let reporter: @Sendable (trashProgressState) async -> Void = { [weak self] snapshot in
+            await self?.updateTrashRestoreProgress(operationId: request.operationId, snapshot: snapshot)
+        }
+        let outcome = await Task.detached(priority: .userInitiated) {
+            await trashFileService.restore(request, report: reporter)
+        }.value
+        guard state.trash?.manifest.operationId == request.operationId else { return }
+        let combined = combinedRestoreFiles(result: result, prior: prior, outcome: outcome.files)
+        if outcome.restoredRelativeNames.isEmpty {
+            let message = restoreMessage(files: combined, libraryUpdated: false, prefix: "没有文件被放回原处")
+            finishTrashRestore(trashRestoreResult(files: combined, libraryUpdated: false, message: message),
+                               oldRevision: request.manifestRevision)
+            return
+        }
+        if state.trash?.terminationRequested == true {
+            let message = "应用退出前已放回 \(outcome.restoredRelativeNames.count) 个文件，图库未重新扫描"
+            finishTrashRestore(trashRestoreResult(files: combined, libraryUpdated: false, message: message),
+                               oldRevision: request.manifestRevision)
+            return
+        }
+        guard let session, let library = state.library,
+              session.library.revision == library.revision,
+              library.revision == request.manifestRevision,
+              library.manifest.libraryId == request.libraryId,
+              library.manifest.root == request.root else {
+            let message = "文件已放回原处，但图库或清单版本在操作期间已变化，未更新当前选片列表"
+            finishTrashRestore(trashRestoreResult(files: combined, libraryUpdated: false, message: message),
+                               oldRevision: request.manifestRevision)
+            return
+        }
+        let currentIds = Set(state.photosById.keys)
+        try? await images.pauseReads(revision: request.manifestRevision, photoIds: currentIds)
+        while true {
+            if state.trash?.terminationRequested == true { break }
+            let imageUsage = images.usage()
+            let resourceUsage = coordinator.usage()
+            if activeImageRequests == 0, imageUsage.inFlightKeys == 0,
+               resourceUsage.decode.running == 0, resourceUsage.rawDecode.running == 0 { break }
+            try? await Task.sleep(for: .milliseconds(25))
+        }
+        if state.trash?.terminationRequested == true {
+            let message = "应用退出前已放回 \(outcome.restoredRelativeNames.count) 个文件，图库未重新扫描"
+            finishTrashRestore(trashRestoreResult(files: combined, libraryUpdated: false, message: message),
+                               oldRevision: request.manifestRevision)
+            return
+        }
+        let rootURL = URL(fileURLWithPath: request.root.path, isDirectory: true)
+        let progressHandler = fileProgressHandler { [weak self] done, total in
+            let detail = total.map { "已读取 \(done) / \($0) 项" } ?? "已读取 \(done) 项"
+            self?.updateTrashRestoreProgress(operationId: request.operationId,
+                                             snapshot: trashProgressState(title: "正在重新扫描图库",
+                                                                          detail: detail,
+                                                                          completedFiles: done,
+                                                                          totalFiles: total ?? 0,
+                                                                          fraction: nil))
+        }
+        let scanTask = Task.detached(priority: .userInitiated) {
+            try await folderScanner.scan(directory: rootURL, importId: request.operationId,
+                                         onProgress: progressHandler)
+        }
+        trashRescanTask = scanTask
+        let scanned: libraryManifest
+        do {
+            scanned = try await scanTask.value
+        } catch {
+            trashRescanTask = nil
+            let message = "文件已放回原处，但重新扫描图库失败：\(describe(error))"
+            finishTrashRestore(trashRestoreResult(files: combined, libraryUpdated: false, message: message),
+                               oldRevision: request.manifestRevision)
+            return
+        }
+        trashRescanTask = nil
+        if state.trash?.terminationRequested == true {
+            let message = "应用退出前已放回 \(outcome.restoredRelativeNames.count) 个文件，图库未重新扫描"
+            finishTrashRestore(trashRestoreResult(files: combined, libraryUpdated: false, message: message),
+                               oldRevision: request.manifestRevision)
+            return
+        }
+        let newRevision = UUID()
+        let input = trashRestorePublishInput(operationId: request.operationId, libraryId: request.libraryId,
+                                             oldRevision: request.manifestRevision, oldRoot: request.root,
+                                             scannedManifest: scanned,
+                                             preDeleteLibrary: state.trash?.preDeleteLibrary,
+                                             preDeleteSnapshot: state.trash?.preDeleteSnapshot,
+                                             preDeleteReviews: state.trash?.preDeleteReviews,
+                                             preDeletePhotosById: state.trash?.preDeletePhotosById ?? [:],
+                                             preDeleteResidualPhotoIds: state.trash?.preDeleteResidualPhotoIds ?? [],
+                                             preDeleteGroupingNote: state.trash?.preDeleteGroupingNote,
+                                             restoredRelativeNames: Set(outcome.restoredRelativeNames),
+                                             newRevision: newRevision)
+        let plan = await Task.detached(priority: .userInitiated) {
+            trashRestoreBuilder.build(input)
+        }.value
+        if state.trash?.terminationRequested == true {
+            let message = "应用退出前已放回 \(outcome.restoredRelativeNames.count) 个文件，图库未重新扫描"
+            finishTrashRestore(trashRestoreResult(files: combined, libraryUpdated: false, message: message),
+                               oldRevision: request.manifestRevision)
+            return
+        }
+        switch plan {
+        case .invalid(let message):
+            let text = "文件已放回原处，但重新扫描结果无法应用：\(message)"
+            finishTrashRestore(trashRestoreResult(files: combined, libraryUpdated: false, message: text),
+                               oldRevision: request.manifestRevision)
+        case .ready(let published):
+            guard let current = state.library,
+                  current.revision == request.manifestRevision,
+                  current.manifest.libraryId == request.libraryId,
+                  current.manifest.root == request.root else {
+                let text = "文件已放回原处，但图库或清单版本在重新扫描期间已变化，未更新当前选片列表"
+                finishTrashRestore(trashRestoreResult(files: combined, libraryUpdated: false, message: text),
+                                   oldRevision: request.manifestRevision)
+                return
+            }
+            let newLibrary = acceptedLibrary(manifest: published.manifest, revision: newRevision)
+            images.retire(revision: request.manifestRevision)
+            session.replaceLibrary(newLibrary)
+            state.library = newLibrary
+            state.photosById = published.photosById
+            state.snapshot = published.snapshot
+            state.reviews = published.reviews
+            state.residualPhotoIds = published.residualPhotoIds
+            state.filteredGroupingNote = published.note
+            let preDay = state.trash?.preDeleteSelectedDayKey
+            let preGroup = state.trash?.preDeleteSelectedGroupId
+            if let preDay, published.snapshot.days.contains(where: { $0.dayKey == preDay }) {
+                state.selectedDayKey = preDay
+            } else if !published.snapshot.days.contains(where: { $0.dayKey == state.selectedDayKey }) {
+                state.selectedDayKey = published.snapshot.days.first?.dayKey
+            }
+            if let preGroup, state.day?.groups.contains(where: { $0.groupId == preGroup }) == true {
+                state.selectedGroupId = preGroup
+            }
+            state.invalidInputs = []
+            state.failure = nil
+            resolveSelection()
+            let message = restoreMessage(files: combined, libraryUpdated: true, prefix: nil)
+            finishTrashRestore(trashRestoreResult(files: combined, libraryUpdated: true, message: message),
+                               oldRevision: request.manifestRevision)
+        }
+    }
+
+    private func restoreMessage(files: [trashRestoreFileResult], libraryUpdated: Bool,
+                                prefix: String?) -> String {
+        let restored = files.filter { $0.status.isRestored }.count
+        let failed = files.filter { if case .failed = $0.status { return true }; return false }.count
+        let skipped = files.filter { if case .skipped = $0.status { return true }; return false }.count
+        var parts: [String] = []
+        if let prefix { parts.append(prefix) }
+        parts.append("已放回 \(restored) 个文件")
+        if failed > 0 { parts.append("\(failed) 个失败") }
+        if skipped > 0 { parts.append("\(skipped) 个未处理") }
+        if libraryUpdated { parts.append("图库已重新扫描并恢复照片") }
+        return parts.joined(separator: "；")
+    }
+
+    private func finishTrashRestore(_ restoreResult: trashRestoreResult, oldRevision: UUID) {
+        trashRescanTask = nil
+        trashTask = nil
+        trashControl = nil
+        if var trash = state.trash {
+            trash.phase = .result
+            trash.restoreProgress = nil
+            trash.restoreResult = restoreResult
+            state.trash = trash
+        }
+        images.resumeReads(revision: oldRevision)
+        if let reply = terminationReply {
+            terminationReply = nil
+            reply(true)
         }
     }
 

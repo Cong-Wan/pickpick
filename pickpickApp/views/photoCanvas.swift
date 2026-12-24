@@ -1,6 +1,6 @@
-// version: 1.1
+// version: 1.2
 // author: wilbur
-// decription: 照片画布、画布工具条与双击、拖动输入
+// decription: 照片画布、RGB 颜色曲线小框、画布工具条与双击、拖动输入
 
 import AppKit
 import SwiftUI
@@ -14,6 +14,7 @@ struct photoCanvas: View {
     let rotation: Int
 
     @State private var shown: (canvasKey, displayImage)?
+    @State private var histogram: canvasHistogram?
     @State private var failure: canvasFailure?
     @State private var reloadCount = 0
     @State private var generation = 0
@@ -36,16 +37,30 @@ struct photoCanvas: View {
         let taskKey = canvasTaskKey(key: key, reload: reloadCount)
         GeometryReader { proxy in
             let kept = shown.flatMap { key.keeps($0.0) ? $0.1 : nil }
+            let currentHistogram = histogram.flatMap { key.keeps($0.key) ? $0.value : nil }
+            let histogramOrigin = histogramPlacement(canvas: proxy.size, pixels: kept?.pixels, rotation: rotation,
+                                                     zoom: state.viewer.zoom, pan: state.viewer.pan)
             canvasSurface(store: store, photoId: photoId, pixels: kept?.pixels, rotation: rotation,
                           zoom: state.viewer.zoom, pan: state.viewer.pan)
                 .frame(width: proxy.size.width, height: proxy.size.height)
                 .overlay { status(key: key, image: kept, source: source) }
+                .overlay(alignment: .topLeading) {
+                    if let currentHistogram {
+                        rgbHistogramBox(histogram: currentHistogram)
+                            .offset(x: histogramOrigin.x, y: histogramOrigin.y)
+                            .allowsHitTesting(false)
+                    }
+                }
                 .task(id: taskKey) { await load(key, source: source) }
                 .onChange(of: key) { _, newKey in
                     if let current = shown, !newKey.keeps(current.0) { shown = nil }
+                    if let current = histogram, !newKey.keeps(current.key) { histogram = nil }
                     if let current = failure, !newKey.keeps(current.key) { failure = nil }
                 }
-                .onDisappear { shown = nil }
+                .onDisappear {
+                    shown = nil
+                    histogram = nil
+                }
         }
     }
 
@@ -129,6 +144,12 @@ struct photoCanvas: View {
             }
             shown = (key, image)
             displayStatusCenter.shared.setLoaded(slot: slot, generation: currentGeneration, info: image.sourceInfo)
+            let sourceImage = histogramPixels(image: image.pixels)
+            let computed = await Task.detached(priority: .utility) {
+                rgbHistogram.compute(from: sourceImage.image)
+            }.value
+            guard !Task.isCancelled, currentGeneration == generation else { return }
+            histogram = canvasHistogram(key: key, value: computed)
         } catch is CancellationError {
             return
         } catch {
@@ -143,6 +164,15 @@ struct photoCanvas: View {
 private struct canvasFailure {
     let key: canvasKey
     let message: String
+}
+
+private struct canvasHistogram {
+    let key: canvasKey
+    let value: rgbHistogram
+}
+
+private struct histogramPixels: @unchecked Sendable {
+    let image: CGImage
 }
 
 private struct canvasTaskKey: Equatable, Sendable {
@@ -223,6 +253,23 @@ struct canvasPlacement {
         offset = CGSize(width: min(limit.width, max(-limit.width, pan.width)),
                         height: min(limit.height, max(-limit.height, pan.height)))
     }
+}
+
+func histogramPlacement(canvas: CGSize, pixels: CGImage?, rotation: Int, zoom: Double, pan: CGSize) -> CGPoint {
+    let margin: CGFloat = 12
+    let box = rgbHistogramBoxSize
+    let maxX = max(margin, canvas.width - box.width - margin)
+    let maxY = max(margin, canvas.height - box.height - margin)
+    guard let pixels else { return CGPoint(x: margin, y: margin) }
+    let placement = canvasPlacement(canvas: canvas, pixels: pixels, rotation: rotation, zoom: zoom, pan: pan)
+    guard placement.scale > 0 else { return CGPoint(x: margin, y: margin) }
+    let turned = rotation % 180 != 0
+    let width = CGFloat(turned ? pixels.height : pixels.width) * placement.scale
+    let height = CGFloat(turned ? pixels.width : pixels.height) * placement.scale
+    let left = canvas.width / 2 + placement.offset.width - width / 2
+    let top = canvas.height / 2 + placement.offset.height - height / 2
+    return CGPoint(x: min(maxX, max(margin, left + margin)),
+                   y: min(maxY, max(margin, top + margin)))
 }
 
 func canvasDraw(_ pixels: CGImage, in context: CGContext, bounds: CGRect, rotation: Int, zoom: Double, pan: CGSize) {

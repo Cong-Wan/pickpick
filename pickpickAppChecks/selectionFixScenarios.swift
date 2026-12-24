@@ -1,6 +1,6 @@
-// version: 1.0
+// version: 1.1
 // author: wilbur
-// decription: 正常组取样、分析状态、待删除清单、禁用移动与选片列表保留的集成检查
+// decription: 正常组取样、分析状态、待删除清单、放回原处、返回定位与选片列表保留的集成检查
 
 import Foundation
 
@@ -9,6 +9,7 @@ enum selectionFixScenarios {
     static func verify(_ run: checkRun, _ log: checkRecorder) async throws {
         verifyCardAndStatus(log)
         try await verifyTrashWithoutMove(run, log)
+        try await verifyTrashRestoreService(run, log)
     }
 
     private static func verifyCardAndStatus(_ log: checkRecorder) {
@@ -63,7 +64,14 @@ enum selectionFixScenarios {
         let first = group.memberIds[0]
         let second = group.memberIds[1]
         store.send(.decide(.delete))
-        if store.state.route == .buffer { store.send(.back) }
+        if store.state.route == .buffer {
+            let groupId = group.groupId
+            store.send(.back)
+            log.expect(store.state.route == .groups && store.state.libraryFocusGroupId == groupId,
+                       "选完分组返回卡片页时记录原卡片定位")
+            store.send(.consumeLibraryFocus)
+            log.expect(store.state.libraryFocusGroupId == nil, "卡片页消费定位后不重复滚动")
+        }
         store.send(.switchMode(.preview))
         store.send(.selectPhoto(second))
         store.send(.toggleLike)
@@ -182,6 +190,65 @@ enum selectionFixScenarios {
         case .rootChanged(let message, _):
             throw checkError.step(message)
         }
+        var restoredReviews = store.state.reviews
+        restoredReviews.photos[first] = photoReviewState(disposition: .deleted, liked: false,
+                                                         likeRevision: 0, rotation: 0)
+        let restoredRevision = UUID()
+        let restoreInput = trashRestorePublishInput(
+            operationId: UUID(), libraryId: library.manifest.libraryId,
+            oldRevision: library.revision, oldRoot: library.manifest.root!,
+            scannedManifest: library.manifest, preDeleteLibrary: library,
+            preDeleteSnapshot: snapshot, preDeleteReviews: restoredReviews,
+            preDeletePhotosById: store.state.photosById, preDeleteResidualPhotoIds: [],
+            preDeleteGroupingNote: nil,
+            restoredRelativeNames: Set((store.state.photosById[first]?.files ?? []).map(\.relativeName)),
+            newRevision: restoredRevision)
+        switch trashRestoreBuilder.build(restoreInput) {
+        case .ready(let restored):
+            log.expect(restored.snapshot.manifestRevision == restoredRevision
+                       && restored.snapshot.days == snapshot.days
+                       && restored.reviews.photo(first).disposition == .pending
+                       && restored.remainingPhotos == 2,
+                       "放回原处构造恢复原分组并将放回照片恢复待选")
+        case .invalid(let message):
+            log.fail("放回原处构造失败：\(message)")
+        }
+    }
+
+    private static func verifyTrashRestoreService(_ run: checkRun, _ log: checkRecorder) async throws {
+        let base = try run.workDirectory("restore-service")
+        let rootURL = base.appendingPathComponent("root", isDirectory: true)
+        let trashURL = base.appendingPathComponent("trash", isDirectory: true)
+        try checkRun.makeDirectory(rootURL)
+        try checkRun.makeDirectory(trashURL)
+        let aOriginal = rootURL.appendingPathComponent("restoreA.JPG")
+        let bOriginal = rootURL.appendingPathComponent("restoreB.RW2")
+        let aTrash = trashURL.appendingPathComponent("restoreA.JPG")
+        let bTrash = trashURL.appendingPathComponent("restoreB.RW2")
+        try Data("restored-a".utf8).write(to: aTrash)
+        try Data("restored-b".utf8).write(to: bTrash)
+        try Data("existing-b".utf8).write(to: bOriginal)
+        let root = try verifiedFile.inspectRoot(rootURL)
+        let request = trashRestoreRequest(operationId: UUID(), libraryId: "restore-check", root: root,
+                                          manifestRevision: UUID(), targets: [
+            trashRestoreTarget(photoId: "a", displayName: "restoreA.JPG", relativeName: "restoreA.JPG",
+                               originalURL: aOriginal, trashedURL: aTrash),
+            trashRestoreTarget(photoId: "b", displayName: "restoreB.RW2", relativeName: "restoreB.RW2",
+                               originalURL: bOriginal, trashedURL: bTrash),
+        ], control: trashOperationControl())
+        let outcome = await trashFileService.restore(request) { _ in }
+        let aAfter = try? Data(contentsOf: aOriginal)
+        let bAfter = try? Data(contentsOf: bOriginal)
+        var bFailed = false
+        if case .failed = outcome.files.last?.status { bFailed = true }
+        log.expect(outcome.restoredRelativeNames == ["restoreA.JPG"]
+                   && outcome.files.first?.status == .restored
+                   && bFailed
+                   && aAfter == Data("restored-a".utf8)
+                   && !FileManager.default.fileExists(atPath: aTrash.path)
+                   && bAfter == Data("existing-b".utf8)
+                   && FileManager.default.fileExists(atPath: bTrash.path),
+                   "放回原处移动可用文件、拒绝覆盖已存在目标并保留失败文件")
     }
 
     private static func projectedSelection(library: acceptedLibrary, snapshot: groupingSnapshot,

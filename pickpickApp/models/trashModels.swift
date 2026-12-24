@@ -1,6 +1,6 @@
-// version: 1.0
+// version: 1.1
 // author: wilbur
-// decription: 当日待删除清单、废纸篓操作状态与逐文件结果模型
+// decription: 当日待删除清单、废纸篓操作状态、放回原处与逐文件结果模型
 
 import Foundation
 
@@ -75,6 +75,7 @@ enum trashPhase: Equatable, Sendable {
     case confirm
     case executing
     case finalizing
+    case restoring
     case result
 }
 
@@ -92,10 +93,22 @@ struct trashOperationState: Equatable, Sendable {
     var phase: trashPhase = .manifest
     var result: trashResult?
     var progress: trashProgressState?
+    var restoreProgress: trashProgressState?
+    var restoreResult: trashRestoreResult?
     var terminationRequested = false
     var startedOperation = false
+    var preDeleteLibrary: acceptedLibrary?
+    var preDeleteSnapshot: groupingSnapshot?
+    var preDeleteReviews: reviewBook?
+    var preDeletePhotosById: [String: photoAsset] = [:]
+    var preDeleteResidualPhotoIds: Set<String> = []
+    var preDeleteGroupingNote: String?
+    var preDeleteSelectedDayKey: String?
+    var preDeleteSelectedGroupId: String?
 
-    var blocksImageRequests: Bool { phase == .executing || phase == .finalizing }
+    var blocksImageRequests: Bool {
+        phase == .executing || phase == .finalizing || phase == .restoring
+    }
 }
 
 enum trashFileStatus: Equatable, Sendable {
@@ -163,5 +176,48 @@ struct trashResult: Equatable, Sendable {
     var emptyLibrary: Bool {
         if case .published(_, _, _, _, _, let emptyLibrary) = publish { return emptyLibrary }
         return false
+    }
+}
+
+enum trashRestoreFileStatus: Equatable, Sendable {
+    case restored
+    case skipped(reason: String)
+    case failed(message: String)
+
+    var isRestored: Bool {
+        if case .restored = self { return true }
+        return false
+    }
+}
+
+struct trashRestoreFileResult: Equatable, Sendable, Identifiable {
+    let photoId: String
+    let displayName: String
+    let relativeName: String
+    let originalURL: URL
+    let status: trashRestoreFileStatus
+
+    var id: String { relativeName }
+}
+
+struct trashRestoreResult: Equatable, Sendable {
+    let files: [trashRestoreFileResult]
+    let libraryUpdated: Bool
+    let message: String
+
+    var restoredFiles: [trashRestoreFileResult] {
+        files.filter { $0.status.isRestored }
+    }
+    var skippedFiles: [trashRestoreFileResult] {
+        files.filter { if case .skipped = $0.status { return true }; return false }
+    }
+    var failedFiles: [trashRestoreFileResult] {
+        files.filter { if case .failed = $0.status { return true }; return false }
+    }
+    var pendingFiles: [trashRestoreFileResult] {
+        files.filter { if case .skipped = $0.status { return false }; return !$0.status.isRestored }
+    }
+    var allRestored: Bool {
+        !files.isEmpty && files.allSatisfy { $0.status.isRestored }
     }
 }

@@ -1,4 +1,4 @@
-// version: 1.1
+// version: 1.2
 // author: wilbur
 // decription: 单窗口页面装配、弹窗遮罩、候选忙碌层与通知
 
@@ -158,6 +158,7 @@ struct rootView: View {
 
     private func dialogDismissible(_ dialog: appDialog) -> Bool {
         if case .trashExecuting = dialog { return false }
+        if case .trashResult = dialog, store.state.trash?.phase == .restoring { return false }
         return true
     }
 

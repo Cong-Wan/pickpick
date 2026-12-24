@@ -1,6 +1,6 @@
-// version: 1.1
+// version: 1.2
 // author: wilbur
-// decription: 原图 JPG/RAW 解码、导航小图、缓存、可见图租约与失效
+// decription: 原图 JPG/RAW 解码、导航小图并发闸门、缓存、可见图租约与失效
 
 import CoreGraphics
 import CoreImage
@@ -431,11 +431,69 @@ private func currentProcessFootprintBytes() -> UInt64 {
     return result == KERN_SUCCESS ? info.phys_footprint : 0
 }
 
+private final class decodeGate: @unchecked Sendable {
+    private let lock = NSLock()
+    private var available: Int
+    private var waiters: [(id: UUID, continuation: CheckedContinuation<Bool, Never>)] = []
+
+    init(limit: Int) {
+        available = max(1, limit)
+    }
+
+    func acquire() async -> Bool {
+        let id = UUID()
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
+                lock.lock()
+                if Task.isCancelled {
+                    lock.unlock()
+                    continuation.resume(returning: false)
+                    return
+                }
+                if available > 0 {
+                    available -= 1
+                    lock.unlock()
+                    continuation.resume(returning: true)
+                } else {
+                    waiters.append((id, continuation))
+                    lock.unlock()
+                }
+            }
+        } onCancel: {
+            cancel(id)
+        }
+    }
+
+    private func cancel(_ id: UUID) {
+        lock.lock()
+        guard let index = waiters.firstIndex(where: { $0.id == id }) else {
+            lock.unlock()
+            return
+        }
+        let waiter = waiters.remove(at: index)
+        lock.unlock()
+        waiter.continuation.resume(returning: false)
+    }
+
+    func release() {
+        lock.lock()
+        if !waiters.isEmpty {
+            let waiter = waiters.removeFirst()
+            lock.unlock()
+            waiter.continuation.resume(returning: true)
+        } else {
+            available += 1
+            lock.unlock()
+        }
+    }
+}
+
 final class photoImageService: @unchecked Sendable {
     static let shared = photoImageService()
 
     private let lock = NSLock()
     private let ledger = visibleLedger()
+    private let thumbnailGate = decodeGate(limit: 8)
     private let rawContext: CIContext
     private let metalDevice: MTLDevice?
     private var budget = imageBudget.initial
@@ -934,7 +992,15 @@ final class photoImageService: @unchecked Sendable {
             do {
                 // 最后一位等待者可在显影结束前取消，后台任务要单独计入读取数。
                 try beginRead(revision: plan.revision, photoId: plan.photoId)
-                defer { endRead(revision: plan.revision, photoId: plan.photoId) }
+                var holdingThumbnailGate = false
+                defer {
+                    if holdingThumbnailGate { thumbnailGate.release() }
+                    endRead(revision: plan.revision, photoId: plan.photoId)
+                }
+                if plan.role == .thumbnail {
+                    guard await thumbnailGate.acquire() else { throw CancellationError() }
+                    holdingThumbnailGate = true
+                }
                 outcome = .success(try await produce(plan: plan, bucket: bucket))
             } catch {
                 outcome = .failure(error)

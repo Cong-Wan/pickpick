@@ -1,4 +1,4 @@
-// version: 1.0
+// version: 1.1
 // author: wilbur
 // decription: 当日待删除清单、确认与执行弹窗内容
 
@@ -373,11 +373,11 @@ struct trashConfirmView: View {
                     .frame(maxHeight: 150)
                     .padding(10)
                     .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(theme.background))
-                    Text("只调用系统废纸篓，不会永久删除；已移入的文件需要通过系统废纸篓恢复。")
+                    Text("只调用系统废纸篓，不会永久删除；已移入的文件可在结果页使用“放回原处”移回原位置，也可在系统废纸篓中恢复。")
                         .font(.system(size: 12))
                         .foregroundStyle(theme.secondary)
                         .padding(.top, 2)
-                    Text("应用内撤回只处理未提交的删除标记，不能撤回已经移入废纸篓的文件。")
+                    Text("应用内撤回只处理未提交的删除标记；结果页的“放回原处”用于移回已经移入废纸篓的文件。")
                         .font(.system(size: 12))
                         .foregroundStyle(theme.secondary)
                     if !store.state.trashEnabled {

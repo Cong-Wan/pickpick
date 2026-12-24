@@ -1,6 +1,6 @@
-// version: 1.0
+// version: 1.1
 // author: wilbur
-// decription: 移入废纸篓的预检、逐文件复核、系统废纸篓调用与结果记录
+// decription: 移入废纸篓的预检、逐文件复核、系统废纸篓调用、放回原处与结果记录
 
 import Darwin
 import Foundation
@@ -44,6 +44,28 @@ struct trashExecutionOutcome: Sendable {
     let result: trashResult
     let movedRelativeNames: [String]
     let inputChanges: [inputChange]
+}
+
+struct trashRestoreTarget: Sendable {
+    let photoId: String
+    let displayName: String
+    let relativeName: String
+    let originalURL: URL
+    let trashedURL: URL
+}
+
+struct trashRestoreRequest: Sendable {
+    let operationId: UUID
+    let libraryId: String
+    let root: rootIdentity
+    let manifestRevision: UUID
+    let targets: [trashRestoreTarget]
+    let control: trashOperationControl
+}
+
+struct trashRestoreOutcome: Sendable {
+    let files: [trashRestoreFileResult]
+    let restoredRelativeNames: [String]
 }
 
 private struct trashOrderedFile {
@@ -176,6 +198,150 @@ enum trashFileService {
     private static func orderedFiles(_ request: trashExecutionRequest) -> [trashOrderedFile] {
         request.photos.flatMap { photo in
             photo.files.map { trashOrderedFile(photo: photo, file: $0) }
+        }
+    }
+
+    static func restore(_ request: trashRestoreRequest,
+                        report: @escaping @Sendable (trashProgressState) async -> Void) async -> trashRestoreOutcome {
+        let total = request.targets.count
+        await report(trashProgressState(title: "正在放回原处", detail: "共 \(total) 个文件",
+                                        completedFiles: 0, totalFiles: total,
+                                        fraction: total > 0 ? 0 : 1))
+        var rootError: String?
+        do {
+            try verifiedFile.verifyRoot(request.root)
+        } catch let error as verifiedFileError {
+            rootError = "根目录无法核对（\(error.reason)）"
+        } catch {
+            rootError = "根目录无法核对（\(error.localizedDescription)）"
+        }
+        var results: [trashRestoreFileResult] = []
+        var restoredNames: [String] = []
+        var completed = 0
+        for target in request.targets {
+            let status: trashRestoreFileStatus
+            if let rootError {
+                status = .failed(message: "\(target.relativeName)：\(rootError)")
+            } else if request.control.stopRequested {
+                status = .skipped(reason: "应用退出前已停止后续处理")
+            } else {
+                status = restoreOne(target, request: request)
+            }
+            if status.isRestored { restoredNames.append(target.relativeName) }
+            results.append(trashRestoreFileResult(photoId: target.photoId, displayName: target.displayName,
+                                                  relativeName: target.relativeName, originalURL: target.originalURL,
+                                                  status: status))
+            completed += 1
+            let detail = restoreStatusText(status, name: target.relativeName)
+            await report(trashProgressState(title: "正在放回原处", detail: detail,
+                                            completedFiles: completed, totalFiles: total,
+                                            fraction: total > 0 ? Double(completed) / Double(total) : 1))
+        }
+        return trashRestoreOutcome(files: results, restoredRelativeNames: restoredNames)
+    }
+
+    private static func restoreOne(_ target: trashRestoreTarget,
+                                   request: trashRestoreRequest) -> trashRestoreFileStatus {
+        let name = target.relativeName
+        guard isDirectRootChild(name: name, url: target.originalURL, root: request.root) else {
+            return .failed(message: "\(name)：原路径不属于当前根目录，未放回")
+        }
+        do {
+            try verifiedFile.verifyRoot(request.root)
+        } catch let error as verifiedFileError {
+            return .failed(message: "\(name)：根目录无法核对（\(error.reason)）")
+        } catch {
+            return .failed(message: "\(name)：根目录无法核对（\(error.localizedDescription)）")
+        }
+        let original = target.originalURL.standardizedFileURL
+        let trashed = target.trashedURL.standardizedFileURL
+        guard original.path != trashed.path else {
+            return .failed(message: "\(name)：原位置与废纸篓位置相同，未执行放回")
+        }
+        do {
+            let info = try lstatInfo(trashed.path)
+            let type = UInt32(info.st_mode) & UInt32(S_IFMT)
+            guard type == UInt32(S_IFREG) else {
+                return .failed(message: "\(name)：废纸篓中的目标不是普通文件，未放回")
+            }
+        } catch let error as verifiedFileError {
+            return .failed(message: "\(name)：无法读取废纸篓中的文件（\(error.reason)）")
+        } catch {
+            return .failed(message: "\(name)：无法读取废纸篓中的文件（\(error.localizedDescription)）")
+        }
+        switch destinationState(original) {
+        case .some(.absent):
+            return performRestore(target, original: original, trashed: trashed)
+        case .some(.blocked(let status)):
+            return status
+        case .none:
+            return .failed(message: "\(name)：无法核对原位置")
+        }
+    }
+
+    private enum destinationCheck {
+        case absent
+        case blocked(trashRestoreFileStatus)
+    }
+
+    private static func destinationState(_ url: URL) -> destinationCheck? {
+        do {
+            _ = try lstatInfo(url.path)
+            return .blocked(.failed(message: "\(url.lastPathComponent)：原位置已存在同名文件，未覆盖"))
+        } catch let error as verifiedFileError {
+            if case .changed(let reason, _, _, _) = error, reason == .missing { return .absent }
+            return .blocked(.failed(message: "\(url.lastPathComponent)：无法核对原位置（\(error.reason)）"))
+        } catch {
+            return nil
+        }
+    }
+
+    private static func performRestore(_ target: trashRestoreTarget, original: URL,
+                                       trashed: URL) -> trashRestoreFileStatus {
+        let name = target.relativeName
+        var coordinationError: NSError?
+        var outcome: trashRestoreFileStatus?
+        let coordinator = NSFileCoordinator()
+        coordinator.coordinate(writingItemAt: original, options: .forMoving,
+                               error: &coordinationError) { _ in
+            if let check = destinationState(original), case .blocked(let status) = check {
+                outcome = status
+                return
+            }
+            do {
+                try FileManager.default.moveItem(at: trashed, to: original)
+                let info = try lstatInfo(original.path)
+                let type = UInt32(info.st_mode) & UInt32(S_IFMT)
+                guard type == UInt32(S_IFREG) else {
+                    outcome = .failed(message: "\(name)：放回后目标不是普通文件，请核对")
+                    return
+                }
+                outcome = .restored
+            } catch {
+                outcome = .failed(message: "\(name)：放回原处失败（\(error.localizedDescription)）")
+            }
+        }
+        if let outcome { return outcome }
+        if let coordinationError {
+            return .failed(message: "\(name)：文件协调失败（\(coordinationError.localizedDescription)）")
+        }
+        return .failed(message: "\(name)：文件协调未完成")
+    }
+
+    private static func isDirectRootChild(name: String, url: URL, root: rootIdentity) -> Bool {
+        guard !name.isEmpty, name != ".", name != "..",
+              name == URL(fileURLWithPath: name).lastPathComponent,
+              !name.contains("/"), url.lastPathComponent == name else { return false }
+        let rootURL = URL(fileURLWithPath: root.path, isDirectory: true)
+        let expected = rootURL.appendingPathComponent(name).standardizedFileURL.path
+        return url.standardizedFileURL.path == expected
+    }
+
+    private static func restoreStatusText(_ status: trashRestoreFileStatus, name: String) -> String {
+        switch status {
+        case .restored: return "已放回 \(name)"
+        case .skipped(let reason): return "\(name)：\(reason)"
+        case .failed(let message): return message
         }
     }
 
@@ -556,11 +722,11 @@ enum trashFileService {
     private static func guidance(moved: Bool, failed: Bool, unknown: Bool,
                                  terminated: Bool) -> [String] {
         var items = [
-            "已移入废纸篓的文件可在系统废纸篓中恢复；应用内撤回只处理未提交的删除标记。",
+            "已移入废纸篓的文件可在结果页点击“放回原处”移回原位置，也可在系统废纸篓中恢复；应用内撤回只处理未提交的删除标记。",
             "本次操作不会自动重试或永久删除文件。"
         ]
         if moved {
-            items.append("图库将以重新扫描后的文件身份更新；已移入的文件不能通过应用内撤回恢复。")
+            items.append("图库将以重新扫描后的文件身份更新；已移入的文件不能在系统内撤回未提交标记，但可在结果页放回原处。")
         }
         if failed {
             items.append("请查看失败说明；修复权限或卷状态后重新打开清单核对，再决定是否再次移入。")
