@@ -1,4 +1,4 @@
-// version: 1.0
+// version: 1.1
 // author: wilbur
 // decription: 对独立文件副本执行扫描、确认、解码及发布阶段的变化检查
 
@@ -129,7 +129,8 @@ enum inputChangeScenarios {
             if scope != .root {
                 let raw = try await store.image(for: .init(revision: library.revision, photoId: pair.id, source: .raw, role: .single, longEdge: 640))
                 let image = try await store.image(for: .init(revision: library.revision, photoId: other.id, source: .jpeg, role: .thumbnail, longEdge: 320))
-                log.expect(raw.source == .rawPreview && image.pixels.width > 0, "\(label) 健康 RAW 和另一张照片可读")
+                log.expect(raw.source == .rawDecode && raw.pixels.width == 4000 && raw.pixels.height == 6000
+                           && image.pixels.width > 0, "\(label) 健康 RAW 交付原图，另一张照片可读")
             }
             if store.state.route == .failure { store.send(.back) }
             if store.state.route == .groups { store.send(.openGroup(group.id)) }

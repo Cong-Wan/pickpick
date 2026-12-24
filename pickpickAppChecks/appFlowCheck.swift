@@ -1,4 +1,4 @@
-// version: 1.0
+// version: 1.1
 // author: wilbur
 // decription: 独立集成检查程序入口：按 E01–E12 与 S01–S10 用生产模块、真实应用资源与真实文件执行可复现检查
 
@@ -326,6 +326,7 @@ struct nativeDump: Codable, Sendable {
     let featureFingerprint: String
     let evidenceFingerprint: String
     let configFingerprint: String
+    let retrievalFingerprint: String?
     let peakEstimateBytes: UInt64
     let totalPairs: UInt64
     let config: nativeConfig
@@ -388,6 +389,21 @@ struct nativePairSummary: Codable, Sendable {
     let diagnostics: [nativePairDiagnostic]
 }
 
+struct nativeRetrieval: Codable, Sendable {
+    let mode: String
+    let totalPairs: UInt64
+    let comparedPairs: UInt64
+    let skippedPairs: UInt64
+    let candidatePairs: UInt64
+    let componentCompletionPairs: UInt64
+    let auditPairs: UInt64
+    let timePairs: UInt64
+    let layoutPairs: UInt64
+    let vladPairs: UInt64
+    let pHashPairs: UInt64
+    let fallbackReason: String
+}
+
 struct nativeDay: Codable, Sendable {
     let dayKey: String
     let timeFallbackCount: UInt64
@@ -396,6 +412,7 @@ struct nativeDay: Codable, Sendable {
     let failures: [nativeFailure]
     let photos: [nativePhoto]
     let pairSummary: nativePairSummary
+    let retrieval: nativeRetrieval?
 }
 
 enum candidateOutcome: Sendable {

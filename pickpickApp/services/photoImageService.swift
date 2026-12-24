@@ -1,16 +1,20 @@
-// version: 1.0
+// version: 1.1
 // author: wilbur
-// decription: 预览与选片图像的来源选择、降采样、缓存、可见图租约与失效
+// decription: 原图 JPG/RAW 解码、导航小图、缓存、可见图租约与失效
 
 import CoreGraphics
+import CoreImage
+import Darwin
 import Foundation
 import ImageIO
+import Metal
 import UniformTypeIdentifiers
 
 struct imageBudget: Equatable, Sendable {
     var thumbnailCacheBytes: UInt64 = 64 << 20
-    var mainCacheBytes: UInt64 = 256 << 20
-    var visibleBytes: UInt64 = 256 << 20
+    var mainCacheBytes: UInt64 = 1 << 30
+    // 双图原图约 183.1 MiB，切换页面时允许旧画布缓冲短暂重叠，保留缩略图与重试余量。
+    var visibleBytes: UInt64 = 1 << 30
 
     static let initial = imageBudget()
 }
@@ -31,6 +35,9 @@ struct imageUsage: Equatable, Sendable {
     let cancelledJobs: UInt64
     let evictedEntries: UInt64
     let rawFullDecodes: UInt64
+    let cacheHits: UInt64
+    let peakProcessFootprintBytes: UInt64
+    let peakMetalAllocatedBytes: UInt64
 }
 
 enum imageServiceError: LocalizedError, Sendable {
@@ -47,7 +54,7 @@ enum imageServiceError: LocalizedError, Sendable {
         case .unavailable(_, let name, let reason):
             return "\(name)：\(reason)"
         case .displayBudget(_, let name):
-            return "\(name)：可见图额度不足，没有可用的显示尺寸"
+            return "\(name)：完整原图超过可用显示额度或额度正被其他预览占用，请关闭其他预览后重试"
         case .resolutionLimited(_, let name, let current, let requested):
             return "\(name)：分辨率受限，保留当前 \(current) 像素图像，未升级到 \(requested) 像素"
         case .invalidated(_, let name):
@@ -87,6 +94,16 @@ struct imageDecodeRecord: Equatable, Sendable {
     let rawFullDecode: Bool
     let frame: Int
     let upgradeNote: String?
+    let cacheHit: Bool
+    let decodePolicy: String
+    let colorPolicy: String
+    let outputBitsPerComponent: Int
+    let rawDraftMode: Bool?
+    let rawScaleFactor: Double?
+    let rawNativeWidth: Int?
+    let rawNativeHeight: Int?
+    let rawDecoderVersion: String?
+    let reservedBytes: UInt64
 }
 
 enum imageSizeLadder {
@@ -148,9 +165,19 @@ private struct sourceProbe: Sendable {
     let geometry: sourceGeometry
 }
 
+private struct rawSourceProbe: Sendable {
+    let geometry: sourceGeometry
+    let identifier: String?
+}
+
 private struct decodeQuota: Sendable {
     let rowBytes: Int
     let outputBytes: UInt64
+    let inputBytes: UInt64
+    let mainBytes: UInt64
+    let rawWorkspaceBytes: UInt64
+    let rawColorBytes: UInt64
+    let gpuTempBytes: UInt64
     let reserved: UInt64
 }
 
@@ -160,11 +187,14 @@ private struct imageCacheKey: Hashable, Sendable {
     let relativeName: String
     let contentVersion: UInt64
     let kind: fileKind
+    let decodeMode: displayDecodeMode
+    let colorPolicy: String
     let bucket: Int
     let frame: Int
 
     var text: String {
-        "\(revision.uuidString)|\(photoId)|\(relativeName)|\(contentVersion)|\(kind.rawValue)|\(bucket)|\(frame)"
+        "\(revision.uuidString)|\(photoId)|\(relativeName)|\(contentVersion)|\(kind.rawValue)|"
+            + "\(decodeMode.rawValue)|\(colorPolicy)|\(bucket)|\(frame)"
     }
 }
 
@@ -195,7 +225,12 @@ private extension imageDecodeRecord {
                           orientationBasis: orientationBasis, effectiveWidth: effectiveWidth,
                           effectiveHeight: effectiveHeight, deliveredWidth: deliveredWidth,
                           deliveredHeight: deliveredHeight, bytes: bytes, notice: notice,
-                          rawFullDecode: rawFullDecode, frame: frame, upgradeNote: upgradeNote)
+                          rawFullDecode: rawFullDecode, frame: frame, upgradeNote: upgradeNote,
+                          cacheHit: cacheHit, decodePolicy: decodePolicy, colorPolicy: colorPolicy,
+                          outputBitsPerComponent: outputBitsPerComponent, rawDraftMode: rawDraftMode,
+                          rawScaleFactor: rawScaleFactor, rawNativeWidth: rawNativeWidth,
+                          rawNativeHeight: rawNativeHeight, rawDecoderVersion: rawDecoderVersion,
+                          reservedBytes: reservedBytes)
     }
 
     func with(notice newNotice: String?, upgradeNote newNote: String?) -> imageDecodeRecord {
@@ -208,7 +243,30 @@ private extension imageDecodeRecord {
                           orientationBasis: orientationBasis, effectiveWidth: effectiveWidth,
                           effectiveHeight: effectiveHeight, deliveredWidth: deliveredWidth,
                           deliveredHeight: deliveredHeight, bytes: bytes, notice: newNotice,
-                          rawFullDecode: rawFullDecode, frame: frame, upgradeNote: newNote)
+                          rawFullDecode: rawFullDecode, frame: frame, upgradeNote: newNote,
+                          cacheHit: cacheHit, decodePolicy: decodePolicy, colorPolicy: colorPolicy,
+                          outputBitsPerComponent: outputBitsPerComponent, rawDraftMode: rawDraftMode,
+                          rawScaleFactor: rawScaleFactor, rawNativeWidth: rawNativeWidth,
+                          rawNativeHeight: rawNativeHeight, rawDecoderVersion: rawDecoderVersion,
+                          reservedBytes: reservedBytes)
+    }
+
+    func with(cacheHit newValue: Bool) -> imageDecodeRecord {
+        imageDecodeRecord(revision: revision, libraryId: libraryId, photoId: photoId, relativeName: relativeName,
+                          contentVersion: contentVersion, role: role, requestedSource: requestedSource,
+                          targetLongEdge: targetLongEdge, path: path, actualSource: actualSource,
+                          container: container, entryTag: entryTag, entryType: entryType,
+                          embeddedOffset: embeddedOffset, embeddedLength: embeddedLength,
+                          sourceWidth: sourceWidth, sourceHeight: sourceHeight, orientation: orientation,
+                          orientationBasis: orientationBasis, effectiveWidth: effectiveWidth,
+                          effectiveHeight: effectiveHeight, deliveredWidth: deliveredWidth,
+                          deliveredHeight: deliveredHeight, bytes: bytes, notice: notice,
+                          rawFullDecode: rawFullDecode, frame: frame, upgradeNote: upgradeNote,
+                          cacheHit: newValue, decodePolicy: decodePolicy, colorPolicy: colorPolicy,
+                          outputBitsPerComponent: outputBitsPerComponent, rawDraftMode: rawDraftMode,
+                          rawScaleFactor: rawScaleFactor, rawNativeWidth: rawNativeWidth,
+                          rawNativeHeight: rawNativeHeight, rawDecoderVersion: rawDecoderVersion,
+                          reservedBytes: reservedBytes)
     }
 }
 
@@ -218,25 +276,28 @@ private struct imagePlan: Sendable {
     let photoId: String
     let role: displayRole
     let requestedSource: displaySource
+    let source: displaySource
+    let decodeMode: displayDecodeMode
     let requestedLongEdge: Int
     let root: rootIdentity?
     let file: sourceFile?
     let sample: sampleFrame?
     let frame: Int
+    let activityToken: UUID
 
     var relativeName: String { file?.relativeName ?? sample?.url.lastPathComponent ?? "" }
     var contentVersion: UInt64 { file?.contentVersion ?? 0 }
     var kind: fileKind { file?.kind ?? .jpeg }
+    var isOriginal: Bool { decodeMode.isOriginal }
+    var slotKey: displaySlotKey {
+        displaySlotKey(revision: revision, photoId: photoId, role: role, source: source)
+    }
 
     func key(bucket: Int) -> imageCacheKey {
         imageCacheKey(revision: revision, photoId: photoId, relativeName: relativeName,
-                      contentVersion: contentVersion, kind: kind, bucket: bucket, frame: frame)
-    }
-
-    func replacing(file newFile: sourceFile) -> imagePlan {
-        imagePlan(revision: revision, libraryId: libraryId, photoId: photoId, role: role,
-                  requestedSource: requestedSource, requestedLongEdge: requestedLongEdge,
-                  root: root, file: newFile, sample: nil, frame: frame)
+                      contentVersion: contentVersion, kind: kind, decodeMode: decodeMode,
+                      colorPolicy: displayColorPolicy.sRGB8RGBA.rawValue,
+                      bucket: isOriginal ? 0 : bucket, frame: frame)
     }
 }
 
@@ -331,6 +392,12 @@ private struct renderedImage: Sendable {
     let height: Int
     let bytes: UInt64
     let intermediateBytes: UInt64
+    let rawDecoderVersion: String?
+}
+
+private struct resolvedImage: Sendable {
+    let entry: cachedEntry
+    let record: imageDecodeRecord
 }
 
 private final class decodeJob: @unchecked Sendable {
@@ -353,11 +420,24 @@ private final class jobTicket: @unchecked Sendable {
     var cancelled = false
 }
 
+private func currentProcessFootprintBytes() -> UInt64 {
+    var info = task_vm_info_data_t()
+    var count = mach_msg_type_number_t(MemoryLayout<task_vm_info_data_t>.size / MemoryLayout<natural_t>.size)
+    let result = withUnsafeMutablePointer(to: &info) { pointer in
+        pointer.withMemoryRebound(to: integer_t.self, capacity: Int(count)) { valuePointer in
+            task_info(mach_task_self_, task_flavor_t(TASK_VM_INFO), valuePointer, &count)
+        }
+    }
+    return result == KERN_SUCCESS ? info.phys_footprint : 0
+}
+
 final class photoImageService: @unchecked Sendable {
     static let shared = photoImageService()
 
     private let lock = NSLock()
     private let ledger = visibleLedger()
+    private let rawContext: CIContext
+    private let metalDevice: MTLDevice?
     private var budget = imageBudget.initial
 
     private var thumbnailEntries: [imageCacheKey: cachedEntry] = [:]
@@ -374,33 +454,92 @@ final class photoImageService: @unchecked Sendable {
     private var peakInFlightKeys = 0
     private var invalidScopes: [UUID: Set<inputScope>] = [:]
 
+    private struct readHold {
+        let photoIds: Set<String>
+        var waiting: CheckedContinuation<Void, Never>?
+    }
+
+    private var activeReads: [UUID: [String: Int]] = [:]
+    private var readHolds: [UUID: readHold] = [:]
+
     private var records: [imageDecodeRecord] = []
     private var coalescedRequests: UInt64 = 0
     private var cancelledJobs: UInt64 = 0
     private var evictedEntries: UInt64 = 0
     private var rawFullDecodes: UInt64 = 0
+    private var cacheHits: UInt64 = 0
+    private var peakProcessFootprintBytes: UInt64 = 0
+    private var peakMetalAllocatedBytes: UInt64 = 0
 
-    private init() {}
+    private init() {
+        metalDevice = MTLCreateSystemDefaultDevice()
+        let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+        let options: [CIContextOption: Any] = [
+            .workingColorSpace: colorSpace,
+            .outputColorSpace: colorSpace,
+            .workingFormat: CIFormat.RGBA8.rawValue,
+            .cacheIntermediates: false,
+            .useSoftwareRenderer: false,
+            .name: "pickpick.raw.develop"
+        ]
+        rawContext = CIContext(options: options)
+        peakProcessFootprintBytes = currentProcessFootprintBytes()
+        peakMetalAllocatedBytes = UInt64(max(0, metalDevice?.currentAllocatedSize ?? 0))
+    }
 
-    func image(for request: displayRequest, photo: photoAsset, library: acceptedLibrary) async throws -> displayImage {
-        let base = try makePlan(request: request, photo: photo, library: library)
-        var plans = [base]
-        if base.role == .thumbnail, let file = base.file,
-           let alternate = photo.files.first(where: { $0.relativeName != file.relativeName }) {
-            plans.append(base.replacing(file: alternate))
-        }
-        var last: Error?
-        for plan in plans {
-            do {
-                return try await deliver(plan: plan)
-            } catch let error as imageServiceError {
-                switch error {
-                case .unavailable, .invalidated: last = error
-                default: throw error
-                }
+    func pauseReads(revision: UUID, photoIds: Set<String>) async throws {
+        let tasks: [Task<Void, Never>] = try lock.withLock {
+            guard readHolds[revision] == nil else { throw imageServiceError.invalidRequest("正在处理此图库的文件操作") }
+            readHolds[revision] = readHold(photoIds: photoIds)
+            return inFlight.values.compactMap { job in
+                job.key.revision == revision && photoIds.contains(job.key.photoId) ? job.task : nil
             }
         }
-        throw last ?? imageServiceError.invalidRequest("照片没有可读取的图像来源")
+        for task in tasks { task.cancel() }
+        await withCheckedContinuation { continuation in
+            let waiting = lock.withLock {
+                guard !readsFinishedLocked(revision) else { return false }
+                readHolds[revision]?.waiting = continuation
+                return true
+            }
+            if !waiting { continuation.resume() }
+        }
+    }
+
+    func resumeReads(revision: UUID) {
+        let waiting = lock.withLock { readHolds.removeValue(forKey: revision)?.waiting }
+        waiting?.resume()
+    }
+
+    private func readsFinishedLocked(_ revision: UUID) -> Bool {
+        guard let hold = readHolds[revision], let counts = activeReads[revision] else { return true }
+        return hold.photoIds.isDisjoint(with: counts.keys)
+    }
+
+    private func beginRead(revision: UUID, photoId: String) throws {
+        try lock.withLock {
+            guard readHolds[revision]?.photoIds.contains(photoId) != true else { throw CancellationError() }
+            activeReads[revision, default: [:]][photoId, default: 0] += 1
+        }
+    }
+
+    private func endRead(revision: UUID, photoId: String) {
+        let waiting: CheckedContinuation<Void, Never>? = lock.withLock {
+            activeReads[revision]?[photoId]? -= 1
+            if activeReads[revision]?[photoId] == 0 { activeReads[revision]?[photoId] = nil }
+            if activeReads[revision]?.isEmpty == true { activeReads[revision] = nil }
+            guard let pending = readHolds[revision]?.waiting, readsFinishedLocked(revision) else { return nil }
+            readHolds[revision]?.waiting = nil
+            return pending
+        }
+        waiting?.resume()
+    }
+
+    func image(for request: displayRequest, photo: photoAsset, library: acceptedLibrary) async throws -> displayImage {
+        try beginRead(revision: request.revision, photoId: request.photoId)
+        defer { endRead(revision: request.revision, photoId: request.photoId) }
+        let plan = try makePlan(request: request, photo: photo, library: library)
+        return try await deliver(plan: plan)
     }
 
     func invalidate(_ change: inputChange) {
@@ -483,7 +622,9 @@ final class photoImageService: @unchecked Sendable {
                           visibleBytes: visible.bytes, peakVisibleBytes: visible.peak, visibleCount: visible.count,
                           inFlightKeys: inFlight.count, peakInFlightKeys: peakInFlightKeys,
                           coalescedRequests: coalescedRequests, cancelledJobs: cancelledJobs,
-                          evictedEntries: evictedEntries, rawFullDecodes: rawFullDecodes)
+                          evictedEntries: evictedEntries, rawFullDecodes: rawFullDecodes,
+                          cacheHits: cacheHits, peakProcessFootprintBytes: peakProcessFootprintBytes,
+                          peakMetalAllocatedBytes: peakMetalAllocatedBytes)
     }
 
     func recentRecords(limit: Int) -> [imageDecodeRecord] {
@@ -500,46 +641,79 @@ final class photoImageService: @unchecked Sendable {
         guard request.photoId == photo.id, photo.libraryId == library.manifest.libraryId else {
             throw imageServiceError.invalidRequest("请求的照片不属于当前图库")
         }
-        guard request.longEdge > 0 else {
-            throw imageServiceError.invalidRequest("目标长边必须为正")
+        if request.role == .thumbnail, request.longEdge <= 0 {
+            throw imageServiceError.invalidRequest("缩略图目标长边必须为正")
         }
         if let sample = photo.sample {
+            let mode: displayDecodeMode = request.role == .thumbnail ? .imageIOThumbnail : .imageIOPrimary
             return imagePlan(revision: request.revision, libraryId: library.manifest.libraryId, photoId: photo.id,
-                             role: request.role, requestedSource: request.source, requestedLongEdge: request.longEdge,
-                             root: nil, file: nil, sample: sample, frame: sample.frame)
+                             role: request.role, requestedSource: request.source, source: .jpeg,
+                             decodeMode: mode, requestedLongEdge: request.longEdge, root: nil, file: nil,
+                             sample: sample, frame: sample.frame, activityToken: UUID())
         }
         guard !photo.files.isEmpty else {
             throw imageServiceError.invalidRequest("照片没有可读取的源文件")
         }
-        let wanted: fileKind = request.source == .raw ? .raw : .jpeg
-        let selected = photo.files.first { $0.kind == wanted } ?? photo.files[0]
+        let selected: sourceFile
+        let source: displaySource
+        if request.role == .thumbnail {
+            // 导航小图优先从独立的 JPG 主图生成，只有 RAW 时从原始数据显影后缩放。
+            if let preferred = photo.files.first(where: { $0.kind == .jpeg })
+                ?? photo.files.first(where: { $0.kind != .raw }) {
+                selected = preferred
+                source = .jpeg
+            } else if let raw = photo.files.first(where: { $0.kind == .raw }) {
+                selected = raw
+                source = .raw
+            } else {
+                throw imageServiceError.invalidRequest("照片没有可读取的源文件")
+            }
+        } else if photo.files.count == 1 {
+            let only = photo.files[0]
+            selected = only
+            source = only.kind == .raw ? .raw : .jpeg
+        } else {
+            let wanted: fileKind = request.source == .raw ? .raw : .jpeg
+            guard let matched = photo.files.first(where: { $0.kind == wanted }) else {
+                let reason = request.source == .raw ? "缺少 RAW 原文件，无法显影此 RAW 原图" : "缺少 JPG 原文件，无法读取原图"
+                throw imageServiceError.unavailable(photoId: photo.id, relativeName: photo.displayName, reason: reason)
+            }
+            selected = matched
+            source = request.source
+        }
+        let mode: displayDecodeMode
+        if request.role == .thumbnail {
+            mode = selected.kind == .raw ? .rawThumbnail : .imageIOThumbnail
+        } else {
+            mode = selected.kind == .raw ? .rawDevelop : .imageIOPrimary
+        }
         return imagePlan(revision: request.revision, libraryId: library.manifest.libraryId, photoId: photo.id,
-                         role: request.role, requestedSource: request.source, requestedLongEdge: request.longEdge,
-                         root: library.manifest.root, file: selected, sample: nil, frame: -1)
+                         role: request.role, requestedSource: request.source, source: source,
+                         decodeMode: mode, requestedLongEdge: request.longEdge,
+                         root: library.manifest.root, file: selected, sample: nil, frame: -1,
+                         activityToken: UUID())
     }
 
     private func deliver(plan: imagePlan) async throws -> displayImage {
-        let slot = visibleSlot(revision: plan.revision, photoId: plan.photoId, role: plan.role,
-                               source: plan.requestedSource)
+        if plan.isOriginal {
+            try taskBoundary.check()
+            let resolved = try await resolve(plan: plan, bucket: 0)
+            guard let image = try reserve(entry: resolved.entry, record: resolved.record, plan: plan) else {
+                throw imageServiceError.displayBudget(photoId: plan.photoId, relativeName: plan.relativeName)
+            }
+            return image
+        }
+        let slot = visibleSlot(revision: plan.revision, photoId: plan.photoId, role: plan.role, source: plan.source)
         var bucket = imageSizeLadder.bucket(for: plan.requestedLongEdge)
         while true {
             try taskBoundary.check()
-            let upgrade = plan.role == .thumbnail ? nil : ledger.upgrade(for: slot, limit: currentBudget.visibleBytes)
-            var skip = false
-            if let upgrade, bucket > upgrade.current, upgrade.source.longEdge > upgrade.current {
-                let output = outputSize(effective: upgrade.source, target: bucket)
-                let quota = try makeQuota(plan: plan, output: output, embedded: 0, rawIntermediate: 0)
-                skip = quota.outputBytes > upgrade.free
-            }
-            if !skip {
-                let entry = try await resolve(plan: plan, bucket: bucket)
-                if let image = try reserve(entry: entry, plan: plan) { return image }
-            }
+            let upgrade = ledger.upgrade(for: slot, limit: currentBudget.visibleBytes)
+            let resolved = try await resolve(plan: plan, bucket: bucket)
+            if let image = try reserve(entry: resolved.entry, record: resolved.record, plan: plan) { return image }
             guard let lower = imageSizeLadder.lower(than: bucket) else {
                 throw imageServiceError.displayBudget(photoId: plan.photoId, relativeName: plan.relativeName)
             }
             if let current = upgrade?.current, lower <= current {
-                if skip { try verifySource(plan) }
                 throw imageServiceError.resolutionLimited(photoId: plan.photoId, relativeName: plan.relativeName,
                                                           currentLongEdge: current, requestedLongEdge: bucket)
             }
@@ -548,11 +722,16 @@ final class photoImageService: @unchecked Sendable {
     }
 
     private func verifySource(_ plan: imagePlan) throws {
-        guard let file = plan.file else { return }
         do {
-            let handle = try verifiedFile.open(file, root: plan.root)
-            defer { handle.close() }
-            try handle.revalidate(root: plan.root)
+            if let file = plan.file {
+                let handle = try verifiedFile.open(file, root: plan.root)
+                defer { handle.close() }
+                try handle.revalidate(root: plan.root)
+            } else if let sample = plan.sample {
+                let handle = try verifiedFile.open(sample.url, relativeName: plan.relativeName)
+                defer { handle.close() }
+                try handle.revalidate()
+            }
         } catch let error as verifiedFileError {
             let failure = classify(error, plan: plan)
             if let failure = failure as? libraryFailure { invalidate(failure.inputChanges) }
@@ -560,15 +739,24 @@ final class photoImageService: @unchecked Sendable {
         }
     }
 
-    private func resolve(plan: imagePlan, bucket: Int) async throws -> cachedEntry {
+    private func resolve(plan: imagePlan, bucket: Int) async throws -> resolvedImage {
         let key = plan.key(bucket: bucket)
         if let hit = lookup(key: key, role: plan.role, bucket: bucket) {
             try verifySource(plan)
             try taskBoundary.check()
-            appendRecord(hit.record.with(path: .cache))
-            return hit
+            let record = hit.record.with(cacheHit: true)
+            recordCacheHit(record)
+            return resolvedImage(entry: hit, record: record)
         }
-        return try await decode(plan: plan, key: key, bucket: bucket)
+        let entry = try await decode(plan: plan, key: key, bucket: bucket)
+        return resolvedImage(entry: entry, record: entry.record)
+    }
+
+    private func recordCacheHit(_ record: imageDecodeRecord) {
+        lock.lock()
+        cacheHits += 1
+        appendRecordLocked(record)
+        lock.unlock()
     }
 
     private func lookup(key: imageCacheKey, role: displayRole, bucket: Int) -> cachedEntry? {
@@ -583,9 +771,17 @@ final class photoImageService: @unchecked Sendable {
             if entry != nil { touchMainLocked(key) }
         }
         guard let entry else { return nil }
-        guard entry.delivered.longEdge >= min(bucket, entry.maxLongEdge) else { return nil }
         guard !isInvalidLocked(revision: key.revision, photoId: key.photoId, relativeName: key.relativeName,
                                contentVersion: key.contentVersion) else { return nil }
+        if role == .thumbnail {
+            guard entry.delivered.longEdge >= min(bucket, entry.maxLongEdge) else { return nil }
+        } else {
+            guard key.decodeMode.isOriginal,
+                  entry.record.deliveredWidth == entry.record.effectiveWidth,
+                  entry.record.deliveredHeight == entry.record.effectiveHeight,
+                  entry.record.deliveredWidth == entry.delivered.width,
+                  entry.record.deliveredHeight == entry.delivered.height else { return nil }
+        }
         return entry
     }
 
@@ -736,6 +932,9 @@ final class photoImageService: @unchecked Sendable {
         return Task { [self] in
             var outcome: Result<cachedEntry, Error>
             do {
+                // 最后一位等待者可在显影结束前取消，后台任务要单独计入读取数。
+                try beginRead(revision: plan.revision, photoId: plan.photoId)
+                defer { endRead(revision: plan.revision, photoId: plan.photoId) }
                 outcome = .success(try await produce(plan: plan, bucket: bucket))
             } catch {
                 outcome = .failure(error)
@@ -780,10 +979,9 @@ final class photoImageService: @unchecked Sendable {
         task?.cancel()
     }
 
-    private func reserve(entry: cachedEntry, plan: imagePlan) throws -> displayImage? {
-        let slot = visibleSlot(revision: plan.revision, photoId: plan.photoId, role: plan.role,
-                               source: plan.requestedSource)
-        let sourceSize = pixelSize(width: entry.record.effectiveWidth, height: entry.record.effectiveHeight)
+    private func reserve(entry: cachedEntry, record: imageDecodeRecord, plan: imagePlan) throws -> displayImage? {
+        let slot = visibleSlot(revision: plan.revision, photoId: plan.photoId, role: plan.role, source: plan.source)
+        let sourceSize = pixelSize(width: record.effectiveWidth, height: record.effectiveHeight)
         let lease = visibleLease(id: UUID(), slot: slot, buffer: ObjectIdentifier(entry.pixels), bytes: entry.bytes,
                                  longEdge: entry.delivered.longEdge, sourceSize: sourceSize)
         lock.lock()
@@ -795,13 +993,18 @@ final class photoImageService: @unchecked Sendable {
         let granted = ledger.reserve(lease, limit: budget.visibleBytes)
         lock.unlock()
         guard granted else { return nil }
-        return displayImage(pixels: entry.pixels, source: entry.actualSource, notice: entry.notice) { [ledger] in
+        return displayImage(pixels: entry.pixels, source: entry.actualSource, notice: entry.notice,
+                            relativeName: record.relativeName, decodePath: record.path,
+                            nativeWidth: record.effectiveWidth, nativeHeight: record.effectiveHeight,
+                            deliveredWidth: record.deliveredWidth, deliveredHeight: record.deliveredHeight,
+                            cacheHit: record.cacheHit) { [ledger] in
             ledger.release(lease.id)
         }
     }
 
     private func produce(plan: imagePlan, bucket: Int) async throws -> cachedEntry {
         try taskBoundary.check()
+        captureMemoryPeaks()
         let entry: cachedEntry
         if let sample = plan.sample {
             entry = try await produceSample(sample: sample, plan: plan, bucket: bucket)
@@ -811,6 +1014,7 @@ final class photoImageService: @unchecked Sendable {
             throw imageServiceError.invalidRequest("照片没有可读取的图像来源")
         }
         try taskBoundary.check()
+        captureMemoryPeaks()
         return entry
     }
 
@@ -823,13 +1027,40 @@ final class photoImageService: @unchecked Sendable {
         }
         defer { handle.close() }
         do {
-            if file.kind == .raw {
+            if plan.decodeMode.isRaw {
                 return try await produceRaw(handle: handle, file: file, plan: plan, bucket: bucket)
             }
-            return try await producePrimary(handle: handle, file: file, plan: plan, bucket: bucket)
+            return try await produceImageIO(handle: handle, file: file, inputBytes: file.version.byteSize,
+                                            plan: plan, bucket: bucket, path: .primaryImage)
         } catch let failure as imageServiceError {
             try verifyRead(handle, plan: plan)
             throw failure
+        } catch let failure as libraryFailure {
+            throw failure
+        } catch let error as verifiedFileError {
+            throw classify(error, plan: plan)
+        }
+    }
+
+    private func produceSample(sample: sampleFrame, plan: imagePlan, bucket: Int) async throws -> cachedEntry {
+        let handle: verifiedFile
+        do {
+            handle = try verifiedFile.open(sample.url, relativeName: plan.relativeName)
+        } catch let error as verifiedFileError {
+            throw classify(error, plan: plan)
+        } catch {
+            throw imageServiceError.unavailable(photoId: plan.photoId, relativeName: plan.relativeName,
+                                                reason: "示例资源无法读取")
+        }
+        defer { handle.close() }
+        do {
+            return try await produceImageIO(handle: handle, file: nil, inputBytes: handle.byteSize,
+                                            plan: plan, bucket: bucket, path: .sample)
+        } catch let failure as imageServiceError {
+            try verifyRead(handle, plan: plan)
+            throw failure
+        } catch let error as verifiedFileError {
+            throw classify(error, plan: plan)
         }
     }
 
@@ -838,125 +1069,125 @@ final class photoImageService: @unchecked Sendable {
         catch let error as verifiedFileError { throw classify(error, plan: plan) }
     }
 
-    private func producePrimary(handle: verifiedFile, file: sourceFile, plan: imagePlan,
-                                bucket: Int) async throws -> cachedEntry {
-        guard let probe = probeSource(handle: handle) else {
-            throw imageServiceError.unavailable(photoId: plan.photoId, relativeName: file.relativeName,
-                                                reason: "无法识别图像内容")
+    private func probeImageIO(handle: verifiedFile, plan: imagePlan, file: sourceFile?) throws -> sourceProbe {
+        guard let source = handle.imageSource() else {
+            throw imageServiceError.unavailable(photoId: plan.photoId, relativeName: plan.relativeName,
+                                                reason: "无法建立图像源")
         }
-        let output = outputSize(effective: probe.geometry.effective, target: bucket)
-        let quota = try makeQuota(plan: plan, output: output, embedded: 0, rawIntermediate: 0)
-        let rendered = try await decodeWithLease(plan: plan, handle: handle, kind: .decode, quota: quota,
-                                                 index: probe.index, geometry: probe.geometry,
-                                                 output: output, bucket: bucket, frame: nil,
-                                                 closesHandle: true)
-        let record = makeRecord(plan: plan, bucket: bucket, path: .primaryImage, source: .jpeg,
-                                container: nil, segment: nil, geometry: probe.geometry, rendered: rendered,
-                                notice: nil, rawFullDecode: false, upgradeNote: nil)
-        return cachedEntry(pixels: rendered.pixels, actualSource: .jpeg, notice: nil,
-                           delivered: pixelSize(width: rendered.width, height: rendered.height),
-                           maxLongEdge: probe.geometry.effective.longEdge, bytes: rendered.bytes, record: record)
+        guard let type = CGImageSourceGetType(source) as String?, !type.isEmpty else {
+            throw imageServiceError.unavailable(photoId: plan.photoId, relativeName: plan.relativeName,
+                                                reason: "无法识别图像类型")
+        }
+        if let file {
+            if file.kind == .jpeg, type != UTType.jpeg.identifier, type != "public.mpo-image" {
+                throw imageServiceError.unavailable(photoId: plan.photoId, relativeName: plan.relativeName,
+                                                    reason: "原文件类型为 \(type)，不是 JPEG")
+            }
+            if file.kind == .other, type.lowercased().contains("raw") {
+                throw imageServiceError.unavailable(photoId: plan.photoId, relativeName: plan.relativeName,
+                                                    reason: "普通图像实际为 RAW 容器（\(type)）")
+            }
+        }
+        let count = CGImageSourceGetCount(source)
+        let index = CGImageSourceGetPrimaryImageIndex(source)
+        guard count > 0, index >= 0, index < count else {
+            throw imageServiceError.unavailable(photoId: plan.photoId, relativeName: plan.relativeName,
+                                                reason: "图像主图索引无效")
+        }
+        guard let geometry = geometry(of: source, index: index, containerOrientation: 0, allowDefault: true) else {
+            throw imageServiceError.unavailable(photoId: plan.photoId, relativeName: plan.relativeName,
+                                                reason: "无法读取图像原始尺寸与方向")
+        }
+        return sourceProbe(index: index, geometry: geometry)
     }
 
-    private func produceSample(sample: sampleFrame, plan: imagePlan, bucket: Int) async throws -> cachedEntry {
-        let handle: verifiedFile
-        do {
-            handle = try verifiedFile.open(sample.url, relativeName: plan.relativeName)
-        } catch {
+    private func probeRaw(handle: verifiedFile, file: sourceFile, plan: imagePlan) throws -> rawSourceProbe {
+        guard let source = handle.imageSource() else {
             throw imageServiceError.unavailable(photoId: plan.photoId, relativeName: plan.relativeName,
-                                                reason: "示例资源无法读取")
+                                                reason: "无法显影此 RAW 原图：无法建立图像源")
         }
-        defer { handle.close() }
-        guard let probe = probeSource(handle: handle) else {
-            throw imageServiceError.unavailable(photoId: plan.photoId, relativeName: plan.relativeName,
-                                                reason: "示例资源无法识别")
+        let type = CGImageSourceGetType(source) as String?
+        let count = CGImageSourceGetCount(source)
+        let index = CGImageSourceGetPrimaryImageIndex(source)
+        if count > 0, index >= 0, index < count,
+           let geometry = geometry(of: source, index: index, containerOrientation: 0, allowDefault: true) {
+            return rawSourceProbe(geometry: geometry, identifier: type)
         }
-        let output = outputSize(effective: probe.geometry.effective, target: bucket)
-        let quota = try makeQuota(plan: plan, output: output, embedded: 0, rawIntermediate: 0)
-        let frame = sampleFrameTransform.forFrame(sample.frame)
+        if file.pixelWidth > 0, file.pixelHeight > 0 {
+            let orientation = (1...8).contains(file.exifOrientation) ? file.exifOrientation : 1
+            let effective = (5...8).contains(orientation)
+                ? pixelSize(width: file.pixelHeight, height: file.pixelWidth)
+                : pixelSize(width: file.pixelWidth, height: file.pixelHeight)
+            let geometry = sourceGeometry(index: 0, width: file.pixelWidth, height: file.pixelHeight,
+                                          orientation: orientation, basis: "扫描记录的尺寸与方向", effective: effective)
+            return rawSourceProbe(geometry: geometry, identifier: type ?? URL(fileURLWithPath: file.relativeName).pathExtension)
+        }
+        throw imageServiceError.unavailable(photoId: plan.photoId, relativeName: plan.relativeName,
+                                            reason: "无法显影此 RAW 原图：无法确认原始尺寸与方向")
+    }
+
+    private func produceImageIO(handle: verifiedFile, file: sourceFile?, inputBytes: UInt64,
+                                plan: imagePlan, bucket: Int, path: imageReadPath) async throws -> cachedEntry {
+        let probe = try probeImageIO(handle: handle, plan: plan, file: file)
+        let probeGeometry = probe.geometry
+        let output = plan.isOriginal
+            ? probeGeometry.effective
+            : outputSize(effective: probeGeometry.effective, target: bucket)
+        let quota = try makeImageIOQuota(plan: plan, inputBytes: inputBytes,
+                                         geometry: probeGeometry, output: output)
+        let frame = plan.sample.map { _ in sampleFrameTransform.forFrame(plan.frame) }
         let rendered = try await decodeWithLease(plan: plan, handle: handle, kind: .decode, quota: quota,
-                                                 index: probe.index, geometry: probe.geometry,
+                                                 index: probe.index, geometry: probeGeometry,
                                                  output: output, bucket: bucket, frame: frame,
-                                                 closesHandle: true)
-        let record = makeRecord(plan: plan, bucket: bucket, path: .sample, source: .jpeg,
-                                container: nil, segment: nil, geometry: probe.geometry, rendered: rendered,
-                                notice: nil, rawFullDecode: false, upgradeNote: nil)
+                                                 closesHandle: false, rawHint: nil)
+        guard rendered.width == output.width, rendered.height == output.height, rendered.width > 0,
+              rendered.height > 0 else {
+            throw imageServiceError.unavailable(photoId: plan.photoId, relativeName: plan.relativeName,
+                                                reason: "原图输出位图尺寸异常")
+        }
+        let record = makeRecord(plan: plan, bucket: bucket, path: path, source: .jpeg,
+                                container: nil, segment: nil, geometry: probeGeometry,
+                                rendered: rendered, notice: nil, rawFullDecode: false,
+                                upgradeNote: nil, quota: quota)
         return cachedEntry(pixels: rendered.pixels, actualSource: .jpeg, notice: nil,
                            delivered: pixelSize(width: rendered.width, height: rendered.height),
-                           maxLongEdge: probe.geometry.effective.longEdge, bytes: rendered.bytes, record: record)
+                           maxLongEdge: probeGeometry.effective.longEdge, bytes: rendered.bytes, record: record)
     }
 
     private func produceRaw(handle: verifiedFile, file: sourceFile, plan: imagePlan,
                             bucket: Int) async throws -> cachedEntry {
-        let rawProbe = probeSource(handle: handle)
-        let segment = try locateSegment(handle: handle, plan: plan)
-        let rawLongEdge = rawProbe?.geometry.effective.longEdge ?? 0
-        let previewEntry = try await decodePreviewWithLease(plan: plan, handle: handle, segment: segment,
-                                                            rawLongEdge: rawLongEdge, bucket: bucket)
-        let maxLongEdge = max(rawLongEdge, previewEntry?.maxLongEdge ?? 0)
-        let wanted = min(bucket, maxLongEdge)
-
-        var upgradeNote: String?
-        if (previewEntry?.delivered.longEdge ?? 0) < wanted, let rawProbe, rawLongEdge > 0 {
-            let output = outputSize(effective: rawProbe.geometry.effective, target: bucket)
-            let rawIntermediate = try rawIntermediateBytes(plan: plan, geometry: rawProbe.geometry)
-            let quota = try makeQuota(plan: plan, output: output, embedded: previewEntry?.bytes ?? 0, rawIntermediate: rawIntermediate)
-            guard affordable(kind: .rawDecode, bytes: quota.reserved) else {
-                upgradeNote = "RAW 全解码额度不足，保留内嵌预览"
-                guard let entry = previewEntry else {
-                    throw imageServiceError.unavailable(photoId: plan.photoId, relativeName: file.relativeName,
-                                                        reason: "无法读取 RAW 预览")
-                }
-                return entry.with(notice: entry.delivered.longEdge < wanted ? "仅能显示低分辨率预览" : nil,
-                                  upgradeNote: upgradeNote)
-            }
-            do {
-                let rendered = try await decodeWithLease(plan: plan, handle: handle, kind: .rawDecode, quota: quota,
-                                                         index: rawProbe.index, geometry: rawProbe.geometry,
-                                                         output: output, bucket: bucket, frame: nil,
-                                                         closesHandle: true)
-                countRawFullDecode()
-                let longEdge = max(rendered.width, rendered.height)
-                let notice = longEdge < wanted ? "仅能显示低分辨率预览" : nil
-                let record = makeRecord(plan: plan, bucket: bucket, path: .systemRawDecode, source: .rawDecode,
-                                        container: segment?.container, segment: segment,
-                                        geometry: rawProbe.geometry, rendered: rendered, notice: notice,
-                                        rawFullDecode: true, upgradeNote: nil)
-                return cachedEntry(pixels: rendered.pixels, actualSource: .rawDecode, notice: notice,
-                                   delivered: pixelSize(width: rendered.width, height: rendered.height),
-                                   maxLongEdge: maxLongEdge, bytes: rendered.bytes, record: record)
-            } catch let failure as libraryFailure {
-                throw failure
-            } catch is CancellationError {
-                throw CancellationError()
-            } catch {
-                try verifyRead(handle, plan: plan)
-                upgradeNote = (error as? LocalizedError)?.errorDescription ?? "\(error)"
-            }
+        let probe = try probeRaw(handle: handle, file: file, plan: plan)
+        let geometry = probe.geometry
+        let output = plan.isOriginal
+            ? geometry.effective
+            : outputSize(effective: geometry.effective, target: bucket)
+        let quota = try makeRawQuota(plan: plan, inputBytes: file.version.byteSize,
+                                     geometry: geometry, output: output)
+        let hint = probe.identifier ?? URL(fileURLWithPath: file.relativeName).pathExtension
+        let rendered = try await decodeWithLease(plan: plan, handle: handle, kind: .rawDecode, quota: quota,
+                                                 index: geometry.index, geometry: geometry,
+                                                 output: output, bucket: bucket, frame: nil,
+                                                 closesHandle: false, rawHint: hint)
+        guard rendered.width == output.width, rendered.height == output.height,
+              rendered.width > 0, rendered.height > 0 else {
+            throw imageServiceError.unavailable(photoId: plan.photoId, relativeName: plan.relativeName,
+                                                reason: "无法显影此 RAW 原图：输出位图尺寸异常")
         }
-
-        guard let entry = previewEntry else {
-            throw imageServiceError.unavailable(photoId: plan.photoId, relativeName: file.relativeName,
-                                                reason: "无法读取 RAW 预览")
-        }
-        if entry.delivered.longEdge < wanted {
-            return entry.with(notice: "仅能显示低分辨率预览", upgradeNote: upgradeNote)
-        }
-        return entry
+        countRawFullDecode()
+        let record = makeRecord(plan: plan, bucket: bucket, path: .systemRawDecode, source: .rawDecode,
+                                container: nil, segment: nil, geometry: geometry,
+                                rendered: rendered, notice: nil, rawFullDecode: true,
+                                upgradeNote: nil, quota: quota, rawDraftMode: false,
+                                rawScaleFactor: 1, rawDecoderVersion: rendered.rawDecoderVersion)
+        return cachedEntry(pixels: rendered.pixels, actualSource: .rawDecode, notice: nil,
+                           delivered: pixelSize(width: rendered.width, height: rendered.height),
+                           maxLongEdge: geometry.effective.longEdge, bytes: rendered.bytes, record: record)
     }
 
     private func countRawFullDecode() {
         lock.lock()
         rawFullDecodes += 1
         lock.unlock()
-    }
-
-    private func locateSegment(handle: verifiedFile, plan: imagePlan) throws -> rawPreviewSegment? {
-        do {
-            return try rawPreviewReader.locate(in: handle)
-        } catch let error as verifiedFileError {
-            throw classify(error, plan: plan)
-        }
     }
 
     private func outputSize(effective: pixelSize, target: Int) -> pixelSize {
@@ -968,128 +1199,158 @@ final class photoImageService: @unchecked Sendable {
         return pixelSize(width: width, height: height)
     }
 
-    private func makeQuota(plan: imagePlan, output: pixelSize, embedded: UInt64,
-                           rawIntermediate: UInt64) throws -> decodeQuota {
+    private func alignedRowBytes(width: Int, alignment: Int, plan: imagePlan) throws -> Int {
+        let (product, productOverflow) = width.multipliedReportingOverflow(by: 4)
+        guard !productOverflow else {
+            throw imageServiceError.unavailable(photoId: plan.photoId, relativeName: plan.relativeName,
+                                                reason: "图像行字节溢出")
+        }
+        let (sum, sumOverflow) = product.addingReportingOverflow(alignment - 1)
+        guard !sumOverflow else {
+            throw imageServiceError.unavailable(photoId: plan.photoId, relativeName: plan.relativeName,
+                                                reason: "图像行字节溢出")
+        }
+        return sum & ~(alignment - 1)
+    }
+
+    private func checkedMultiply(_ left: UInt64, _ right: UInt64, plan: imagePlan, what: String) throws -> UInt64 {
+        let (value, overflow) = left.multipliedReportingOverflow(by: right)
+        guard !overflow else {
+            throw imageServiceError.unavailable(photoId: plan.photoId, relativeName: plan.relativeName,
+                                                reason: "\(what)字节溢出")
+        }
+        return value
+    }
+
+    private func checkedAdd(_ values: [UInt64], plan: imagePlan) throws -> UInt64 {
+        var total: UInt64 = 0
+        for value in values {
+            let (next, overflow) = total.addingReportingOverflow(value)
+            guard !overflow else {
+                throw imageServiceError.unavailable(photoId: plan.photoId, relativeName: plan.relativeName,
+                                                    reason: "图像字节溢出")
+            }
+            total = next
+        }
+        return total
+    }
+
+    private func validateOutput(_ output: pixelSize, plan: imagePlan) throws {
         guard output.width > 0, output.height > 0, output.width <= 1_000_000, output.height <= 1_000_000 else {
             throw imageServiceError.unavailable(photoId: plan.photoId, relativeName: plan.relativeName,
                                                 reason: "图像尺寸异常")
         }
-        let (rowProduct, rowOverflow) = output.width.multipliedReportingOverflow(by: 4)
-        guard !rowOverflow else {
-            throw imageServiceError.unavailable(photoId: plan.photoId, relativeName: plan.relativeName,
-                                                reason: "图像行字节溢出")
-        }
-        let rowBytes = (rowProduct + 15) & ~15
-        let (total, totalOverflow) = rowBytes.multipliedReportingOverflow(by: output.height)
-        guard !totalOverflow else {
-            throw imageServiceError.unavailable(photoId: plan.photoId, relativeName: plan.relativeName,
-                                                reason: "图像字节溢出")
-        }
-        let outputBytes = UInt64(total)
-        let (triple, tripleOverflow) = outputBytes.multipliedReportingOverflow(by: 3)
-        guard !tripleOverflow else {
-            throw imageServiceError.unavailable(photoId: plan.photoId, relativeName: plan.relativeName,
-                                                reason: "图像字节溢出")
-        }
-        let (withEmbedded, embeddedOverflow) = triple.addingReportingOverflow(embedded)
-        guard !embeddedOverflow else {
-            throw imageServiceError.unavailable(photoId: plan.photoId, relativeName: plan.relativeName,
-                                                reason: "图像字节溢出")
-        }
-        let (reserved, reservedOverflow) = withEmbedded.addingReportingOverflow(rawIntermediate)
-        guard !reservedOverflow else {
-            throw imageServiceError.unavailable(photoId: plan.photoId, relativeName: plan.relativeName,
-                                                reason: "图像字节溢出")
-        }
-        return decodeQuota(rowBytes: rowBytes, outputBytes: outputBytes, reserved: reserved)
     }
 
-    private func rawIntermediateBytes(plan: imagePlan, geometry: sourceGeometry) throws -> UInt64 {
-        let (pixels, overflow) = geometry.width.multipliedReportingOverflow(by: geometry.height)
-        guard !overflow else {
+    private func makeImageIOQuota(plan: imagePlan, inputBytes: UInt64, geometry: sourceGeometry,
+                                  output: pixelSize) throws -> decodeQuota {
+        try validateOutput(output, plan: plan)
+        let rowBytes = try alignedRowBytes(width: output.width, alignment: 16, plan: plan)
+        let outputBytes = try checkedMultiply(UInt64(rowBytes), UInt64(output.height), plan: plan, what: "输出")
+        guard outputBytes <= UInt64(Int.max) else {
             throw imageServiceError.unavailable(photoId: plan.photoId, relativeName: plan.relativeName,
-                                                reason: "RAW 尺寸溢出")
+                                                reason: "输出缓冲过大")
         }
-        let (bytes, bytesOverflow) = pixels.multipliedReportingOverflow(by: 8)
-        guard !bytesOverflow else {
-            throw imageServiceError.unavailable(photoId: plan.photoId, relativeName: plan.relativeName,
-                                                reason: "RAW 尺寸溢出")
-        }
-        return UInt64(bytes)
+        let mainRowBytes = try alignedRowBytes(width: geometry.width, alignment: 64, plan: plan)
+        let mainBytes = try checkedMultiply(UInt64(mainRowBytes), UInt64(geometry.height),
+                                            plan: plan, what: "主图")
+        let reserved = try checkedAdd([inputBytes, mainBytes, outputBytes], plan: plan)
+        return decodeQuota(rowBytes: rowBytes, outputBytes: outputBytes, inputBytes: inputBytes,
+                           mainBytes: mainBytes, rawWorkspaceBytes: 0, rawColorBytes: 0,
+                           gpuTempBytes: 0, reserved: reserved)
     }
 
-    private func affordable(kind: workKind, bytes: UInt64) -> Bool {
+    private func makeRawQuota(plan: imagePlan, inputBytes: UInt64, geometry: sourceGeometry,
+                              output: pixelSize) throws -> decodeQuota {
+        try validateOutput(output, plan: plan)
+        try validateOutput(geometry.effective, plan: plan)
+        let fullRowBytes = try alignedRowBytes(width: geometry.effective.width, alignment: 16, plan: plan)
+        let fullOutputBytes = try checkedMultiply(UInt64(fullRowBytes), UInt64(geometry.effective.height),
+                                                  plan: plan, what: "RAW 显影输出")
+        let rowBytes = try alignedRowBytes(width: output.width, alignment: 16, plan: plan)
+        let outputBytes = try checkedMultiply(UInt64(rowBytes), UInt64(output.height), plan: plan, what: "RAW 输出")
+        guard outputBytes <= UInt64(Int.max) else {
+            throw imageServiceError.unavailable(photoId: plan.photoId, relativeName: plan.relativeName,
+                                                reason: "输出缓冲过大")
+        }
+        let nativePixels = try checkedMultiply(UInt64(geometry.width), UInt64(geometry.height),
+                                               plan: plan, what: "RAW 原始像素")
+        let workspace = try checkedMultiply(nativePixels, 8, plan: plan, what: "RAW 显影工作区")
+        let colorConversion = fullOutputBytes
+        // 本机 CIRAWFilter 全幅渲染实测 Metal 分配约 972 MiB，按最终像素 7 倍预留 GPU 临时资源。
+        let gpuTemp = try checkedMultiply(fullOutputBytes, 7, plan: plan, what: "RAW GPU 临时资源")
+        let reserved = try checkedAdd([inputBytes, workspace, colorConversion, gpuTemp, outputBytes], plan: plan)
+        return decodeQuota(rowBytes: rowBytes, outputBytes: outputBytes, inputBytes: inputBytes,
+                           mainBytes: 0, rawWorkspaceBytes: workspace, rawColorBytes: colorConversion,
+                           gpuTempBytes: gpuTemp, reserved: reserved)
+    }
+
+    private func requireAffordable(plan: imagePlan, kind: workKind, quota: decodeQuota) throws {
         let budget = resourceCoordinator.shared.currentBudget
-        guard budget.decodeSlots > 0, bytes <= budget.decodeBytes else { return false }
-        if kind == .rawDecode, budget.rawDecodeSlots <= 0 { return false }
-        return true
+        let raw = kind == .rawDecode
+        if budget.decodeSlots <= 0 {
+            throw libraryFailure(code: .resources,
+                                 message: raw ? "无法显影此 RAW 原图：解码执行位已禁用" : "原图解码执行位已禁用",
+                                 inputChanges: [])
+        }
+        if raw, budget.rawDecodeSlots <= 0 {
+            throw libraryFailure(code: .resources,
+                                 message: "无法显影此 RAW 原图：RAW 显影位已禁用（rawDecodeSlots = 0）",
+                                 inputChanges: [])
+        }
+        guard quota.reserved <= budget.decodeBytes else {
+            let prefix = raw ? "无法显影此 RAW 原图：" : "\(plan.relativeName)："
+            throw libraryFailure(code: .resources,
+                                 message: prefix + "单次预留 \(quota.reserved) 字节超过在途上限 \(budget.decodeBytes) 字节",
+                                 inputChanges: [])
+        }
     }
 
     private func decodeWithLease(plan: imagePlan, handle: verifiedFile, kind: workKind, quota: decodeQuota,
                                  index: Int, geometry: sourceGeometry, output: pixelSize, bucket: Int,
-                                 frame: sampleFrameTransform?, closesHandle: Bool) async throws -> renderedImage {
-        guard affordable(kind: kind, bytes: quota.reserved) else {
-            throw libraryFailure(code: .resources,
-                                 message: "解码额度不足：需要 \(quota.reserved) 字节，当前在途上限 "
-                                     + "\(resourceCoordinator.shared.currentBudget.decodeBytes) 字节",
-                                 inputChanges: [])
-        }
+                                 frame: sampleFrameTransform?, closesHandle: Bool,
+                                 rawHint: String?) async throws -> renderedImage {
+        try requireAffordable(plan: plan, kind: kind, quota: quota)
         let requestId = UUID()
         let key = plan.key(bucket: bucket).text
+        let slot = plan.slotKey
+        if plan.isOriginal {
+            displayStatusCenter.publish(slot: slot, token: plan.activityToken,
+                                        state: .queued(kind == .rawDecode ? "等待 RAW 显影位" : "等待原图解码位"))
+        }
         do {
             let rendered = try await resourceCoordinator.shared.withLease(
                 requestId: requestId, kind: kind, key: key, bytes: quota.reserved) {
-                try decodeAndRender(plan: plan, handle: handle, index: index, geometry: geometry,
-                                    output: output, quota: quota, bucket: bucket, frame: frame,
-                                    closesHandle: closesHandle)
+                if plan.isOriginal {
+                    displayStatusCenter.publish(slot: slot, token: plan.activityToken,
+                                                state: .rendering(kind == .rawDecode ? "正在显影 RAW 原图" : "正在解码原图"))
+                }
+                if kind == .rawDecode {
+                    return try decodeRawAndRender(plan: plan, handle: handle, geometry: geometry,
+                                                  output: output, quota: quota, hint: rawHint)
+                }
+                return try decodeImageIOAndRender(plan: plan, handle: handle, index: index,
+                                                  geometry: geometry, output: output, quota: quota, frame: frame)
             }
             try verifyQuota(plan: plan, quota: quota, rendered: rendered)
+            if closesHandle { handle.close() }
             return rendered
         } catch let error as verifiedFileError {
             throw classify(error, plan: plan)
-        }
-    }
-
-    private func decodePreviewWithLease(plan: imagePlan, handle: verifiedFile, segment: rawPreviewSegment?,
-                                        rawLongEdge: Int, bucket: Int) async throws -> cachedEntry? {
-        guard let segment, segment.length <= resourceCoordinator.shared.currentBudget.decodeBytes else { return nil }
-        // 读取 JPEG 区间之前还不知道宽高比，先按目标长边的正方形上限预留。
-        var target = bucket
-        while target > 0 {
-            let edge = target
-            let bound = try makeQuota(plan: plan, output: pixelSize(width: edge, height: edge),
-                                      embedded: segment.length, rawIntermediate: 0)
-            guard affordable(kind: .decode, bytes: bound.reserved) else {
-                target = imageSizeLadder.lower(than: edge) ?? 0
-                continue
+        } catch let failure as libraryFailure {
+            if plan.decodeMode.isRaw, !failure.message.contains("无法显影此 RAW 原图") {
+                throw libraryFailure(code: failure.code, message: "无法显影此 RAW 原图：\(failure.message)",
+                                     inputChanges: failure.inputChanges)
             }
-            do {
-                return try await resourceCoordinator.shared.withLease(requestId: UUID(), kind: .decode,
-                    key: plan.key(bucket: bucket).text, bytes: bound.reserved) {
-                    guard let data = try rawPreviewReader.read(segment, from: handle),
-                          let geometry = previewGeometry(of: data, containerOrientation: segment.containerOrientation) else { return nil }
-                    let output = outputSize(effective: geometry.effective, target: edge)
-                    let quota = try makeQuota(plan: plan, output: output, embedded: segment.length, rawIntermediate: 0)
-                    let rendered = try decodePreviewAndRender(plan: plan, handle: handle, data: data, geometry: geometry,
-                                                              output: output, quota: quota, bucket: edge)
-                    try verifyQuota(plan: plan, quota: quota, rendered: rendered)
-                    let record = makeRecord(plan: plan, bucket: bucket, path: .embeddedPreview, source: .rawPreview,
-                                            container: segment.container, segment: segment, geometry: geometry,
-                                            rendered: rendered, notice: nil, rawFullDecode: false, upgradeNote: nil)
-                    return cachedEntry(pixels: rendered.pixels, actualSource: .rawPreview, notice: nil,
-                                       delivered: output, maxLongEdge: max(rawLongEdge, geometry.effective.longEdge),
-                                       bytes: rendered.bytes, record: record)
-                }
-            } catch let error as verifiedFileError {
-                throw classify(error, plan: plan)
-            } catch imageServiceError.unavailable {
-                return nil
-            }
+            throw failure
         }
-        return nil
     }
 
     private func verifyQuota(plan: imagePlan, quota: decodeQuota, rendered: renderedImage) throws {
+        guard rendered.bytes <= quota.outputBytes, rendered.bytes > 0 else {
+            throw imageServiceError.unavailable(photoId: plan.photoId, relativeName: plan.relativeName,
+                                                reason: "解码输出字节与预留不符")
+        }
         let (actual, overflow) = rendered.bytes.addingReportingOverflow(rendered.intermediateBytes)
         guard !overflow, actual <= quota.reserved else {
             throw libraryFailure(code: .resources,
@@ -1098,67 +1359,124 @@ final class photoImageService: @unchecked Sendable {
         }
     }
 
-    private func decodeAndRender(plan: imagePlan, handle: verifiedFile, index: Int, geometry: sourceGeometry,
-                                 output: pixelSize, quota: decodeQuota, bucket: Int,
-                                 frame: sampleFrameTransform?, closesHandle: Bool) throws -> renderedImage {
-        guard let source = handle.imageSource() else {
-            throw imageServiceError.unavailable(photoId: plan.photoId, relativeName: plan.relativeName,
-                                                reason: "无法建立图像源")
-        }
-        let count = CGImageSourceGetCount(source)
-        guard index >= 0, index < count else {
-            throw imageServiceError.unavailable(photoId: plan.photoId, relativeName: plan.relativeName,
-                                                reason: "图像主图索引无效")
-        }
-        var transformed = true
-        var intermediate = thumbnailImage(source: source, index: index, maxPixel: bucket)
-        if intermediate == nil {
-            intermediate = fullImage(source: source, index: index)
-            transformed = false
-        }
-        guard let image = intermediate else {
-            throw imageServiceError.unavailable(photoId: plan.photoId, relativeName: plan.relativeName,
-                                                reason: "图像内容无法解码")
-        }
-        let orientation = transformed && !needsManualOrientation(image, geometry: geometry) ? 1 : geometry.orientation
-        let rendered = try render(plan: plan, intermediate: image, orientation: orientation, output: output,
+    private func decodeImageIOAndRender(plan: imagePlan, handle: verifiedFile, index: Int,
+                                        geometry: sourceGeometry, output: pixelSize, quota: decodeQuota,
+                                        frame: sampleFrameTransform?) throws -> renderedImage {
+        let original = plan.decodeMode == .imageIOPrimary
+        let rendered: renderedImage = try autoreleasepool {
+            guard let source = handle.imageSource() else {
+                throw imageServiceError.unavailable(photoId: plan.photoId, relativeName: plan.relativeName,
+                                                    reason: "无法建立图像源")
+            }
+            let count = CGImageSourceGetCount(source)
+            guard index >= 0, index < count else {
+                throw imageServiceError.unavailable(photoId: plan.photoId, relativeName: plan.relativeName,
+                                                    reason: "图像主图索引无效")
+            }
+            if original {
+                guard let image = fullImage(source: source, index: index) else {
+                    throw imageServiceError.unavailable(photoId: plan.photoId, relativeName: plan.relativeName,
+                                                        reason: "原图主图无法解码")
+                }
+                let stored = image.width == geometry.width && image.height == geometry.height
+                let effective = image.width == geometry.effective.width && image.height == geometry.effective.height
+                guard stored || effective else {
+                    throw imageServiceError.unavailable(photoId: plan.photoId, relativeName: plan.relativeName,
+                        reason: "主图实际尺寸 \(image.width)×\(image.height) 与属性 \(geometry.width)×\(geometry.height) 不一致")
+                }
+                let orientation = effective && !stored ? 1 : geometry.orientation
+                return try render(plan: plan, intermediate: image, orientation: orientation, output: output,
                                   quota: quota, frame: frame)
+            }
+            var transformed = true
+            var candidate = thumbnailImage(source: source, index: index, maxPixel: max(output.width, output.height))
+            if candidate == nil {
+                candidate = fullImage(source: source, index: index)
+                transformed = false
+            }
+            guard let image = candidate else {
+                throw imageServiceError.unavailable(photoId: plan.photoId, relativeName: plan.relativeName,
+                                                    reason: "图像内容无法解码")
+            }
+            let orientation = transformed && !needsManualOrientation(image, geometry: geometry) ? 1 : geometry.orientation
+            return try render(plan: plan, intermediate: image, orientation: orientation, output: output,
+                              quota: quota, frame: frame)
+        }
         try handle.revalidate(root: plan.root)
-        if closesHandle { handle.close() }
         return rendered
     }
 
-    private func decodePreviewAndRender(plan: imagePlan, handle: verifiedFile, data: Data,
-                                        geometry: sourceGeometry, output: pixelSize, quota: decodeQuota,
-                                        bucket: Int) throws -> renderedImage {
-        let options: [CFString: Any] = [kCGImageSourceShouldCache: false]
-        guard let source = CGImageSourceCreateWithData(data as CFData, options as CFDictionary) else {
+    private func decodeRawAndRender(plan: imagePlan, handle: verifiedFile, geometry: sourceGeometry,
+                                    output: pixelSize, quota: decodeQuota, hint: String?) throws -> renderedImage {
+        var input: Data? = try handle.readAll()
+        let readCount = input?.count ?? 0
+        guard UInt64(readCount) == handle.byteSize, UInt64(readCount) == quota.inputBytes else {
+            input = nil
             throw imageServiceError.unavailable(photoId: plan.photoId, relativeName: plan.relativeName,
-                                                reason: "内嵌预览无法建立图像源")
+                reason: "无法显影此 RAW 原图：读取长度 \(readCount) 与文件大小 \(handle.byteSize) 不一致")
         }
-        guard let type = CGImageSourceGetType(source) as String?, type == UTType.jpeg.identifier else {
-            throw imageServiceError.unavailable(photoId: plan.photoId, relativeName: plan.relativeName,
-                                                reason: "内嵌预览不是 JPEG")
+        captureMemoryPeaks()
+        let rendered: renderedImage
+        do {
+            rendered = try autoreleasepool {
+                guard let rawData = input else {
+                    throw imageServiceError.unavailable(photoId: plan.photoId, relativeName: plan.relativeName,
+                                                        reason: "无法显影此 RAW 原图：读取数据已释放")
+                }
+                guard let filter = CIRAWFilter(imageData: rawData, identifierHint: hint) else {
+                    throw imageServiceError.unavailable(photoId: plan.photoId, relativeName: plan.relativeName,
+                                                        reason: "无法显影此 RAW 原图：显影器创建失败")
+                }
+                filter.isDraftModeEnabled = false
+                filter.scaleFactor = 1
+                let orientation = CGImagePropertyOrientation(rawValue: UInt32(geometry.orientation)) ?? .up
+                filter.orientation = orientation
+                let native = filter.nativeSize
+                guard native.width.isFinite, native.height.isFinite,
+                      abs(native.width - CGFloat(geometry.width)) < 0.5,
+                      abs(native.height - CGFloat(geometry.height)) < 0.5 else {
+                    throw imageServiceError.unavailable(photoId: plan.photoId, relativeName: plan.relativeName,
+                        reason: "无法显影此 RAW 原图：显影器原始尺寸 \(Int(native.width))×\(Int(native.height)) 与文件记录 \(geometry.width)×\(geometry.height) 不一致")
+                }
+                guard let outputImage = filter.outputImage else {
+                    throw imageServiceError.unavailable(photoId: plan.photoId, relativeName: plan.relativeName,
+                                                        reason: "无法显影此 RAW 原图：显影器未返回输出")
+                }
+                let extent = outputImage.extent
+                guard extent.origin.x == 0, extent.origin.y == 0,
+                      abs(extent.width - CGFloat(geometry.effective.width)) < 0.5,
+                      abs(extent.height - CGFloat(geometry.effective.height)) < 0.5 else {
+                    throw imageServiceError.unavailable(photoId: plan.photoId, relativeName: plan.relativeName,
+                        reason: "无法显影此 RAW 原图：输出范围 \(extent) 与方向校正后的 \(geometry.effective.width)×\(geometry.effective.height) 不一致")
+                }
+                let box = pixelBufferBox(byteCount: Int(quota.outputBytes))
+                let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+                let drawImage: CIImage
+                let drawBounds: CGRect
+                if output.width == geometry.effective.width && output.height == geometry.effective.height {
+                    drawImage = outputImage
+                    drawBounds = extent
+                } else {
+                    let scaleX = CGFloat(output.width) / extent.width
+                    let scaleY = CGFloat(output.height) / extent.height
+                    drawImage = outputImage.transformed(by: CGAffineTransform(scaleX: scaleX, y: scaleY))
+                    drawBounds = CGRect(x: 0, y: 0, width: output.width, height: output.height)
+                }
+                rawContext.render(drawImage, toBitmap: box.pointer, rowBytes: quota.rowBytes,
+                                  bounds: drawBounds, format: .RGBA8, colorSpace: colorSpace)
+                captureMemoryPeaks()
+                let pixels = try makeCGImage(plan: plan, box: box, quota: quota, width: output.width,
+                                             height: output.height, colorSpace: colorSpace)
+                let version = filter.decoderVersion.rawValue
+                return renderedImage(pixels: pixels, width: output.width, height: output.height,
+                                     bytes: quota.outputBytes, intermediateBytes: 0,
+                                     rawDecoderVersion: version)
+            }
+        } catch {
+            input = nil
+            throw error
         }
-        let count = CGImageSourceGetCount(source)
-        let index = CGImageSourceGetPrimaryImageIndex(source)
-        guard count > 0, index >= 0, index < count else {
-            throw imageServiceError.unavailable(photoId: plan.photoId, relativeName: plan.relativeName,
-                                                reason: "内嵌预览主图索引无效")
-        }
-        var transformed = true
-        var intermediate = thumbnailImage(source: source, index: index, maxPixel: bucket)
-        if intermediate == nil {
-            intermediate = fullImage(source: source, index: index)
-            transformed = false
-        }
-        guard let image = intermediate else {
-            throw imageServiceError.unavailable(photoId: plan.photoId, relativeName: plan.relativeName,
-                                                reason: "内嵌预览无法解码")
-        }
-        let orientation = transformed && !needsManualOrientation(image, geometry: geometry) ? 1 : geometry.orientation
-        let rendered = try render(plan: plan, intermediate: image, orientation: orientation, output: output,
-                                  quota: quota, frame: nil)
+        input = nil
         try handle.revalidate(root: plan.root)
         return rendered
     }
@@ -1181,6 +1499,29 @@ final class photoImageService: @unchecked Sendable {
         let stored = Double(geometry.width) / Double(geometry.height)
         let got = Double(image.width) / Double(image.height)
         return abs(got - stored) < abs(got - corrected)
+    }
+
+    private func makeCGImage(plan: imagePlan, box: pixelBufferBox, quota: decodeQuota, width: Int, height: Int,
+                             colorSpace: CGColorSpace) throws -> CGImage {
+        let bitmapInfo = CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipLast.rawValue).union(.byteOrder32Big)
+        let info = Unmanaged.passRetained(box).toOpaque()
+        guard let provider = CGDataProvider(dataInfo: info, data: box.pointer, size: Int(quota.outputBytes),
+                                            releaseData: { info, _, _ in
+            guard let info else { return }
+            Unmanaged<pixelBufferBox>.fromOpaque(info).release()
+        }) else {
+            Unmanaged<pixelBufferBox>.fromOpaque(info).release()
+            throw imageServiceError.unavailable(photoId: plan.photoId, relativeName: plan.relativeName,
+                                                reason: "无法建立输出数据提供者")
+        }
+        guard let image = CGImage(width: width, height: height, bitsPerComponent: 8, bitsPerPixel: 32,
+                                  bytesPerRow: quota.rowBytes, space: colorSpace, bitmapInfo: bitmapInfo,
+                                  provider: provider, decode: nil, shouldInterpolate: true,
+                                  intent: .defaultIntent) else {
+            throw imageServiceError.unavailable(photoId: plan.photoId, relativeName: plan.relativeName,
+                                                reason: "无法建立输出图像")
+        }
+        return image
     }
 
     private func render(plan: imagePlan, intermediate: CGImage, orientation: Int, output: pixelSize,
@@ -1215,29 +1556,16 @@ final class photoImageService: @unchecked Sendable {
         if let frame, frame.hasFilter {
             applyFilter(frame, pointer: box.pointer, rowBytes: quota.rowBytes, width: output.width, height: output.height)
         }
-        let info = Unmanaged.passRetained(box).toOpaque()
-        guard let provider = CGDataProvider(dataInfo: info, data: box.pointer, size: Int(quota.outputBytes),
-                                            releaseData: { info, _, _ in
-            guard let info else { return }
-            Unmanaged<pixelBufferBox>.fromOpaque(info).release()
-        }) else {
-            Unmanaged<pixelBufferBox>.fromOpaque(info).release()
-            throw imageServiceError.unavailable(photoId: plan.photoId, relativeName: plan.relativeName,
-                                                reason: "无法建立输出数据提供者")
-        }
-        guard let image = CGImage(width: output.width, height: output.height, bitsPerComponent: 8, bitsPerPixel: 32,
-                                  bytesPerRow: quota.rowBytes, space: colorSpace, bitmapInfo: bitmapInfo,
-                                  provider: provider, decode: nil, shouldInterpolate: true,
-                                  intent: .defaultIntent) else {
-            throw imageServiceError.unavailable(photoId: plan.photoId, relativeName: plan.relativeName,
-                                                reason: "无法建立输出图像")
-        }
+        let image = try makeCGImage(plan: plan, box: box, quota: quota, width: output.width,
+                                    height: output.height, colorSpace: colorSpace)
         var intermediateBytes = intermediate.bytesPerRow * intermediate.height
         if intermediateBytes <= 0 {
             intermediateBytes = intermediate.width * max(1, intermediate.bitsPerPixel / 8) * intermediate.height
         }
+        captureMemoryPeaks()
         return renderedImage(pixels: image, width: output.width, height: output.height,
-                             bytes: quota.outputBytes, intermediateBytes: UInt64(max(0, intermediateBytes)))
+                             bytes: quota.outputBytes, intermediateBytes: UInt64(max(0, intermediateBytes)),
+                             rawDecoderVersion: nil)
     }
 
     private func orientationTransform(_ orientation: Int, sourceWidth: Int, sourceHeight: Int,
@@ -1292,27 +1620,6 @@ final class photoImageService: @unchecked Sendable {
         }
     }
 
-    private func probeSource(handle: verifiedFile) -> sourceProbe? {
-        guard let source = handle.imageSource() else { return nil }
-        let count = CGImageSourceGetCount(source)
-        let index = CGImageSourceGetPrimaryImageIndex(source)
-        guard count > 0, index >= 0, index < count else { return nil }
-        guard let geometry = geometry(of: source, index: index, containerOrientation: 0, allowDefault: true) else {
-            return nil
-        }
-        return sourceProbe(index: index, geometry: geometry)
-    }
-
-    private func previewGeometry(of data: Data, containerOrientation: Int) -> sourceGeometry? {
-        let options: [CFString: Any] = [kCGImageSourceShouldCache: false]
-        guard let source = CGImageSourceCreateWithData(data as CFData, options as CFDictionary) else { return nil }
-        guard let type = CGImageSourceGetType(source) as String?, type == UTType.jpeg.identifier else { return nil }
-        let count = CGImageSourceGetCount(source)
-        let index = CGImageSourceGetPrimaryImageIndex(source)
-        guard count > 0, index >= 0, index < count else { return nil }
-        return geometry(of: source, index: index, containerOrientation: containerOrientation, allowDefault: false)
-    }
-
     private func geometry(of source: CGImageSource, index: Int, containerOrientation: Int,
                           allowDefault: Bool) -> sourceGeometry? {
         let options: [CFString: Any] = [kCGImageSourceShouldCache: false]
@@ -1338,7 +1645,8 @@ final class photoImageService: @unchecked Sendable {
         let effective = (5...8).contains(orientation)
             ? pixelSize(width: height, height: width)
             : pixelSize(width: width, height: height)
-        return sourceGeometry(index: index, width: width, height: height, orientation: orientation, basis: basis, effective: effective)
+        return sourceGeometry(index: index, width: width, height: height, orientation: orientation,
+                              basis: basis, effective: effective)
     }
 
     private func positiveInt(_ value: Any?) -> Int? {
@@ -1361,10 +1669,12 @@ final class photoImageService: @unchecked Sendable {
     private func makeRecord(plan: imagePlan, bucket: Int, path: imageReadPath, source: sourceKind,
                             container: rawContainerKind?, segment: rawPreviewSegment?, geometry: sourceGeometry,
                             rendered: renderedImage, notice: String?, rawFullDecode: Bool,
-                            upgradeNote: String?) -> imageDecodeRecord {
+                            upgradeNote: String?, quota: decodeQuota, rawDraftMode: Bool? = nil,
+                            rawScaleFactor: Double? = nil, rawDecoderVersion: String? = nil) -> imageDecodeRecord {
         imageDecodeRecord(revision: plan.revision, libraryId: plan.libraryId, photoId: plan.photoId,
                           relativeName: plan.relativeName, contentVersion: plan.contentVersion,
-                          role: plan.role, requestedSource: plan.requestedSource, targetLongEdge: bucket,
+                          role: plan.role, requestedSource: plan.requestedSource,
+                          targetLongEdge: plan.isOriginal ? geometry.effective.longEdge : bucket,
                           path: path, actualSource: source, container: container,
                           entryTag: segment?.entryTag ?? 0, entryType: segment?.entryType ?? 0,
                           embeddedOffset: segment?.offset ?? 0, embeddedLength: segment?.length ?? 0,
@@ -1373,7 +1683,22 @@ final class photoImageService: @unchecked Sendable {
                           effectiveWidth: geometry.effective.width, effectiveHeight: geometry.effective.height,
                           deliveredWidth: rendered.width, deliveredHeight: rendered.height,
                           bytes: rendered.bytes, notice: notice, rawFullDecode: rawFullDecode,
-                          frame: plan.sample?.frame ?? geometry.index, upgradeNote: upgradeNote)
+                          frame: plan.sample?.frame ?? geometry.index, upgradeNote: upgradeNote,
+                          cacheHit: false, decodePolicy: plan.decodeMode.rawValue,
+                          colorPolicy: displayColorPolicy.sRGB8RGBA.rawValue,
+                          outputBitsPerComponent: 8, rawDraftMode: rawDraftMode,
+                          rawScaleFactor: rawScaleFactor, rawNativeWidth: rawDraftMode == nil ? nil : geometry.width,
+                          rawNativeHeight: rawDraftMode == nil ? nil : geometry.height,
+                          rawDecoderVersion: rawDecoderVersion, reservedBytes: quota.reserved)
+    }
+
+    private func captureMemoryPeaks() {
+        let footprint = currentProcessFootprintBytes()
+        let metal = UInt64(max(0, metalDevice?.currentAllocatedSize ?? 0))
+        lock.lock()
+        peakProcessFootprintBytes = max(peakProcessFootprintBytes, footprint)
+        peakMetalAllocatedBytes = max(peakMetalAllocatedBytes, metal)
+        lock.unlock()
     }
 
     private func classify(_ error: verifiedFileError, plan: imagePlan) -> Error {

@@ -1,4 +1,4 @@
-// version: 1.0
+// version: 1.1
 // author: wilbur
 // decription: 预览页、底部胶卷与只看喜欢筛选
 
@@ -113,24 +113,35 @@ private struct previewViewer: View {
     var body: some View {
         let state = store.state
         let id = list[position]
+        let photo = state.photosById[id]
         VStack(spacing: 0) {
             HStack(spacing: 12) {
-                HStack(spacing: 14) {
-                    Text(state.photosById[id]?.displayName ?? id)
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-                        .help(state.photosById[id]?.displayName ?? id)
-                    Text("\(position + 1) / \(list.count)")
-                        .foregroundStyle(theme.secondary)
-                        .monospacedDigit()
-                        .fixedSize()
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 14) {
+                        Text(photo?.displayName ?? id)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                            .help(photo?.displayName ?? id)
+                        if state.residualPhotoIds.contains(id) {
+                            Text("配对仅剩一个文件，待核对")
+                                .font(.system(size: 11, weight: .medium))
+                                .foregroundStyle(theme.delete)
+                                .fixedSize()
+                        }
+                        Text("\(position + 1) / \(list.count)")
+                            .foregroundStyle(theme.secondary)
+                            .monospacedDigit()
+                            .fixedSize()
+                    }
+                    .font(.system(size: 13))
+                    .foregroundStyle(viewerColor(0x3E4754))
+                    displaySourceBadge(store: store, photoId: id, role: .single, source: state.viewer.source)
                 }
-                .font(.system(size: 13))
-                .foregroundStyle(viewerColor(0x3E4754))
                 .frame(maxWidth: .infinity, alignment: .leading)
 
-                viewerTools(store: store, paired: state.photosById[id]?.isPaired == true,
-                            source: state.viewer.source, zoom: state.viewer.zoom)
+                viewerTools(store: store, paired: photo?.isPaired == true,
+                            source: state.viewer.source, zoom: state.viewer.zoom,
+                            fixedLabel: photo?.fixedSourceLabel)
                     .fixedSize()
 
                 favoriteFilter(state)

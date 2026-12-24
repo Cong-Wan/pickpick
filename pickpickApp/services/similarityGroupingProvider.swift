@@ -1,4 +1,4 @@
-// version: 1.0
+// version: 1.1
 // author: wilbur
 // decription: 真实图库的相似度分组提供者：经 Objective-C++ 桥接调用 similarityCore，按资源协调器预留与归还
 
@@ -293,7 +293,9 @@ struct similarityGroupingProvider: groupingProvider {
                                             sequence: event.sequence, daysTotal: event.daysTotal,
                                             daysDone: event.daysDone, photosTotal: event.photosTotal,
                                             photosDone: event.photosDone, pairsTotal: event.pairsTotal,
-                                            pairsDone: event.pairsDone))
+                                            pairsDone: event.pairsDone, comparedPairsTotal: event.comparedPairsTotal,
+                                            comparedPairsDone: event.comparedPairsDone,
+                                            skippedPairs: event.skippedPairs))
             }
             let completionBlock: @Sendable (similarityBridgeResult?, (any Error)?) -> Void = { result, error in
                 slot.finish(makeTerminal(result: result, error: error, request: request, root: root,

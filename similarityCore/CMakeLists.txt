@@ -21,6 +21,7 @@ find_package(OpenCV REQUIRED COMPONENTS core imgproc imgcodecs features2d calib3
 
 add_library(similarityCore STATIC
     src/analysisConfig.cpp
+    src/candidatePlanner.cpp
     src/completeLinkage.cpp
     src/dayPartitioner.cpp
     src/decisionPolicy.cpp
@@ -30,6 +31,7 @@ add_library(similarityCore STATIC
     src/imagePreprocessor.cpp
     src/pairEvaluator.cpp
     src/pairScheduler.cpp
+    src/retrievalSignature.cpp
     src/similarityAnalyzer.cpp
     src/structureOps.cpp
 )

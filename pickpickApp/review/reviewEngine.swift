@@ -1,4 +1,4 @@
-// version: 1.0
+// version: 1.1
 // author: wilbur
 // decription: 组内决策事务、撤回历史、重组沿用与预览定位校正
 
@@ -106,6 +106,15 @@ enum reviewEngine {
         state.liked.toggle()
         state.likeRevision += 1
         book.photos[photoId] = state
+    }
+
+    @discardableResult
+    static func clearDeleteMark(photoId: String, book: inout reviewBook) -> Bool {
+        var state = book.photo(photoId)
+        guard state.disposition == .deleted else { return false }
+        state.disposition = .pending
+        book.photos[photoId] = state
+        return true
     }
 
     static func showsAutoKeepNotice(_ step: reviewStep) -> Bool {

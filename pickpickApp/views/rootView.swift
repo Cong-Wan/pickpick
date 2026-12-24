@@ -1,4 +1,4 @@
-// version: 1.0
+// version: 1.1
 // author: wilbur
 // decription: 单窗口页面装配、弹窗遮罩、候选忙碌层与通知
 
@@ -30,18 +30,41 @@ struct rootView: View {
 
     @ViewBuilder
     private func page(_ metrics: windowMetrics) -> some View {
-        switch store.state.route {
-        case .home:
-            homeView(store: store, metrics: metrics)
-        case .preview:
-            previewView(store: store, metrics: metrics)
-        case .groups:
-            libraryView(store: store, metrics: metrics)
-        case .review, .buffer:
-            reviewView(store: store, metrics: metrics)
-        case .analysis, .failure:
-            analysisView(store: store, metrics: metrics)
+        if store.state.library != nil, store.state.manifest?.photos.isEmpty == true,
+           store.state.route != .home {
+            emptyLibraryPage(store: store)
+        } else {
+            switch store.state.route {
+            case .home:
+                homeView(store: store, metrics: metrics)
+            case .preview:
+                previewView(store: store, metrics: metrics)
+            case .groups:
+                libraryView(store: store, metrics: metrics)
+            case .review, .buffer:
+                reviewView(store: store, metrics: metrics)
+            case .analysis, .failure:
+                analysisView(store: store, metrics: metrics)
+            }
         }
+    }
+
+    private func emptyLibraryPage(store: any appController) -> some View {
+        VStack(spacing: 16) {
+            galleryGlyph("trash", size: 42, weight: .light)
+                .foregroundStyle(theme.secondary)
+            Text("图库已空")
+                .font(.system(size: 22, weight: .semibold))
+                .foregroundStyle(theme.text)
+            Text("图库中的照片已全部移入废纸篓。")
+                .font(.system(size: 14))
+                .foregroundStyle(theme.secondary)
+                .multilineTextAlignment(.center)
+            galleryActionButton(store: store, action: .back, title: "返回首页")
+                .padding(.top, 6)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(theme.background)
     }
 
     private var busyProgress: workProgress? {
@@ -106,7 +129,10 @@ struct rootView: View {
                 .fill(galleryTint.hex(0x25344940))
                 .background(.ultraThinMaterial)
                 .contentShape(Rectangle())
-                .onTapGesture { store.send(dismissAction) }
+                .onTapGesture {
+                    guard dialogDismissible(dialog) else { return }
+                    store.send(dismissAction)
+                }
             Group {
                 switch dialog {
                 case .mode:
@@ -115,11 +141,24 @@ struct rootView: View {
                     templateView(store: store, metrics: metrics)
                 case .shortcuts:
                     shortcutsView(store: store, metrics: metrics)
+                case .trashManifest:
+                    trashManifestView(store: store, metrics: metrics)
+                case .trashConfirm:
+                    trashConfirmView(store: store, metrics: metrics)
+                case .trashExecuting:
+                    trashExecutingView(store: store, metrics: metrics)
+                case .trashResult:
+                    trashResultView(store: store, metrics: metrics)
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private func dialogDismissible(_ dialog: appDialog) -> Bool {
+        if case .trashExecuting = dialog { return false }
+        return true
     }
 
     private var dismissAction: appAction {

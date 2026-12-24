@@ -1,4 +1,4 @@
-// version: 1.0
+// version: 1.1
 // author: wilbur
 // decription: 离线评估工具入口：扫描文件夹、运行分析、写出照片对记录与分组
 
@@ -210,6 +210,15 @@ void printSummary(const std::vector<dayResult>& days, double seconds) {
     for (const dayResult& day : days) {
         std::printf("日期 %s：相似组 %zu 个，正常组 %zu 张，失败 %zu 张，时间回退 %zu 张\n", day.dayKey.empty() ? "未知" : day.dayKey.c_str(),
                     day.similarGroups.size(), day.normalMembers.size(), day.failures.size(), day.timeFallbackCount);
+        if (day.retrieval.mode != "full") {
+            std::printf("  检索 mode=%s total=%zu compared=%zu skipped=%zu candidate=%zu completion=%zu audit=%zu time=%zu layout=%zu vlad=%zu pHash=%zu\n",
+                        day.retrieval.mode.c_str(), day.retrieval.totalPairs, day.retrieval.comparedPairs, day.retrieval.skippedPairs,
+                        day.retrieval.candidatePairs, day.retrieval.componentCompletionPairs, day.retrieval.auditPairs,
+                        day.retrieval.timePairs, day.retrieval.layoutPairs, day.retrieval.vladPairs, day.retrieval.pHashPairs);
+            if (!day.retrieval.fallbackReason.empty()) {
+                std::printf("  回退原因: %s\n", day.retrieval.fallbackReason.c_str());
+            }
+        }
         for (const similarGroup& group : day.similarGroups) {
             std::printf("  %s 最低分 %.3f  成员", group.groupId.c_str(), group.minPairScore);
             for (const PhotoId& member : group.members) {

@@ -51,12 +51,24 @@ add_subdirectory("${coreRoot}" "${CMAKE_CURRENT_BINARY_DIR}/core" EXCLUDE_FROM_A
 # 空的弱纹理描述子会触发 Mat::elemSize 的调试断言，核心沿用预编译 OpenCV 的发布配置。
 target_compile_definitions(similarityCore PRIVATE "$<$<CONFIG:Debug>:NDEBUG>")
 
-add_executable(similarityLinkCheck similarityLinkCheck.mm)
+set(PICKPICK_METAL_RESOURCE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/metal" CACHE PATH "可选的预编译 Metal 着色器库目录")
+set(PICKPICK_METAL_LIBRARY_PATH "${PICKPICK_METAL_RESOURCE_DIR}/neighborSearch.metallib")
+if(EXISTS "${PICKPICK_METAL_LIBRARY_PATH}")
+    message(STATUS "Metal 着色器库：${PICKPICK_METAL_LIBRARY_PATH}")
+else()
+    message(STATUS "Metal 着色器库缺失：${PICKPICK_METAL_LIBRARY_PATH}，将使用嵌入 MSL 源运行时编译")
+endif()
+
+add_executable(similarityLinkCheck similarityLinkCheck.mm metalNeighborMatcher.mm)
 target_link_libraries(similarityLinkCheck PRIVATE
     similarityCore
     "-framework Foundation"
     "-framework ImageIO"
     "-framework CoreGraphics"
+    "-framework Metal"
+)
+target_compile_definitions(similarityLinkCheck PRIVATE
+    "PICKPICK_METAL_LIBRARY_PATH=\"${PICKPICK_METAL_LIBRARY_PATH}\""
 )
 target_compile_options(similarityLinkCheck PRIVATE -fobjc-arc -Wall -Wextra)
 set_target_properties(similarityLinkCheck PROPERTIES
@@ -87,5 +99,7 @@ file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/similarityConfigure.txt"
     "openCvConfigDir=${opencvConfigDir}\n"
     "openCvConfig=${opencvConfigDir}/OpenCVConfig.cmake\n"
     "openCvVersion=${opencvVersion}\n"
+    "metalResourceDir=${PICKPICK_METAL_RESOURCE_DIR}\n"
+    "metalLibraryPath=${PICKPICK_METAL_LIBRARY_PATH}\n"
 )
 message(STATUS "pickpick 桥接包装工程：核心 ${coreAlgorithmVersion}，OpenCV ${opencvVersion}，${CMAKE_BUILD_TYPE}")

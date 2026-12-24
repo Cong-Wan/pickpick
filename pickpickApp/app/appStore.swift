@@ -1,4 +1,4 @@
-// version: 1.0
+// version: 1.1
 // author: wilbur
 // decription: 单窗口状态入口：候选导入、会话切换、分析请求、预览定位与选片操作
 
@@ -23,6 +23,40 @@ final class appStore: appController {
     private var candidateTask: Task<Void, Never>?
     private var panel: NSOpenPanel?
     private var closed: closedWindow?
+    private var currentImportId: UUID?
+    private var candidateVerifyStartedAt: UInt64?
+    private var analysisTrace: analysisTraceState?
+
+    private struct analysisTraceState {
+        let importId: UUID?
+        let requestId: UUID
+        let source: groupingSource
+        let startedAt: UInt64
+        var metadataStart: UInt64?
+        var metadataEnd: UInt64?
+        var preVerifyStart: UInt64?
+        var preVerifyEnd: UInt64?
+        var providerStart: UInt64?
+        var firstProgress: UInt64?
+        var firstSequence: UInt64?
+        var firstFeature: UInt64?
+        var firstPair: UInt64?
+        var providerReturn: UInt64?
+        var validationStart: UInt64?
+        var validationEnd: UInt64?
+        var progressEvents = 0
+    }
+
+    private var trashTask: Task<Void, Never>?
+    private var trashControl: trashOperationControl?
+    private var trashRescanTask: Task<libraryManifest, Error>?
+    private var terminationReply: (@MainActor @Sendable (Bool) -> Void)?
+    private var activeImageRequests = 0
+
+    var isTrashExecuting: Bool {
+        guard let phase = state.trash?.phase else { return false }
+        return phase == .executing || phase == .finalizing
+    }
 
     #if appFlowCheck
     var checkHooks = appFlowCheckHooks()
@@ -33,25 +67,59 @@ final class appStore: appController {
         let candidateOrigin: sessionLocator?
         let currentDialog: Bool
         let analyzing: Bool
+        let preserveTrash: Bool
     }
 
     init(resourceRoot: URL, options: appLaunchOptions = .current()) {
         self.resourceRoot = resourceRoot
         self.options = options
+        self.state.trashEnabled = options.trashEnabled
     }
 
     func send(_ action: appAction) {
-        if isBusy {
+        if isTrashExecuting {
+            switch action {
+            case .windowClosed, .windowReopened, .dismissNotice: break
+            default: return
+            }
+        } else if isBusy {
             switch action {
             case .cancel, .dismissNotice, .windowClosed, .windowReopened: break
             default: return
             }
-        } else if state.dialog != nil {
-            switch action {
-            case .chooseMode, .chooseTemplate, .dismissDialog, .cancel, .dismissNotice,
-                 .windowClosed, .windowReopened:
-                break
-            default: return
+        } else if let dialog = state.dialog {
+            switch dialog {
+            case .trashManifest:
+                switch action {
+                case .toggleTrashPhoto, .toggleTrashGroup, .trashRequestConfirm, .trashClearConflictMark,
+                     .trashReturnToPreview, .dismissDialog, .cancel, .dismissNotice,
+                     .windowClosed, .windowReopened:
+                    break
+                default: return
+                }
+            case .trashConfirm:
+                switch action {
+                case .trashBackToManifest, .trashConfirmSubmit, .dismissDialog, .cancel, .dismissNotice,
+                     .windowClosed, .windowReopened:
+                    break
+                default: return
+                }
+            case .trashResult:
+                switch action {
+                case .trashDismissResult, .trashReturnToPreview, .dismissDialog, .cancel, .dismissNotice,
+                     .windowClosed, .windowReopened:
+                    break
+                default: return
+                }
+            case .trashExecuting:
+                return
+            default:
+                switch action {
+                case .chooseMode, .chooseTemplate, .dismissDialog, .cancel, .dismissNotice,
+                     .windowClosed, .windowReopened:
+                    break
+                default: return
+                }
             }
         }
         switch action {
@@ -82,6 +150,15 @@ final class appStore: appController {
         case .decide(let decision): decide(decision)
         case .chooseTemplate(let id): chooseTemplate(id)
         case .undo: undo()
+        case .openTrashManifest: openTrashManifest()
+        case .toggleTrashPhoto(let id): toggleTrashPhoto(id)
+        case .toggleTrashGroup(let id): toggleTrashGroup(id)
+        case .trashRequestConfirm: requestTrashConfirm()
+        case .trashBackToManifest: backToTrashManifest()
+        case .trashConfirmSubmit: submitTrashConfirm()
+        case .trashClearConflictMark(let id): clearTrashConflictMark(id)
+        case .trashReturnToPreview(let id): returnToPreviewFromTrash(id)
+        case .trashDismissResult: dismissTrashResult()
         case .windowClosed: windowClosed()
         case .windowReopened: windowReopened()
         }
@@ -99,6 +176,18 @@ final class appStore: appController {
               photo.libraryId == library.manifest.libraryId else {
             throw imageServiceError.invalidRequest("请求的照片不属于当前图库")
         }
+        let gateName = selectedName(photo, source: request.source)
+        while state.trash?.blocksImageRequests == true {
+            try await Task.sleep(for: .milliseconds(30))
+        }
+        try Task.checkCancellation()
+        guard state.library?.revision == request.revision,
+              self.session?.library.revision == request.revision,
+              state.photosById[request.photoId] != nil else {
+            throw imageServiceError.invalidated(photoId: request.photoId, relativeName: gateName)
+        }
+        activeImageRequests += 1
+        defer { activeImageRequests -= 1 }
         let image: displayImage
         do {
             image = try await images.image(for: request, photo: photo, library: library)
@@ -329,7 +418,8 @@ final class appStore: appController {
         let count = total ?? 0
         let fraction = count > 0 ? min(1, max(0, Double(done) / Double(count))) : nil
         state.progress = workProgress(title: "正在复核图库文件",
-                                      detail: "已复核 \(done) / \(count) 个源文件", fraction: fraction)
+                                      detail: "已复核 \(done) / \(count) 个源文件", fraction: fraction,
+                                      startedAtNanoseconds: candidateVerifyStartedAt)
         #if appFlowCheck
         checkHooks.onCandidateProgress?(importId, done, total)
         #endif
@@ -368,7 +458,7 @@ final class appStore: appController {
                   state.dialog == .mode(.candidate(importId)), let manifest = candidate.manifest,
                   !manifest.photos.isEmpty else { return }
             if manifest.isSample {
-                accept(manifest: manifest, mode: mode)
+                accept(manifest: manifest, mode: mode, importId: importId)
             } else {
                 startCandidateVerification(importId: importId, manifest: manifest, mode: mode)
             }
@@ -386,31 +476,55 @@ final class appStore: appController {
         guard candidate?.importId == importId, candidate?.phase == .ready else { return }
         candidate?.phase = .verifying
         candidate?.confirmedMode = mode
-        state.progress = workProgress(title: "正在复核图库文件", detail: "已复核 0 个源文件", fraction: 0)
+        let startedAt = importTrace.now()
+        candidateVerifyStartedAt = startedAt
+        let totalFiles = manifest.photos.reduce(0) { $0 + $1.files.count }
+        state.progress = workProgress(title: "正在复核图库文件", detail: "已复核 0 个源文件", fraction: 0,
+                                      startedAtNanoseconds: startedAt)
+        importTrace.log("candidateVerifyStart", [("import", importId.uuidString),
+                                                 ("photos", String(manifest.photos.count)),
+                                                 ("files", String(totalFiles))])
         let task = Task { [weak self] in
             guard let self else { return }
             do {
                 let onProgress = fileProgressHandler { [weak self] done, total in
                     self?.verifyProgress(importId: importId, done: done, total: total)
                 }
+                let leaseRequested = importTrace.now()
                 try await coordinator.withLease(requestId: importId, kind: .verification, key: nil, bytes: 0) {
+                    let leaseAcquired = importTrace.now()
+                    importTrace.log("candidateVerifyLease", [("import", importId.uuidString),
+                                                             ("waitMs", importTrace.elapsedMs(leaseAcquired &- leaseRequested))])
                     try await folderScanner.verify(manifest: manifest, revision: nil, operationId: importId,
                                                    onProgress: onProgress)
                 }
+                let finished = importTrace.now()
+                candidateVerifyStartedAt = nil
+                importTrace.log("candidateVerifyDone", [("import", importId.uuidString),
+                                                        ("elapsedMs", importTrace.elapsedMs(finished &- startedAt)),
+                                                        ("files", String(totalFiles))])
                 guard candidate?.importId == importId, candidate?.phase == .verifying,
                       candidate?.confirmedMode == mode, !manifest.photos.isEmpty else { return }
-                accept(manifest: manifest, mode: mode)
+                accept(manifest: manifest, mode: mode, importId: importId)
             } catch is CancellationError {
+                candidateVerifyStartedAt = nil
+                importTrace.log("candidateVerifyCancelled", [("import", importId.uuidString),
+                                                             ("elapsedMs", importTrace.elapsedMs(importTrace.now() &- startedAt))])
                 return
             } catch {
+                candidateVerifyStartedAt = nil
+                importTrace.log("candidateVerifyFailed", [("import", importId.uuidString),
+                                                          ("elapsedMs", importTrace.elapsedMs(importTrace.now() &- startedAt)),
+                                                          ("code", String((error as? libraryFailure)?.code.rawValue ?? -1))])
                 finishCandidate(importId: importId, notice: describe(error))
             }
         }
         candidateTask = task
     }
 
-    private func accept(manifest: libraryManifest, mode: libraryMode) {
+    private func accept(manifest: libraryManifest, mode: libraryMode, importId: UUID) {
         endSession()
+        currentImportId = importId
         let library = acceptedLibrary(manifest: manifest, revision: UUID())
         let session = librarySession(library: library)
         self.session = session
@@ -422,6 +536,16 @@ final class appStore: appController {
         state.dialog = nil
         state.progress = nil
         state.snapshot = nil
+        state.analysisSnapshot = nil
+        state.trash = nil
+        state.residualPhotoIds = []
+        state.filteredGroupingNote = nil
+        trashTask?.cancel()
+        trashTask = nil
+        trashRescanTask?.cancel()
+        trashRescanTask = nil
+        trashControl = nil
+        terminationReply = nil
         state.photosById = Dictionary(manifest.photos.map { ($0.id, $0) }, uniquingKeysWith: { _, last in last })
         state.selectedDayKey = nil
         state.selectedGroupId = nil
@@ -442,10 +566,12 @@ final class appStore: appController {
     private func endSession() {
         guard let session else { return }
         if let id = session.cancelRequest() {
+            finishCancelledTrace(id)
             coordinator.cancelWaits(forRequest: id)
         }
         images.retire(revision: session.library.revision)
         self.session = nil
+        currentImportId = nil
         state.library = nil
     }
 
@@ -468,12 +594,85 @@ final class appStore: appController {
         let requestId = session.begin(source: source)
         state.route = .analysis
         state.failure = nil
-        state.progress = workProgress(title: "正在准备分析", detail: "正在读取拍摄时间", fraction: nil)
+        state.progress = initialAnalysisProgress(session.library.manifest)
         let task = Task { [weak self] in
             guard let self else { return }
             _ = await runAnalysis(requestId: requestId, source: source)
         }
         session.attach(cancel: { task.cancel() })
+    }
+
+    private func initialAnalysisProgress(_ manifest: libraryManifest) -> workProgress {
+        let total = manifest.photos.count
+        return workProgress(title: "正在读取拍摄时间", detail: "已读取 0 / \(total) 张",
+                            fraction: total > 0 ? 0 : nil, startedAtNanoseconds: importTrace.now())
+    }
+
+    private func analysisLog(_ event: String, _ fields: [(String, String)]) {
+        guard let trace = analysisTrace else { return }
+        var all: [(String, String)] = [("import", trace.importId?.uuidString ?? "-"),
+                                       ("request", trace.requestId.uuidString)]
+        all.append(contentsOf: fields)
+        importTrace.log(event, all)
+    }
+
+    private func traceFields(_ trace: analysisTraceState) -> [(String, String)] {
+        [("import", trace.importId?.uuidString ?? "-"), ("request", trace.requestId.uuidString)]
+    }
+
+    private func finishCancelledTrace(_ requestId: UUID) {
+        guard let trace = analysisTrace, trace.requestId == requestId else { return }
+        analysisTrace = nil
+        importTrace.log("analysisCancelled", traceFields(trace) + [
+            ("elapsedMs", importTrace.elapsedMs(importTrace.now() &- trace.startedAt)),
+            ("progressEvents", String(trace.progressEvents))
+        ])
+    }
+
+    private func cancelledWithoutReset(_ requestId: UUID) -> analysisOutcome {
+        finishCancelledTrace(requestId)
+        return .cancelled
+    }
+
+    private func recordAnalysisProgress(_ progress: groupingProgress, at now: UInt64) {
+        guard var trace = analysisTrace, trace.requestId == progress.requestId else { return }
+        if trace.firstProgress == nil {
+            trace.firstProgress = now
+            trace.firstSequence = progress.sequence
+            analysisTrace = trace
+            let wait = trace.providerStart.map { importTrace.elapsedMs(now &- $0) } ?? "-"
+            analysisLog("coreEnter", [("sequence", String(progress.sequence)),
+                                      ("elapsedMs", importTrace.elapsedMs(now &- trace.startedAt)),
+                                      ("waitMs", wait),
+                                      ("daysTotal", String(progress.daysTotal)),
+                                      ("photosTotal", String(progress.photosTotal)),
+                                      ("pairsTotal", String(progress.pairsTotal))])
+            trace = analysisTrace ?? trace
+        }
+        if progress.photosDone > 0, trace.firstFeature == nil {
+            trace.firstFeature = now
+            analysisTrace = trace
+            let fromCore = trace.firstProgress.map { importTrace.elapsedMs(now &- $0) } ?? "-"
+            analysisLog("firstFeature", [("elapsedMs", importTrace.elapsedMs(now &- trace.startedAt)),
+                                         ("fromCoreMs", fromCore),
+                                         ("photosDone", String(progress.photosDone)),
+                                         ("photosTotal", String(progress.photosTotal)),
+                                         ("sequence", String(progress.sequence))])
+            trace = analysisTrace ?? trace
+        }
+        if progress.pairsDone > 0, trace.firstPair == nil {
+            trace.firstPair = now
+            analysisTrace = trace
+            let fromCore = trace.firstProgress.map { importTrace.elapsedMs(now &- $0) } ?? "-"
+            analysisLog("firstPair", [("elapsedMs", importTrace.elapsedMs(now &- trace.startedAt)),
+                                      ("fromCoreMs", fromCore),
+                                      ("pairsDone", String(progress.pairsDone)),
+                                      ("pairsTotal", String(progress.pairsTotal)),
+                                      ("sequence", String(progress.sequence))])
+            trace = analysisTrace ?? trace
+        }
+        trace.progressEvents += 1
+        analysisTrace = trace
     }
 
     @discardableResult
@@ -482,30 +681,64 @@ final class appStore: appController {
         let library = session.library
         let manifest = library.manifest
         let provider = provider(for: source)
+        let totalFiles = manifest.photos.reduce(0) { $0 + $1.files.count }
+        let traceStart = importTrace.now()
+        analysisTrace = analysisTraceState(importId: currentImportId, requestId: requestId, source: source,
+                                           startedAt: traceStart)
+        importTrace.log("analysisStart", [("import", currentImportId?.uuidString ?? "-"),
+                                          ("request", requestId.uuidString),
+                                          ("source", source.rawValue),
+                                          ("photos", String(manifest.photos.count)),
+                                          ("files", String(totalFiles))])
         do {
             var photos = manifest.photos
+            let metadataStart = importTrace.now()
+            analysisTrace?.metadataStart = metadataStart
+            analysisLog("metadataStart", [("photos", String(photos.count)),
+                                          ("files", manifest.isSample ? "0" : String(totalFiles))])
             if manifest.isSample {
                 reportProgress(requestId: requestId, stage: .metadata, done: photos.count, total: photos.count)
             } else {
                 let onProgress = fileProgressHandler { [weak self] done, total in
                     self?.reportProgress(requestId: requestId, stage: .metadata, done: done, total: total)
                 }
+                let leaseRequested = importTrace.now()
+                let importId = currentImportId
+                let importText = importId?.uuidString ?? "-"
                 photos = try await coordinator.withLease(requestId: requestId, kind: .metadata, key: nil, bytes: 0) {
-                    try await metadataReader.enrich(library: library, requestId: requestId, onProgress: onProgress)
+                    let leaseAcquired = importTrace.now()
+                    importTrace.log("metadataLease", [("import", importText), ("request", requestId.uuidString),
+                                                      ("waitMs", importTrace.elapsedMs(leaseAcquired &- leaseRequested))])
+                    return try await metadataReader.enrich(library: library, requestId: requestId,
+                                                           importId: importId, onProgress: onProgress)
                 }
             }
+            let metadataEnd = importTrace.now()
+            analysisTrace?.metadataEnd = metadataEnd
+            analysisLog("metadataDone", [("elapsedMs", importTrace.elapsedMs(metadataEnd &- metadataStart)),
+                                         ("photos", String(photos.count)),
+                                         ("files", manifest.isSample ? "0" : String(totalFiles))])
             #if appFlowCheck
             await checkHooks.onStage?(.metadata, requestId)
             #endif
-            guard session.isActive(requestId) else { return .cancelled }
+            guard session.isActive(requestId) else { return cancelledWithoutReset(requestId) }
 
             if manifest.root != nil {
+                let verifyStart = importTrace.now()
+                analysisTrace?.preVerifyStart = verifyStart
+                state.progress = workProgress(title: "正在复核图库文件",
+                                              detail: "已复核 0 / \(totalFiles) 个源文件", fraction: 0,
+                                              startedAtNanoseconds: verifyStart)
+                analysisLog("preVerifyStart", [("files", String(totalFiles))])
                 try await verifyAccepted(library: library, requestId: requestId, stage: .verification)
+                let verifyEnd = importTrace.now()
+                analysisTrace?.preVerifyEnd = verifyEnd
+                analysisLog("preVerifyDone", [("elapsedMs", importTrace.elapsedMs(verifyEnd &- verifyStart))])
             }
             #if appFlowCheck
             await checkHooks.onStage?(.verification, requestId)
             #endif
-            guard session.isActive(requestId) else { return .cancelled }
+            guard session.isActive(requestId) else { return cancelledWithoutReset(requestId) }
 
             var request = groupingRequest(requestId: requestId, libraryId: manifest.libraryId,
                                           manifestRevision: library.revision, rootIdentity: manifest.root,
@@ -516,17 +749,36 @@ final class appStore: appController {
             await checkHooks.onStage?(.beforeProvider, requestId)
             #endif
             try groupingValidator.validate(request: request, library: library, expectedSource: source)
+            let providerStart = importTrace.now()
+            analysisTrace?.providerStart = providerStart
+            state.progress = workProgress(title: "正在准备相似度分析",
+                                          detail: "正在准备分析参数与资源", fraction: nil,
+                                          startedAtNanoseconds: providerStart)
+            analysisLog("providerSubmit", [("provider", source.rawValue),
+                                           ("photos", String(request.photos.count))])
             let onProgress = groupingProgressHandler { [weak self] progress in
                 self?.acceptProgress(progress)
             }
             let snapshot = try await provider.analyze(request: request, onProgress: onProgress)
+            let providerReturn = importTrace.now()
+            analysisTrace?.providerReturn = providerReturn
+            analysisLog("providerReturn", [("elapsedMs", importTrace.elapsedMs(providerReturn &- providerStart))])
             #if appFlowCheck
             await checkHooks.onStage?(.afterProvider, requestId)
             #endif
-            guard session.isActive(requestId) else { return .cancelled }
+            guard session.isActive(requestId) else { return cancelledWithoutReset(requestId) }
 
             if manifest.root != nil {
+                let validationStart = importTrace.now()
+                analysisTrace?.validationStart = validationStart
+                state.progress = workProgress(title: "正在校验分组结果",
+                                              detail: "已复核 0 / \(totalFiles) 个源文件", fraction: 0,
+                                              startedAtNanoseconds: validationStart)
+                analysisLog("validationStart", [("files", String(totalFiles))])
                 try await verifyAccepted(library: library, requestId: requestId, stage: .validation)
+                let validationEnd = importTrace.now()
+                analysisTrace?.validationEnd = validationEnd
+                analysisLog("validationDone", [("elapsedMs", importTrace.elapsedMs(validationEnd &- validationStart))])
             }
             var published = snapshot
             var finalRequest = request
@@ -556,7 +808,13 @@ final class appStore: appController {
         let onProgress = fileProgressHandler { [weak self] done, total in
             self?.reportProgress(requestId: requestId, stage: stage, done: done, total: total)
         }
+        let leaseRequested = importTrace.now()
+        let event = stage == .verification ? "preVerifyLease" : "validationLease"
+        let importText = analysisTrace?.importId?.uuidString ?? "-"
         try await coordinator.withLease(requestId: requestId, kind: .verification, key: nil, bytes: 0) {
+            let leaseAcquired = importTrace.now()
+            importTrace.log(event, [("import", importText), ("request", requestId.uuidString),
+                                    ("waitMs", importTrace.elapsedMs(leaseAcquired &- leaseRequested))])
             try await folderScanner.verify(manifest: manifest, revision: library.revision, operationId: requestId,
                                            onProgress: onProgress)
         }
@@ -580,6 +838,10 @@ final class appStore: appController {
               progress.libraryId == session.library.manifest.libraryId,
               progress.manifestRevision == session.library.revision,
               session.admit(progress) else { return }
+        let now = importTrace.now()
+        if progress.stage == .analysis {
+            recordAnalysisProgress(progress, at: now)
+        }
         state.progress = work(for: progress)
         #if appFlowCheck
         checkHooks.onProgress?(progress)
@@ -591,34 +853,67 @@ final class appStore: appController {
             guard total > 0 else { return nil }
             return min(1, max(0, Double(done) / Double(total)))
         }
+        func countText(_ value: UInt64) -> String {
+            let text = String(value)
+            guard text.count > 3 else { return text }
+            var result = ""
+            let characters = Array(text)
+            for (index, character) in characters.enumerated() {
+                if index > 0, (characters.count - index) % 3 == 0 { result.append(",") }
+                result.append(character)
+            }
+            return result
+        }
         switch progress.stage {
         case .metadata:
             return workProgress(title: "正在读取拍摄时间",
                                 detail: "已读取 \(progress.photosDone) / \(progress.photosTotal) 张",
-                                fraction: fraction(progress.photosDone, progress.photosTotal))
+                                fraction: fraction(progress.photosDone, progress.photosTotal),
+                                startedAtNanoseconds: analysisTrace?.metadataStart)
         case .verification:
             return workProgress(title: "正在复核图库文件",
                                 detail: "已复核 \(progress.photosDone) / \(progress.photosTotal) 个源文件",
-                                fraction: fraction(progress.photosDone, progress.photosTotal))
+                                fraction: fraction(progress.photosDone, progress.photosTotal),
+                                startedAtNanoseconds: analysisTrace?.preVerifyStart)
         case .analysis:
-            let total = progress.photosTotal + progress.pairsTotal
-            let done = progress.photosDone + progress.pairsDone
-            return workProgress(title: "正在分析相似照片",
-                                detail: "日期 \(progress.daysDone) / \(progress.daysTotal)"
-                                    + " · 照片 \(progress.photosDone) / \(progress.photosTotal)"
-                                    + " · 照片对 \(progress.pairsDone) / \(progress.pairsTotal)",
-                                fraction: fraction(done, total))
+            let photoDetail = "\(countText(progress.photosDone)) / \(countText(progress.photosTotal))"
+            var rows = [workProgressRow(title: "提取特征", detail: photoDetail,
+                                        fraction: fraction(progress.photosDone, progress.photosTotal))]
+            var parts = ["提取特征 \(photoDetail)"]
+            if progress.comparedPairsTotal > 0 {
+                let comparedDetail = "\(countText(progress.comparedPairsDone)) / \(countText(progress.comparedPairsTotal))"
+                rows.append(workProgressRow(title: "候选精比较", detail: comparedDetail,
+                                            fraction: fraction(progress.comparedPairsDone, progress.comparedPairsTotal)))
+                parts.append("候选精比较 \(comparedDetail)")
+                if progress.skippedPairs > 0 {
+                    rows.append(workProgressRow(title: "跳过照片对", detail: countText(progress.skippedPairs), fraction: nil))
+                    parts.append("跳过 \(countText(progress.skippedPairs))")
+                }
+            } else if progress.pairsTotal > 0 {
+                let pairDetail = "\(countText(progress.pairsDone)) / \(countText(progress.pairsTotal))"
+                rows.append(workProgressRow(title: "比较照片对", detail: pairDetail,
+                                            fraction: fraction(progress.pairsDone, progress.pairsTotal)))
+                parts.append("比较照片对 \(pairDetail)")
+            }
+            let dayDetail = "\(countText(progress.daysDone)) / \(countText(progress.daysTotal)) 天"
+            rows.append(workProgressRow(title: "已完成分组", detail: dayDetail, fraction: nil))
+            parts.append("已完成分组 \(dayDetail)")
+            return workProgress(title: "正在分析相似照片", detail: parts.joined(separator: " · "),
+                                fraction: nil, rows: rows, startedAtNanoseconds: analysisTrace?.providerStart)
         case .validation:
             return workProgress(title: "正在校验分组结果",
                                 detail: "已复核 \(progress.photosDone) / \(progress.photosTotal) 个源文件",
-                                fraction: fraction(progress.photosDone, progress.photosTotal))
+                                fraction: fraction(progress.photosDone, progress.photosTotal),
+                                startedAtNanoseconds: analysisTrace?.validationStart)
         }
     }
 
     private func commit(snapshot: groupingSnapshot, request: groupingRequest,
                         requestId: UUID) throws -> analysisOutcome {
         guard let session, session.isActive(requestId),
-              state.library?.revision == session.library.revision else { return .cancelled }
+              state.library?.revision == session.library.revision else {
+            return cancelledWithoutReset(requestId)
+        }
         let library = session.library
         let manifest = library.manifest
         guard request.rootIdentity == manifest.root else {
@@ -631,6 +926,9 @@ final class appStore: appController {
         reviewEngine.reconcile(old: state.snapshot, new: snapshot, book: &book)
         state.reviews = book
         state.snapshot = snapshot
+        state.analysisSnapshot = snapshot
+        state.residualPhotoIds = []
+        state.filteredGroupingNote = nil
         #if similarityIntegration && !appFlowCheck
         print("request=\(requestId) provider=\(snapshot.source.rawValue) photos=\(request.photos.count)")
         #endif
@@ -641,11 +939,40 @@ final class appStore: appController {
         if case .analysis = state.route { enter(.groups) }
         if case .failure = state.route { enter(.groups) }
         resolveSelection()
+        let publishedAt = importTrace.now()
+        if let trace = analysisTrace, trace.requestId == requestId {
+            func span(_ start: UInt64?, _ end: UInt64?) -> String {
+                guard let start, let end else { return "-" }
+                return importTrace.elapsedMs(end &- start)
+            }
+            importTrace.log("publish", traceFields(trace) + [
+                ("elapsedMs", importTrace.elapsedMs(publishedAt &- trace.startedAt)),
+                ("metadataMs", span(trace.metadataStart, trace.metadataEnd)),
+                ("preVerifyMs", span(trace.preVerifyStart, trace.preVerifyEnd)),
+                ("providerMs", span(trace.providerStart, trace.providerReturn)),
+                ("validationMs", span(trace.validationStart, trace.validationEnd)),
+                ("firstFeatureMs", trace.firstFeature.map { importTrace.elapsedMs($0 &- trace.startedAt) } ?? "-"),
+                ("firstPairMs", trace.firstPair.map { importTrace.elapsedMs($0 &- trace.startedAt) } ?? "-"),
+                ("photos", String(request.photos.count)),
+                ("days", String(snapshot.days.count)),
+                ("progressEvents", String(trace.progressEvents))
+            ])
+        }
+        analysisTrace = nil
         return .published(snapshot)
     }
 
     /// 已确认的输入变化先于取消交付：同一 revision 已取消请求的通知仍须登记
     private func handleFailure(_ failure: libraryFailure, requestId: UUID) -> analysisOutcome {
+        if let trace = analysisTrace, trace.requestId == requestId {
+            importTrace.log("analysisFailure", traceFields(trace) + [
+                ("code", String(failure.code.rawValue)),
+                ("elapsedMs", importTrace.elapsedMs(importTrace.now() &- trace.startedAt)),
+                ("changes", String(failure.inputChanges.count)),
+                ("progressEvents", String(trace.progressEvents))
+            ])
+            analysisTrace = nil
+        }
         registerInputChanges(failure.inputChanges)
         guard let session, session.isActive(requestId) else { return .cancelled }
         session.endRequest()
@@ -657,6 +984,7 @@ final class appStore: appController {
 
     @discardableResult
     private func cancelAnalysis(requestId: UUID) -> analysisOutcome {
+        finishCancelledTrace(requestId)
         guard let session, session.isActive(requestId) else { return .cancelled }
         _ = session.cancelRequest()
         coordinator.cancelWaits(forRequest: requestId)
@@ -849,6 +1177,14 @@ final class appStore: appController {
         switch state.dialog {
         case .mode(.candidate):
             cancelCandidate(notice: nil)
+        case .trashManifest, .trashConfirm:
+            guard !isTrashExecuting else { return }
+            state.dialog = nil
+            state.trash = nil
+        case .trashResult:
+            dismissTrashResult()
+        case .trashExecuting:
+            return
         case .mode(.current), .shortcuts, .template, nil:
             state.dialog = nil
         }
@@ -1037,13 +1373,541 @@ final class appStore: appController {
         resetZoom()
     }
 
+    // MARK: - 当日待删除清单与移入废纸篓
+
+    private func openTrashManifest() {
+        guard state.dialog == nil, !isBusy, let session, let dayKey = state.selectedDayKey,
+              let library = state.library, session.library.revision == library.revision else { return }
+        if library.manifest.isSample {
+            state.notice = "示例图库只演示待删除标记，不会移动文件"
+            return
+        }
+        if !state.invalidInputs.isEmpty {
+            state.notice = "输入已变化，请重新导入或核对后再处理"
+            return
+        }
+        guard library.manifest.root != nil, validSnapshot != nil, state.day != nil else { return }
+        buildTrashManifest(dayKey: dayKey, notice: nil)
+    }
+
+    private func buildTrashManifest(dayKey: String, notice: String?) {
+        guard let session, let library = state.library, session.library.revision == library.revision,
+              let root = library.manifest.root, let snapshot = validSnapshot,
+              let day = snapshot.days.first(where: { $0.dayKey == dayKey }) else {
+            if state.trash != nil {
+                state.trash = nil
+                state.dialog = nil
+            }
+            if let notice { state.notice = notice }
+            return
+        }
+        var byPhoto: [String: trashCandidate] = [:]
+        var groups: [trashGroupEntry] = []
+        let similarIndex = Dictionary(uniqueKeysWithValues: day.similarGroups.enumerated().map {
+            ($0.element.groupId, $0.offset + 1)
+        })
+        for group in day.groups {
+            let title: String
+            if group.kind == .normal {
+                title = "正常照片"
+            } else {
+                title = String(format: "相似组 %02d", similarIndex[group.groupId] ?? 0)
+            }
+            let counts = state.reviews.counts(for: group.memberIds)
+            let completed = counts.pending == 0
+            var selectable: [String] = []
+            for id in group.memberIds {
+                let review = state.reviews.photo(id)
+                guard review.disposition == .deleted, let photo = state.photosById[id],
+                      photo.libraryId == library.manifest.libraryId, !photo.files.isEmpty else { continue }
+                let candidate = trashCandidate(photoId: id, groupId: group.groupId, groupTitle: title,
+                                               photo: photo, files: photo.files, expectedState: review,
+                                               isConflict: review.liked,
+                                               isResidual: state.residualPhotoIds.contains(id))
+                byPhoto[id] = candidate
+                if !review.liked { selectable.append(id) }
+            }
+            if !selectable.isEmpty {
+                groups.append(trashGroupEntry(id: group.groupId, kind: group.kind, title: title,
+                                              completed: completed, photoIds: selectable))
+            }
+        }
+        let order = day.orderedIds.filter { byPhoto[$0] != nil }
+        let candidates = order.compactMap { byPhoto[$0] }.filter { !$0.isConflict }
+        let conflicts = order.compactMap { byPhoto[$0] }.filter { $0.isConflict }
+        guard !candidates.isEmpty || !conflicts.isEmpty else {
+            if state.trash != nil {
+                state.trash = nil
+                state.dialog = nil
+            }
+            state.notice = notice ?? "当前日期没有已标记待删除的照片"
+            return
+        }
+        let manifest = trashManifest(id: UUID(), operationId: UUID(), libraryId: library.manifest.libraryId,
+                                     root: root, manifestRevision: library.revision, dayKey: day.dayKey,
+                                     directoryPath: root.path, directoryName: library.manifest.name,
+                                     groups: groups, candidates: candidates, conflicts: conflicts,
+                                     candidateOrder: order, selectableIds: Set(candidates.map(\.photoId)))
+        state.trash = trashOperationState(manifest: manifest)
+        state.dialog = .trashManifest(trashDialogContext(manifestId: manifest.id,
+                                                         operationId: manifest.operationId))
+        if let notice { state.notice = notice }
+    }
+
+    private func toggleTrashPhoto(_ id: String) {
+        guard let trash = state.trash, trash.phase == .manifest,
+              case .trashManifest(let context) = state.dialog,
+              context.manifestId == trash.manifest.id,
+              context.operationId == trash.manifest.operationId,
+              trash.manifest.selectableIds.contains(id),
+              !trash.manifest.conflicts.contains(where: { $0.photoId == id }) else { return }
+        var selected = trash.selectedIds
+        if selected.contains(id) {
+            selected.remove(id)
+        } else {
+            selected.insert(id)
+        }
+        state.trash?.selectedIds = selected
+    }
+
+    private func toggleTrashGroup(_ groupId: String) {
+        guard let trash = state.trash, trash.phase == .manifest,
+              case .trashManifest(let context) = state.dialog,
+              context.manifestId == trash.manifest.id,
+              let group = trash.manifest.groups.first(where: { $0.id == groupId }) else { return }
+        let ids = Set(group.photoIds).intersection(trash.manifest.selectableIds)
+        guard !ids.isEmpty else { return }
+        var selected = trash.selectedIds
+        if ids.isSubset(of: selected) {
+            selected.subtract(ids)
+        } else {
+            selected.formUnion(ids)
+        }
+        state.trash?.selectedIds = selected
+    }
+
+    private func validTrashSelection(_ trash: trashOperationState) -> Bool {
+        guard !trash.selectedIds.isEmpty,
+              trash.selectedIds.isSubset(of: trash.manifest.selectableIds) else { return false }
+        return trash.manifest.conflicts.allSatisfy { !trash.selectedIds.contains($0.photoId) }
+    }
+
+    private func trashManifestMatchesCurrent(_ manifest: trashManifest) -> Bool {
+        guard let session, let library = state.library,
+              session.library.revision == library.revision,
+              library.manifest.libraryId == manifest.libraryId,
+              library.revision == manifest.manifestRevision,
+              library.manifest.root.map({ $0 == manifest.root }) == true,
+              let snapshot = validSnapshot,
+              snapshot.days.contains(where: { $0.dayKey == manifest.dayKey }) else { return false }
+        let currentIds = Set(snapshot.days.flatMap(\.orderedIds))
+        for candidate in manifest.allCandidates {
+            guard currentIds.contains(candidate.photoId),
+                  let current = state.photosById[candidate.photoId],
+                  current.libraryId == manifest.libraryId,
+                  current.files == candidate.files else { return false }
+            let review = state.reviews.photo(candidate.photoId)
+            guard review.disposition == candidate.expectedState.disposition,
+                  review.liked == candidate.expectedState.liked else { return false }
+        }
+        return true
+    }
+
+    private func requestTrashConfirm() {
+        guard let trash = state.trash, trash.phase == .manifest,
+              case .trashManifest(let context) = state.dialog,
+              context.manifestId == trash.manifest.id,
+              context.operationId == trash.manifest.operationId,
+              validTrashSelection(trash) else { return }
+        guard trashManifestMatchesCurrent(trash.manifest) else {
+            buildTrashManifest(dayKey: trash.manifest.dayKey,
+                               notice: "标记、喜欢状态或文件清单已变化，请重新核对清单")
+            return
+        }
+        state.trash?.phase = .confirm
+        state.dialog = .trashConfirm(context)
+    }
+
+    private func backToTrashManifest() {
+        guard let trash = state.trash, trash.phase == .confirm,
+              case .trashConfirm(let context) = state.dialog,
+              context.manifestId == trash.manifest.id else { return }
+        state.trash?.phase = .manifest
+        state.dialog = .trashManifest(context)
+    }
+
+    private func clearTrashConflictMark(_ photoId: String) {
+        guard let trash = state.trash, trash.phase == .manifest,
+              case .trashManifest(let context) = state.dialog,
+              context.manifestId == trash.manifest.id,
+              let candidate = trash.manifest.conflicts.first(where: { $0.photoId == photoId }) else { return }
+        guard state.library?.revision == trash.manifest.manifestRevision else { return }
+        reviewEngine.clearDeleteMark(photoId: photoId, book: &state.reviews)
+        buildTrashManifest(dayKey: trash.manifest.dayKey,
+                           notice: "已取消 \(candidate.displayName) 的删除标记，请重新核对清单")
+    }
+
+    private func returnToPreviewFromTrash(_ photoId: String?) {
+        guard state.trash != nil, !isTrashExecuting, session != nil else { return }
+        state.trash = nil
+        state.dialog = nil
+        enter(.preview)
+        resolveSelection()
+        resetZoom()
+        if let photoId, state.photosById[photoId] != nil {
+            if !state.previewIds.contains(photoId) { state.viewer.favoritesOnly = false }
+            selectPhoto(photoId)
+        }
+    }
+
+    private func dismissTrashResult() {
+        guard let trash = state.trash, trash.phase == .result, !isTrashExecuting else { return }
+        let result = trash.result
+        state.trash = nil
+        state.dialog = nil
+        guard let result else { return }
+        if result.emptyLibrary {
+            state.notice = "图库中的照片已全部移入废纸篓"
+        } else if result.residualCount > 0 {
+            state.notice = "有 \(result.residualCount) 张照片配对仅剩一个文件，待核对"
+        } else if case .failed(let message) = result.publish {
+            state.notice = message
+        } else if result.requiresReview {
+            state.notice = "检测到文件变化，请核对剩余照片"
+        }
+    }
+
+    private func blockedTrashResult(_ manifest: trashManifest, selected: [trashCandidate],
+                                    message: String, fileReason: String,
+                                    guidance: [String]) -> trashResult {
+        let files = selected.flatMap { candidate in
+            candidate.files.map { file in
+                trashFileResult(photoId: candidate.photoId, displayName: candidate.displayName,
+                                relativeName: file.relativeName, originalURL: file.url,
+                                status: .unprocessed(reason: fileReason))
+            }
+        }
+        return trashResult(operationId: manifest.operationId, manifestId: manifest.id,
+                           libraryId: manifest.libraryId, dayKey: manifest.dayKey,
+                           directoryPath: manifest.directoryPath, files: files,
+                           preflightFailure: message, stoppedForTermination: false,
+                           publish: .notNeeded, guidance: guidance)
+    }
+
+    private func submitTrashConfirm() {
+        guard !isTrashExecuting, let trash = state.trash, trash.phase == .confirm,
+              !trash.startedOperation,
+              case .trashConfirm(let context) = state.dialog,
+              context.manifestId == trash.manifest.id,
+              context.operationId == trash.manifest.operationId,
+              let session, let library = state.library,
+              session.library.revision == library.revision,
+              library.manifest.libraryId == trash.manifest.libraryId,
+              library.manifest.root.map({ $0 == trash.manifest.root }) == true,
+              library.revision == trash.manifest.manifestRevision,
+              validTrashSelection(trash) else { return }
+        guard trashManifestMatchesCurrent(trash.manifest) else {
+            buildTrashManifest(dayKey: trash.manifest.dayKey,
+                               notice: "标记、喜欢状态或文件清单已变化，请重新核对清单")
+            return
+        }
+        let selected = trash.manifest.selectedCandidates(trash.selectedIds)
+        guard !selected.isEmpty, selected.allSatisfy({ !$0.isConflict }) else { return }
+        let allFiles = selected.flatMap(\.files)
+
+        if !options.trashEnabled {
+            let result = blockedTrashResult(trash.manifest, selected: selected,
+                                            message: "当前已关闭移入废纸篓功能，未移动任何文件",
+                                            fileReason: "已关闭移入废纸篓功能",
+                                            guidance: ["可继续浏览清单、标记与撤回；恢复文件操作能力后需重新扫描核对文件身份。"])
+            finalizeTrashResult(result, context: context)
+            return
+        }
+        if !state.invalidInputs.isEmpty {
+            let result = blockedTrashResult(trash.manifest, selected: selected,
+                                            message: "输入已变化，已停止提交；请重新导入并核对文件",
+                                            fileReason: "输入已变化，未执行移动",
+                                            guidance: ["请重新导入图库或到访达核对文件后再决定是否处理。"])
+            finalizeTrashResult(result, context: context)
+            return
+        }
+
+        let targets = selected.map { candidate in
+            trashTargetPhoto(photoId: candidate.photoId, displayName: candidate.displayName,
+                             files: candidate.files)
+        }
+        let control = trashOperationControl()
+        let request = trashExecutionRequest(operationId: trash.manifest.operationId,
+                                            manifestId: trash.manifest.id,
+                                            libraryId: library.manifest.libraryId,
+                                            root: trash.manifest.root,
+                                            manifestRevision: library.revision,
+                                            dayKey: trash.manifest.dayKey,
+                                            directoryPath: trash.manifest.directoryPath,
+                                            photos: targets, control: control)
+        var next = trash
+        next.startedOperation = true
+        next.phase = .executing
+        next.progress = trashProgressState(title: "正在核对目标文件",
+                                           detail: "已选 \(selected.count) 张照片，共 \(allFiles.count) 个文件",
+                                           completedFiles: 0, totalFiles: allFiles.count, fraction: 0)
+        state.trash = next
+        state.dialog = .trashExecuting(context)
+        trashControl = control
+        trashTask = Task { [weak self] in
+            guard let self else { return }
+            await self.runTrashOperation(request: request, context: context)
+        }
+    }
+
+    private func runTrashOperation(request: trashExecutionRequest, context: trashDialogContext) async {
+        let photoIds = Set(request.photos.map(\.photoId))
+        await waitForImageReadsToFinish(revision: request.manifestRevision, photoIds: photoIds)
+        if state.trash?.terminationRequested == true {
+            let result = stoppedBeforeMoveResult(request)
+            finalizeTrashResult(result, context: context)
+            return
+        }
+        let total = request.photos.reduce(0) { $0 + $1.files.count }
+        updateTrashProgress(operationId: request.operationId,
+                            snapshot: trashProgressState(title: "正在核对目标文件", detail: "共 \(total) 个文件",
+                                                         completedFiles: 0, totalFiles: total, fraction: 0))
+        let reporter: @Sendable (trashProgressState) async -> Void = { [weak self] snapshot in
+            await self?.updateTrashProgress(operationId: request.operationId, snapshot: snapshot)
+        }
+        let outcome = await Task.detached(priority: .userInitiated) {
+            await trashFileService.execute(request, report: reporter)
+        }.value
+        guard state.trash?.manifest.operationId == request.operationId else { return }
+        await finishTrashExecution(request: request, outcome: outcome, context: context)
+    }
+
+    private func waitForImageReadsToFinish(revision: UUID, photoIds: Set<String>) async {
+        // 目标照片的排队与在途读取必须先停止，完成回调与底层显影也计入等待，防止移动时仍有文件在用。
+        try? await images.pauseReads(revision: revision, photoIds: photoIds)
+        while true {
+            if state.trash?.terminationRequested == true { return }
+            let imageUsage = images.usage()
+            let resourceUsage = coordinator.usage()
+            if activeImageRequests == 0, imageUsage.inFlightKeys == 0,
+               resourceUsage.decode.running == 0, resourceUsage.rawDecode.running == 0 {
+                return
+            }
+            try? await Task.sleep(for: .milliseconds(25))
+        }
+    }
+
+    private func updateTrashProgress(operationId: UUID, snapshot: trashProgressState) {
+        guard let trash = state.trash, trash.manifest.operationId == operationId,
+              trash.phase == .executing || trash.phase == .finalizing else { return }
+        state.trash?.progress = snapshot
+    }
+
+    private func stoppedBeforeMoveResult(_ request: trashExecutionRequest) -> trashResult {
+        let files = request.photos.flatMap { photo in
+            photo.files.map { file in
+                trashFileResult(photoId: photo.photoId, displayName: photo.displayName,
+                                relativeName: file.relativeName, originalURL: file.url,
+                                status: .unprocessed(reason: "应用退出前已停止后续处理"))
+            }
+        }
+        return trashResult(operationId: request.operationId, manifestId: request.manifestId,
+                           libraryId: request.libraryId, dayKey: request.dayKey,
+                           directoryPath: request.directoryPath, files: files, preflightFailure: nil,
+                           stoppedForTermination: true, publish: .deferredForTermination,
+                           guidance: ["应用在当前配对处理前停止后续操作并退出；下次打开将重新扫描磁盘，不自动续做。"])
+    }
+
+    private func finishTrashExecution(request: trashExecutionRequest, outcome: trashExecutionOutcome,
+                                      context: trashDialogContext) async {
+        registerInputChanges(outcome.inputChanges)
+        var result = outcome.result
+        if state.trash?.terminationRequested == true {
+            result.publish = .deferredForTermination
+            finalizeTrashResult(result, context: context)
+            return
+        }
+        if outcome.movedRelativeNames.isEmpty {
+            result.publish = .notNeeded
+            finalizeTrashResult(result, context: context)
+            return
+        }
+        guard let session, let library = state.library,
+              session.library.revision == library.revision,
+              library.revision == request.manifestRevision,
+              library.manifest.libraryId == request.libraryId,
+              library.manifest.root.map({ $0 == request.root }) == true else {
+            result.publish = .failed(message: "图库或清单版本在操作期间已变化，未更新当前选片列表")
+            finalizeTrashResult(result, context: context)
+            return
+        }
+        let oldManifest = library.manifest
+        let oldSnapshot = state.snapshot
+        let oldReviews = state.reviews
+        let oldPhotos = state.photosById
+        let newRevision = UUID()
+        var finalizing = state.trash
+        finalizing?.phase = .finalizing
+        finalizing?.progress = trashProgressState(title: "正在重新扫描剩余照片",
+                                                  detail: "已移入 \(outcome.movedRelativeNames.count) 个文件，正在核对剩余文件",
+                                                  completedFiles: 0, totalFiles: oldPhotos.count, fraction: nil)
+        state.trash = finalizing
+        let rootURL = URL(fileURLWithPath: request.root.path, isDirectory: true)
+        let progressHandler = fileProgressHandler { [weak self] done, total in
+            let detail = total.map { "已读取 \(done) / \($0) 项" } ?? "已读取 \(done) 项"
+            self?.updateTrashProgress(operationId: request.operationId,
+                                      snapshot: trashProgressState(title: "正在重新扫描剩余照片", detail: detail,
+                                                                   completedFiles: done, totalFiles: total ?? 0,
+                                                                   fraction: nil))
+        }
+        let scanTask = Task.detached(priority: .userInitiated) {
+            try await folderScanner.scan(directory: rootURL, importId: request.operationId,
+                                         onProgress: progressHandler)
+        }
+        trashRescanTask = scanTask
+        let scanned: libraryManifest
+        do {
+            scanned = try await scanTask.value
+        } catch is CancellationError {
+            trashRescanTask = nil
+            result.publish = state.trash?.terminationRequested == true
+                ? .deferredForTermination
+                : .failed(message: "重新扫描已取消，未更新当前图库")
+            finalizeTrashResult(result, context: context)
+            return
+        } catch {
+            trashRescanTask = nil
+            var changes = (error as? libraryFailure)?.inputChanges ?? []
+            if changes.isEmpty {
+                do {
+                    try verifiedFile.verifyRoot(request.root)
+                } catch let verifyError as verifiedFileError {
+                    if case .changed = verifyError {
+                        changes = [inputChange(libraryId: request.libraryId,
+                                               manifestRevision: request.manifestRevision,
+                                               root: request.root, scope: .root)]
+                    }
+                } catch {}
+            }
+            registerInputChanges(changes)
+            if state.trash?.terminationRequested == true {
+                result.publish = .deferredForTermination
+            } else {
+                result.publish = .failed(message: "重新扫描剩余照片失败：\(describe(error))")
+            }
+            finalizeTrashResult(result, context: context)
+            return
+        }
+        trashRescanTask = nil
+        if state.trash?.terminationRequested == true {
+            result.publish = .deferredForTermination
+            finalizeTrashResult(result, context: context)
+            return
+        }
+        let input = trashPublishInput(operationId: request.operationId, manifestId: request.manifestId,
+                                      libraryId: request.libraryId, oldRevision: request.manifestRevision,
+                                      oldRoot: request.root, oldManifest: oldManifest,
+                                      oldPhotosById: oldPhotos, oldSnapshot: oldSnapshot,
+                                      oldReviews: oldReviews, scannedManifest: scanned,
+                                      movedRelativeNames: Set(outcome.movedRelativeNames),
+                                      newRevision: newRevision)
+        let plan = await Task.detached(priority: .userInitiated) {
+            trashSelectionBuilder.build(input)
+        }.value
+        if state.trash?.terminationRequested == true {
+            result.publish = .deferredForTermination
+            finalizeTrashResult(result, context: context)
+            return
+        }
+        switch plan {
+        case .rootChanged(let message, let changes):
+            registerInputChanges(changes)
+            result.publish = .failed(message: message)
+            finalizeTrashResult(result, context: context)
+        case .invalid(let message, let changes):
+            registerInputChanges(changes)
+            result.publish = .failed(message: message)
+            finalizeTrashResult(result, context: context)
+        case .ready(let published):
+            registerInputChanges(published.inputChanges)
+            guard let current = state.library,
+                  current.revision == request.manifestRevision,
+                  current.manifest.libraryId == request.libraryId,
+                  current.manifest.root.map({ $0 == request.root }) == true else {
+                result.publish = .failed(message: "图库或清单版本在重新扫描期间已变化，未更新当前选片列表")
+                finalizeTrashResult(result, context: context)
+                return
+            }
+            let newLibrary = acceptedLibrary(manifest: published.manifest, revision: newRevision)
+            images.retire(revision: request.manifestRevision)
+            session.replaceLibrary(newLibrary)
+            state.library = newLibrary
+            state.photosById = published.photosById
+            state.snapshot = published.snapshot
+            state.reviews = published.reviews
+            state.residualPhotoIds = published.residualPhotoIds
+            state.filteredGroupingNote = published.note
+            state.invalidInputs = []
+            state.failure = nil
+            resolveSelection()
+            result.publish = .published(newRevision: newRevision,
+                                        remainingPhotos: published.remainingPhotos,
+                                        reusedGrouping: !published.requiresReview,
+                                        requiresReview: published.requiresReview,
+                                        residualCount: published.residualPhotoIds.count,
+                                        emptyLibrary: published.emptyLibrary)
+            finalizeTrashResult(result, context: context)
+        }
+    }
+
+    private func finalizeTrashResult(_ result: trashResult, context: trashDialogContext) {
+        trashRescanTask = nil
+        trashTask = nil
+        trashControl = nil
+        if let revision = state.trash?.manifest.manifestRevision {
+            images.resumeReads(revision: revision)
+        }
+        if var trash = state.trash, trash.manifest.operationId == result.operationId {
+            trash.phase = .result
+            trash.result = result
+            trash.progress = nil
+            state.trash = trash
+            state.dialog = .trashResult(context)
+        }
+        if let reply = terminationReply {
+            terminationReply = nil
+            reply(true)
+        }
+    }
+
+    func requestTermination(_ reply: @escaping @MainActor @Sendable (Bool) -> Void) {
+        guard isTrashExecuting else {
+            reply(true)
+            return
+        }
+        terminationReply = reply
+        state.trash?.terminationRequested = true
+        trashControl?.requestStop()
+        trashRescanTask?.cancel()
+        if trashTask == nil {
+            reply(true)
+            terminationReply = nil
+        }
+    }
+
     private func windowClosed() {
         let locator = currentLocator()
         let candidateOrigin = candidate?.origin
         var currentDialog = false
         if case .mode(.current) = state.dialog { currentDialog = true }
+        let preserveTrash = state.trash != nil
         closed = closedWindow(locator: locator, candidateOrigin: candidateOrigin,
-                              currentDialog: currentDialog, analyzing: session?.isAnalyzing == true)
+                              currentDialog: currentDialog, analyzing: session?.isAnalyzing == true,
+                              preserveTrash: preserveTrash)
+        if preserveTrash {
+            if candidate != nil { invalidateCandidate() }
+            return
+        }
         if candidate != nil { invalidateCandidate() }
         if let session, let id = session.cancelRequest() {
             coordinator.cancelWaits(forRequest: id)
@@ -1055,6 +1919,10 @@ final class appStore: appController {
     private func windowReopened() {
         guard let closed else { return }
         self.closed = nil
+        if closed.preserveTrash {
+            restore(closed.locator)
+            return
+        }
         if let origin = closed.candidateOrigin {
             restore(origin)
             return
@@ -1116,7 +1984,7 @@ final class appStore: appController {
         _ = session.begin(source: source, requestId: requestId)
         state.route = .analysis
         state.failure = nil
-        state.progress = workProgress(title: "正在准备分析", detail: "正在读取拍摄时间", fraction: nil)
+        state.progress = initialAnalysisProgress(session.library.manifest)
         let task = Task { @MainActor [weak self] in
             guard let self else { return analysisOutcome.cancelled }
             return await runAnalysis(requestId: requestId, source: source)

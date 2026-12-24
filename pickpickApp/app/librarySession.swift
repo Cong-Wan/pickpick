@@ -1,18 +1,22 @@
-// version: 1.0
+// version: 1.1
 // author: wilbur
 // decription: 图库会话、候选导入、来源定位、分析请求与检查入口的状态类型
 
 import Foundation
 
 struct appLaunchOptions: Equatable, Sendable {
-    let dateOnly: Bool
+    var dateOnly: Bool
+    var trashEnabled = true
 
-    static func current(_ arguments: [String] = CommandLine.arguments) -> appLaunchOptions {
+    static func current(_ arguments: [String] = CommandLine.arguments,
+                        environment: [String: String] = ProcessInfo.processInfo.environment) -> appLaunchOptions {
         #if similarityIntegration && !appFlowCheck
-        appLaunchOptions(dateOnly: !arguments.contains("--similarityIntegration") || arguments.contains("--dateOnly"))
+        let dateOnly = !arguments.contains("--similarityIntegration") || arguments.contains("--dateOnly")
         #else
-        appLaunchOptions(dateOnly: arguments.contains("--dateOnly"))
+        let dateOnly = arguments.contains("--dateOnly")
         #endif
+        let disabled = arguments.contains("--disableTrash") || environment["PICKPICK_DISABLE_TRASH"] == "1"
+        return appLaunchOptions(dateOnly: dateOnly, trashEnabled: !disabled)
     }
 }
 
@@ -73,7 +77,7 @@ enum analysisOutcome: Sendable {
 
 @MainActor
 final class librarySession {
-    let library: acceptedLibrary
+    private(set) var library: acceptedLibrary
     var restoreMode: libraryMode = .preview
 
     private(set) var requestId: UUID?
@@ -87,6 +91,10 @@ final class librarySession {
     }
 
     var isAnalyzing: Bool { requestId != nil }
+
+    func replaceLibrary(_ next: acceptedLibrary) {
+        library = next
+    }
 
     func begin(source: groupingSource, requestId: UUID = UUID()) -> UUID {
         self.requestId = requestId

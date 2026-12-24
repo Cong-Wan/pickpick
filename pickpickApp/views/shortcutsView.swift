@@ -1,4 +1,4 @@
-// version: 1.0
+// version: 1.1
 // author: wilbur
 // decription: 快捷键与手势说明弹窗内容
 
@@ -30,15 +30,15 @@ private let shortcutSections: [shortcutSection] = [
         shortcutEntry(id: "like", text: "切换喜欢 · 画布双击 · 双指双击", keys: ["空格"])
     ]),
     shortcutSection(id: "normal", title: "正常组", entries: [
-        shortcutEntry(id: "delete", text: "删除 · 双指左滑", keys: ["←", "A"]),
+        shortcutEntry(id: "delete", text: "标记待删除 · 双指左滑", keys: ["←", "A"]),
         shortcutEntry(id: "keep", text: "保留 · 双指右滑", keys: ["→", "D"]),
         shortcutEntry(id: "likeKeep", text: "喜欢并保留 · 画布双击 · 双指双击", keys: ["空格"])
     ]),
     shortcutSection(id: "similar", title: "相似组", entries: [
         shortcutEntry(id: "side", text: "保留左侧 / 保留右侧", keys: ["←", "→"]),
         shortcutEntry(id: "both", text: "两张都保留", keys: ["空格"]),
-        shortcutEntry(id: "none", text: "两张都不选", keys: ["⌫"]),
-        shortcutEntry(id: "pane", text: "单侧删除按钮等于保留另一侧", keys: [])
+        shortcutEntry(id: "none", text: "两张都标记待删除", keys: ["⌫"]),
+        shortcutEntry(id: "pane", text: "单侧标记待删除等于保留另一侧", keys: [])
     ]),
     shortcutSection(id: "undo", title: "撤回", entries: [
         shortcutEntry(id: "undo", text: "撤回上一步（挑选与缓冲页，有历史时）", keys: ["⌘", "Z"]),

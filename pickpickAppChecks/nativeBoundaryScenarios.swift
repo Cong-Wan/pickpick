@@ -1,4 +1,4 @@
-// version: 1.0
+// version: 1.1
 // author: wilbur
 // decription: 在原生文件读取、错误登记与 RAW 全解码期间验证取消、额度和输入变化归属
 
@@ -186,7 +186,8 @@ enum nativeBoundaryScenarios {
             let change = inputChange(libraryId: library.manifest.libraryId, manifestRevision: library.revision, root: root, scope: scope)
             log.expect(failure.inputChanges == [change] && store.state.invalidInputs == [scope], "\(kind.rawValue) 精确登记 \(file.relativeName) 的版本和根身份")
             let alternate = try await store.image(for: .init(revision: library.revision, photoId: pair.id, source: raw ? .jpeg : .raw, role: .single, longEdge: 640))
-            log.expect(alternate.source == (raw ? .jpeg : .rawPreview), "\(kind.rawValue) 另一侧仍可读")
+            log.expect(alternate.source == (raw ? .jpeg : .rawDecode) && max(alternate.pixels.width, alternate.pixels.height) == 6000,
+                       "\(kind.rawValue) 另一侧仍可读完整原图")
         }
         store.send(.back)
         if store.state.route == .groups { store.send(.openGroup(group.id)) }
@@ -238,10 +239,10 @@ enum nativeBoundaryScenarios {
         guard case .published(let result) = await next.value else { throw checkError.step("RAW 解码归还后新请求未发布") }
         let peak = resources.usage()
         log.expect(held.rawDecode.running == 1 && queued.rawDecode.running == 1 && queued.rawDecode.waiting == 1
-                   && peak.rawDecode.peakRunning == 1 && peak.decode.peakRunning <= 2 && peak.peakDecodeBytes <= 384 << 20,
+                   && peak.rawDecode.peakRunning == 1 && peak.decode.peakRunning <= 2 && peak.peakDecodeBytes <= resources.currentBudget.decodeBytes,
                    "取消时旧 RAW 解码持有额度，预览等待 1 项，RAW 执行峰值 \(peak.rawDecode.peakRunning)，在途峰值 \(peak.peakDecodeBytes)")
-        log.expect(image.source == .rawDecode && max(image.pixels.width, image.pixels.height) == 2560,
-                   "预览在额度归还后完成 2560 像素 RAW 升级")
+        log.expect(image.source == .rawDecode && max(image.pixels.width, image.pixels.height) == 6000,
+                   "预览在额度归还后完成全分辨率 RAW 显影")
         log.expect(result.requestId == nextId && store.state.snapshot == result && result.manifestRevision == library.revision,
                    "旧 RAW 请求 \(id) 取消，仅发布 \(nextId)")
     }

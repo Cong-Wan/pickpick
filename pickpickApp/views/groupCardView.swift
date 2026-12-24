@@ -1,4 +1,4 @@
-// version: 1.0
+// version: 1.1
 // author: wilbur
 // decription: 日期页的正常组与相似组卡片，含拼图、张数、时间范围、开始状态和组内进度
 
@@ -11,11 +11,12 @@ struct groupCardView: View {
     let title: String
     let timeRange: String?
     let cardWidth: CGFloat
+    @Environment(\.displayScale) private var displayScale
     @State private var hovering = false
 
     private var similar: Bool { group.kind == .similar }
     private var collageHeight: CGFloat {
-        similar ? min(max(150, metrics.size.height * 0.21), 208) : min(max(122, metrics.size.height * 0.17), 172)
+        min(max(150, metrics.size.height * 0.21), 208)
     }
 
     var body: some View {
@@ -33,16 +34,14 @@ struct groupCardView: View {
     @MainActor
     private var content: some View {
         let counts = store.state.reviews.counts(for: group.memberIds)
-        let covers = store.state.reviews.coverIds(for: group)
         return VStack(spacing: 0) {
             if similar {
+                let covers = store.state.reviews.coverIds(for: group)
                 collage(covers, width: cardWidth)
                 info(counts)
             } else {
-                HStack(spacing: 0) {
-                    collage(covers, width: cardWidth * (metrics.narrow ? 0.44 : 0.48))
-                    info(counts)
-                }
+                normalRibbon()
+                normalInfo(counts)
             }
         }
         .frame(maxWidth: .infinity)
@@ -91,6 +90,84 @@ struct groupCardView: View {
         .frame(width: width, height: height)
         .background(theme.background)
         .clipped()
+    }
+
+    @MainActor
+    private func normalRibbon() -> some View {
+        let height = normalCardRibbonHeight(windowHeight: metrics.size.height)
+        let columns = normalCardColumnCount(cardWidth: cardWidth, memberCount: group.memberIds.count)
+        let ids = normalCardSampleIds(group.memberIds, columnCount: columns)
+        let widths = normalCardCellWidths(cardWidth: cardWidth, columnCount: ids.count, scale: displayScale)
+        return ZStack(alignment: .topLeading) {
+            if ids.isEmpty {
+                theme.background
+            } else {
+                HStack(spacing: 2) {
+                    ForEach(ids.indices, id: \.self) { index in
+                        photoThumbnail(store: store, photoId: ids[index], sparseFill: true)
+                            .frame(width: widths[index], height: height)
+                    }
+                }
+                .frame(width: cardWidth, height: height, alignment: .leading)
+            }
+            countBadge
+                .padding(.top, 12)
+                .padding(.leading, 12)
+        }
+        .frame(width: cardWidth, height: height)
+        .background(theme.background)
+        .clipped()
+    }
+
+    private var normalTitle: some View {
+        Text(title)
+            .font(.system(size: 15, weight: .medium))
+            .foregroundStyle(theme.text)
+    }
+
+    private func normalTime(_ range: String) -> some View {
+        Text(range)
+            .font(.system(size: metrics.narrow ? 11 : 12))
+            .foregroundStyle(theme.secondary)
+    }
+
+    private func normalState(_ counts: reviewCounts) -> some View {
+        HStack(spacing: 5) {
+            Text(stateLabel(counts))
+            galleryGlyph(counts.pending == 0 ? "checkmark" : "chevron.right", size: 15, weight: .medium)
+        }
+        .font(.system(size: 13))
+        .foregroundStyle(counts.pending == 0 ? theme.keep : theme.accent)
+        .fixedSize(horizontal: true, vertical: false)
+    }
+
+    private func normalInfoSingleLine(_ counts: reviewCounts) -> some View {
+        HStack(spacing: 8) {
+            normalTitle
+            if let timeRange { normalTime(timeRange) }
+            Spacer(minLength: 8)
+            normalState(counts)
+        }
+    }
+
+    private func normalInfoStacked(_ counts: reviewCounts) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            HStack(spacing: 8) {
+                normalTitle
+                Spacer(minLength: 8)
+                normalState(counts)
+            }
+            if let timeRange { normalTime(timeRange) }
+        }
+    }
+
+    private func normalInfo(_ counts: reviewCounts) -> some View {
+        ViewThatFits(in: .horizontal) {
+            normalInfoSingleLine(counts)
+            normalInfoStacked(counts)
+        }
+        .padding(.horizontal, metrics.narrow ? 14 : 24)
+        .frame(maxWidth: .infinity, minHeight: 34, alignment: .leading)
     }
 
     private var countBadge: some View {

@@ -1,4 +1,4 @@
-// version: 1.0
+// version: 1.1
 // author: wilbur
 // decription: 图像标准化、特征、比较、融合与执行的版本化配置
 
@@ -157,6 +157,37 @@ struct executionConfig {
     int tilePhotos = 512;
 };
 
+// 候选检索
+enum class retrievalMode { full, timeLayout, hybrid };
+
+struct retrievalConfig {
+    retrievalMode mode = retrievalMode::full;
+    int timeNeighborsPerSide = 6;
+    int timeWindowSeconds = 60;
+    int layoutTopK = 0;
+    double layoutMinColor = 1.0;
+    double layoutMinGradient = 1.0;
+    double layoutBoundaryMargin = 0.05;
+    double layoutMinWeight = 0.20;
+    int layoutExactPhotos = 1024;
+    int vladTopK = 10;
+    bool vladMutualOnly = true;
+    int indexExactPhotos = 1024;
+    bool pHashEnabled = false;
+    int pHashTopK = 4;
+    int pHashMaxDistance = 16;
+    bool componentCompletion = true;
+    int componentCompletionMaxPairs = 512;
+    double maxCandidateRatio = 0.35;
+    int auditSampleMax = 64;
+    int auditPermille = 1;
+    int maxExpansionRounds = 1;
+    double scoreBoundaryMargin = 0.03;
+    int minPhotosForCandidates = 24;
+    int featureWindow = 16;
+    std::string codebookVersion = "rootsift-vlad-k64-v1";
+};
+
 struct analysisConfig {
     preprocessConfig preprocess;
     featureConfig feature;
@@ -165,6 +196,7 @@ struct analysisConfig {
     structureConfig structure;
     fusionConfig fusion;
     executionConfig execution;
+    retrievalConfig retrieval;
 
     // 权重、范围与尺寸不合法时抛出 std::invalid_argument
     void validate() const;
@@ -178,5 +210,8 @@ std::string evidenceFingerprint(const analysisConfig& config);
 
 // 全部配置的指纹
 std::string configFingerprint(const analysisConfig& config);
+
+// 候选检索配置与版本化词典资产的指纹
+std::string retrievalFingerprint(const analysisConfig& config);
 
 }  // namespace pickpick::similarity

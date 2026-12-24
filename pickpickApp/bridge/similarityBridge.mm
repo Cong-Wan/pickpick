@@ -1,4 +1,4 @@
-// version: 1.0
+// version: 1.1
 // author: wilbur
 // decription: 相似度桥接实现：请求深拷贝、资源接管、串行原生分析、独立限频回调、幂等取消、唯一终态与异常映射
 
@@ -25,6 +25,7 @@
 #include <utility>
 #include <vector>
 
+#include "metalNeighborMatcher.h"
 #include "similarityCore/analysisConfig.h"
 #include "similarityCore/dayResult.h"
 #include "similarityCore/imageSource.h"
@@ -55,7 +56,10 @@ struct taskState;
                       photosTotal:(uint64_t)photosTotal
                        photosDone:(uint64_t)photosDone
                        pairsTotal:(uint64_t)pairsTotal
-                        pairsDone:(uint64_t)pairsDone;
+                        pairsDone:(uint64_t)pairsDone
+              comparedPairsTotal:(uint64_t)comparedPairsTotal
+               comparedPairsDone:(uint64_t)comparedPairsDone
+                    skippedPairs:(uint64_t)skippedPairs;
 @end
 
 @interface similarityBridgePhotoQuality ()
@@ -152,9 +156,11 @@ using pickpick::bridge::fileInstant;
 using pickpick::bridge::fileStamp;
 using pickpick::bridge::makePlatformSource;
 using pickpick::bridge::platformImageSource;
+using pickpick::bridge::selectNeighborMatcherFromEnvironment;
 using pickpick::bridge::sourceManifest;
 
-constexpr int kExecutionThreads = 2;
+constexpr int kFeatureThreads = 4;
+constexpr int kPairThreads = 2;
 
 constexpr std::chrono::nanoseconds kProgressInterval{50 * 1000 * 1000};
 
@@ -603,11 +609,27 @@ std::vector<expectedDay> partitionExpected(const std::vector<photoRecord> &photo
 
 bool makeConfig(similarityBridgeConfig identifier, analysisConfig &config, std::string &error) {
     config = analysisConfig{};
-    config.execution.featureThreads = kExecutionThreads;
-    config.execution.pairThreads = kExecutionThreads;
+    config.execution.featureThreads = kFeatureThreads;
+    config.execution.pairThreads = kPairThreads;
     switch (identifier) {
-        case similarityBridgeConfigCoreDefault:
+        case similarityBridgeConfigCoreDefault: {
+            retrievalMode mode = retrievalMode::hybrid;
+            if (const char* requested = std::getenv("PICKPICK_CANDIDATE")) {
+                const std::string value(requested);
+                if (value == "full") {
+                    mode = retrievalMode::full;
+                } else if (value == "timeLayout") {
+                    mode = retrievalMode::timeLayout;
+                } else if (value == "hybrid") {
+                    mode = retrievalMode::hybrid;
+                } else {
+                    error = "PICKPICK_CANDIDATE 只能是 full、timeLayout 或 hybrid";
+                    return false;
+                }
+            }
+            config.retrieval.mode = mode;
             return true;
+        }
 #if defined(appFlowCheck)
         case similarityBridgeConfigJpegOnly:
             config.preprocess.sourceOrder = {sourceKind::jpeg};
@@ -884,7 +906,10 @@ void drainProgress(std::shared_ptr<taskState> state) {
                                                                                       photosTotal:snapshot.photosTotal
                                                                                        photosDone:snapshot.photosDone
                                                                                        pairsTotal:snapshot.pairsTotal
-                                                                                        pairsDone:snapshot.pairsDone];
+                                                                                        pairsDone:snapshot.pairsDone
+                                                                              comparedPairsTotal:snapshot.comparedPairsTotal
+                                                                               comparedPairsDone:snapshot.comparedPairsDone
+                                                                                    skippedPairs:snapshot.skippedPairs];
 #if defined(appFlowCheck)
             traceAnalysis(state->requestId, "progress", sequence);
 #endif
@@ -958,8 +983,23 @@ bool tileSizeOf(const analysisConfig &config, std::uint64_t &tile) {
     return true;
 }
 
+bool metalPairBytes(const analysisConfig &config, std::uint64_t &bytes) {
+    const std::uint64_t keypoints = config.feature.maxKeypoints > 0 ? static_cast<std::uint64_t>(config.feature.maxKeypoints) : 0;
+    byteTotal total;
+    // 两张输入描述子（行步长拷贝到连续缓冲）与双向各 9 槽候选输出；一对在途一个命令缓冲
+    total.addProduct(keypoints, 2ull * 128 * sizeof(float));
+    total.addProduct(keypoints, 2ull * 9 * (sizeof(int) + sizeof(float)));
+    // 线程组片上临时区、命令缓冲与分配器余量
+    total.add(512ull * 1024);
+    if (total.overflow) {
+        return false;
+    }
+    bytes = total.value;
+    return true;
+}
+
 peakEstimate estimatePeak(const requestInput &input, const std::vector<expectedDay> &days, const analysisConfig &config,
-                          const std::string &rootPath, const std::string &evidenceFingerprintText) {
+                          const std::string &rootPath, const std::string &evidenceFingerprintText, bool includeMetal) {
     peakEstimate estimate;
     const std::uint64_t photoCount = input.photos.size();
     const std::uint64_t sourceCount = input.sourceCount;
@@ -1038,6 +1078,14 @@ peakEstimate estimatePeak(const requestInput &input, const std::vector<expectedD
         }
         stage.addProduct(tileSquared, 16);  // 块内照片对下标
         stage.addProduct(pairThreads, kPairThreadBytes);
+        if (includeMetal) {
+            std::uint64_t metalBytes = 0;
+            if (!metalPairBytes(config, metalBytes)) {
+                estimate.overflow = true;
+                return estimate;
+            }
+            stage.addProduct(pairThreads, metalBytes);
+        }
         stage.addProduct(featureThreads, kFeatureThreadBytes);
         stage.addProduct(kConcurrentDecodes, kDecodeCopyBytes);
         if (stage.overflow) {
@@ -1338,6 +1386,15 @@ similarityBridgeDay *validateAndConvertDay(const dayResult &day, const expectedD
             if (record.evidenceFingerprint != evidenceFingerprintText) {
                 scan.errors.push_back(prefix + "照片对证据指纹与本次配置不一致: " + record.first + " / " + record.second);
             }
+            if (record.decision.verdict == pairVerdict::skipped) {
+                if (record.decision.reason != pairReason::candidateSkipped) {
+                    scan.errors.push_back(prefix + "候选跳过记录的原因非法: " + record.first + " / " + record.second);
+                }
+                if (record.decision.score != 0 || record.decision.evidenceWeight != 0) {
+                    scan.errors.push_back(prefix + "候选跳过记录带有非零分值: " + record.first + " / " + record.second);
+                }
+                continue;
+            }
             if (!acceptableScore(record.decision.score)) {
                 scan.errors.push_back(prefix + "照片对分值非法: " + record.first + " / " + record.second);
             }
@@ -1465,6 +1522,7 @@ resultConversion convertResult(const analysisResult &result, const std::vector<e
     const std::string expectedFeature = featureFingerprint(config);
     const std::string expectedEvidence = evidenceFingerprint(config);
     const std::string expectedConfig = configFingerprint(config);
+    const std::string expectedRetrieval = retrievalFingerprint(config);
     if (result.algorithmVersion != kAlgorithmVersion) {
         errors.push_back("算法版本与链接的核心不一致: " + result.algorithmVersion);
     }
@@ -1476,6 +1534,9 @@ resultConversion convertResult(const analysisResult &result, const std::vector<e
     }
     if (result.configFingerprint != expectedConfig) {
         errors.push_back("配置指纹与本次配置不一致");
+    }
+    if (result.retrievalFingerprint != expectedRetrieval) {
+        errors.push_back("检索指纹与本次配置不一致");
     }
     if (result.days.size() != expected.size()) {
         errors.push_back("原生日期数 " + std::to_string(result.days.size()) + " 与提交的已知日期数 " + std::to_string(expected.size()) + " 不一致");
@@ -1575,6 +1636,18 @@ const char *configName(similarityBridgeConfig config) {
             return "rawHighMinimum";
         case similarityBridgeConfigEmptySourceOrder:
             return "emptySourceOrder";
+    }
+    return "unknown";
+}
+
+const char *retrievalModeName(retrievalMode mode) {
+    switch (mode) {
+        case retrievalMode::full:
+            return "full";
+        case retrievalMode::timeLayout:
+            return "timeLayout";
+        case retrievalMode::hybrid:
+            return "hybrid";
     }
     return "unknown";
 }
@@ -1936,6 +2009,42 @@ std::string buildNativeDump(const analysisResult &result, const std::shared_ptr<
     appendJsonString(out, result.evidenceFingerprint);
     out += ",\"configFingerprint\":";
     appendJsonString(out, result.configFingerprint);
+    out += ",\"retrievalFingerprint\":";
+    appendJsonString(out, result.retrievalFingerprint);
+    out += ",\"matcher\":";
+    out += "{\"requestedBackend\":";
+    appendJsonString(out, result.matcher.requestedBackend);
+    out += ",\"backend\":";
+    appendJsonString(out, result.matcher.backend);
+    out += ",\"version\":";
+    appendJsonString(out, result.matcher.version);
+    out += ",\"shaderSource\":";
+    appendJsonString(out, result.matcher.shaderSource);
+    out += ",\"device\":";
+    appendJsonString(out, result.matcher.device);
+    out += ",\"fallbackReason\":";
+    appendJsonString(out, result.matcher.fallbackReason);
+    out += ",\"commandBuffers\":";
+    appendJsonUnsigned(out, result.matcher.commandBuffers);
+    out += ",\"dispatches\":";
+    appendJsonUnsigned(out, result.matcher.dispatches);
+    out += ",\"pairsProcessed\":";
+    appendJsonUnsigned(out, result.matcher.pairsProcessed);
+    out += ",\"gpuPairs\":";
+    appendJsonUnsigned(out, result.matcher.gpuPairs);
+    out += ",\"fallbackPairs\":";
+    appendJsonUnsigned(out, result.matcher.fallbackPairs);
+    out += ",\"rowsProcessed\":";
+    appendJsonUnsigned(out, result.matcher.rowsProcessed);
+    out += ",\"gpuRows\":";
+    appendJsonUnsigned(out, result.matcher.gpuRows);
+    out += ",\"verifiedRows\":";
+    appendJsonUnsigned(out, result.matcher.verifiedRows);
+    out += ",\"cpuFallbackRows\":";
+    appendJsonUnsigned(out, result.matcher.cpuFallbackRows);
+    out += ",\"cpuFallbackRatio\":";
+    appendJsonDouble(out, result.matcher.cpuFallbackRatio);
+    out.push_back('}');
     out += ",\"peakEstimateBytes\":";
     appendJsonUnsigned(out, estimate.bytes);
     out += ",\"totalPairs\":";
@@ -1959,6 +2068,25 @@ std::string buildNativeDump(const analysisResult &result, const std::shared_ptr<
     appendJsonUnsigned(out, config.execution.memoryBudgetBytes);
     out += ",\"tilePhotos\":";
     appendJsonSigned(out, config.execution.tilePhotos);
+    out += ",\"retrieval\":{\"mode\":";
+    appendJsonString(out, retrievalModeName(config.retrieval.mode));
+    out += ",\"timeNeighborsPerSide\":";
+    appendJsonSigned(out, config.retrieval.timeNeighborsPerSide);
+    out += ",\"timeWindowSeconds\":";
+    appendJsonSigned(out, config.retrieval.timeWindowSeconds);
+    out += ",\"vladTopK\":";
+    appendJsonSigned(out, config.retrieval.vladTopK);
+    out += ",\"vladMutualOnly\":";
+    out += config.retrieval.vladMutualOnly ? "true" : "false";
+    out += ",\"componentCompletion\":";
+    out += config.retrieval.componentCompletion ? "true" : "false";
+    out += ",\"maxCandidateRatio\":";
+    appendJsonDouble(out, config.retrieval.maxCandidateRatio);
+    out += ",\"featureWindow\":";
+    appendJsonSigned(out, config.retrieval.featureWindow);
+    out += ",\"codebookVersion\":";
+    appendJsonString(out, config.retrieval.codebookVersion);
+    out += "}";
     out += "},\"days\":[";
     for (std::size_t dayIndex = 0; dayIndex < result.days.size(); ++dayIndex) {
         if (dayIndex > 0) {
@@ -2048,6 +2176,31 @@ std::string buildNativeDump(const analysisResult &result, const std::shared_ptr<
             accumulatePair(scan, record);
         }
         appendPairSummaryJson(out, scan);
+        out += ",\"retrieval\":{\"mode\":";
+        appendJsonString(out, day.retrieval.mode);
+        out += ",\"totalPairs\":";
+        appendJsonUnsigned(out, day.retrieval.totalPairs);
+        out += ",\"comparedPairs\":";
+        appendJsonUnsigned(out, day.retrieval.comparedPairs);
+        out += ",\"skippedPairs\":";
+        appendJsonUnsigned(out, day.retrieval.skippedPairs);
+        out += ",\"candidatePairs\":";
+        appendJsonUnsigned(out, day.retrieval.candidatePairs);
+        out += ",\"componentCompletionPairs\":";
+        appendJsonUnsigned(out, day.retrieval.componentCompletionPairs);
+        out += ",\"auditPairs\":";
+        appendJsonUnsigned(out, day.retrieval.auditPairs);
+        out += ",\"timePairs\":";
+        appendJsonUnsigned(out, day.retrieval.timePairs);
+        out += ",\"layoutPairs\":";
+        appendJsonUnsigned(out, day.retrieval.layoutPairs);
+        out += ",\"vladPairs\":";
+        appendJsonUnsigned(out, day.retrieval.vladPairs);
+        out += ",\"pHashPairs\":";
+        appendJsonUnsigned(out, day.retrieval.pHashPairs);
+        out += ",\"fallbackReason\":";
+        appendJsonString(out, day.retrieval.fallbackReason);
+        out += "}";
         out.push_back('}');
     }
     out += "]}";
@@ -2280,6 +2433,8 @@ terminalOutcome executeAnalysis(const std::shared_ptr<taskState> &state) {
                 recordFatal(state, 2, configError);
             } else {
                 config.validate();
+                const neighborMatcherSelection matcherSelection = selectNeighborMatcherFromEnvironment();
+                const bool includeMetalEstimate = matcherSelection.requestedBackend == "metal";
 
                 const std::vector<expectedDay> expected = partitionExpected(input->photos);
                 const std::string rootPath = toStdString(state->rootIdentity.path);
@@ -2317,7 +2472,7 @@ terminalOutcome executeAnalysis(const std::shared_ptr<taskState> &state) {
                         verifyBatch(state, *source);
 
                         const std::string evidenceText = evidenceFingerprint(config);
-                        const peakEstimate estimate = estimatePeak(*input, expected, config, rootPath, evidenceText);
+                        const peakEstimate estimate = estimatePeak(*input, expected, config, rootPath, evidenceText, includeMetalEstimate);
 #if defined(appFlowCheck)
                         const bool dumpRequested = registered && !registration.outputDirectory.empty();
 #endif
@@ -2341,6 +2496,7 @@ terminalOutcome executeAnalysis(const std::shared_ptr<taskState> &state) {
                             }
                             request.config = config;
                             request.source = source;
+                            request.matcher = matcherSelection;
                             request.cancel = &state->token;
                             request.progress = [state](const analysisProgress &progress) { forwardProgress(state, progress); };
 
@@ -2673,7 +2829,10 @@ void schedulePump(id<similarityBridgeResources> resources) {
                       photosTotal:(uint64_t)photosTotal
                        photosDone:(uint64_t)photosDone
                        pairsTotal:(uint64_t)pairsTotal
-                        pairsDone:(uint64_t)pairsDone {
+                        pairsDone:(uint64_t)pairsDone
+              comparedPairsTotal:(uint64_t)comparedPairsTotal
+               comparedPairsDone:(uint64_t)comparedPairsDone
+                    skippedPairs:(uint64_t)skippedPairs {
     self = [super init];
     if (self) {
         _requestId = requestId;
@@ -2687,6 +2846,9 @@ void schedulePump(id<similarityBridgeResources> resources) {
         _photosDone = photosDone;
         _pairsTotal = pairsTotal;
         _pairsDone = pairsDone;
+        _comparedPairsTotal = comparedPairsTotal;
+        _comparedPairsDone = comparedPairsDone;
+        _skippedPairs = skippedPairs;
     }
     return self;
 }

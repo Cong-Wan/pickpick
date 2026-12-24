@@ -1,4 +1,4 @@
-// version: 1.0
+// version: 1.1
 // author: wilbur
 // decription: 按拍摄日串联特征提取、照片对比较、判定、聚类与分组
 
@@ -15,6 +15,7 @@
 #include "dayPartitioner.h"
 #include "decisionPolicy.h"
 #include "groupAssembler.h"
+#include "neighborRuntime.h"
 #include "pairScheduler.h"
 #include "similarityCore/version.h"
 
@@ -62,7 +63,9 @@ analysisResult analyze(const analysisRequest& request) {
     result.featureFingerprint = featureFingerprint(request.config);
     result.evidenceFingerprint = evidenceFingerprint(request.config);
     result.configFingerprint = configFingerprint(request.config);
+    result.retrievalFingerprint = retrievalFingerprint(request.config);
 
+    auto matcherRuntime = std::make_shared<matcherRunState>(request.matcher, request.cancel);
     analysisProgress progress;
     progress.daysTotal = batches.size();
     progress.photosTotal = request.photos.size();
@@ -72,7 +75,8 @@ analysisResult analyze(const analysisRequest& request) {
     reportProgress(request.progress, progress);
 
     for (const dayBatch& batch : batches) {
-        dayAnalysis analysis = analyzeDayPairs(batch, *request.source, request.config, request.cancel, request.progress, progress);
+        dayAnalysis analysis =
+            analyzeDayPairs(batch, *request.source, request.config, matcherRuntime.get(), request.cancel, request.progress, progress);
         std::vector<cluster> clusters;
         if (batch.dayKey.empty()) {
             clusters.resize(batch.photos.size());
@@ -82,10 +86,13 @@ analysisResult analyze(const analysisRequest& request) {
         } else {
             clusters = clusterByCompleteLinkage(analysis.pairs, batch.photos.size());
         }
-        result.days.push_back(assembleDay(batch, clusters, analysis.pairs, analysis.summaries, analysis.failures));
+        dayResult assembled = assembleDay(batch, clusters, analysis.pairs, analysis.summaries, analysis.failures);
+        assembled.retrieval = analysis.retrieval;
+        result.days.push_back(std::move(assembled));
         progress.daysDone += 1;
         reportProgress(request.progress, progress);
     }
+    result.matcher = matcherRuntime->snapshot();
     return result;
 }
 
@@ -134,7 +141,9 @@ std::vector<dayResult> rescore(const std::vector<photoAsset>& photos, const std:
         if (target.first > target.second) {
             std::swap(target.first, target.second);
         }
-        target.decision = decidePair(target.evidence, config);
+        if (target.decision.verdict != pairVerdict::skipped) {
+            target.decision = decidePair(target.evidence, config);
+        }
     }
 
     std::vector<dayResult> results;

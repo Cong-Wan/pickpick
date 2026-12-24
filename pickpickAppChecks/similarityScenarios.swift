@@ -1,4 +1,4 @@
-// version: 1.0
+// version: 1.1
 // author: wilbur
 // decription: 相似度接入集成检查 S01–S10：数据映射、日期、原生对照、来源、取消、拒绝、重组、对数与构建
 
@@ -148,8 +148,11 @@ enum checkSimilarity {
         expect(dump.featureFingerprint == snapshot.featureFingerprint, "特征指纹一致（\(dump.featureFingerprint)）")
         expect(dump.evidenceFingerprint == snapshot.evidenceFingerprint, "证据指纹一致（\(dump.evidenceFingerprint)）")
         expect(dump.configFingerprint == snapshot.configFingerprint, "配置指纹一致（\(dump.configFingerprint)）")
-        expect(dump.config.featureThreads == 2 && dump.config.pairThreads == 2,
-               "执行线程数为 2（特征 \(dump.config.featureThreads)、照片对 \(dump.config.pairThreads)）")
+        if let retrieval = dump.retrievalFingerprint {
+            expect(!retrieval.isEmpty, "检索指纹非空（\(retrieval)）")
+        }
+        expect(dump.config.featureThreads == 4 && dump.config.pairThreads == 2,
+               "执行线程数为特征 4、照片对 2（特征 \(dump.config.featureThreads)、照片对 \(dump.config.pairThreads)）")
         let known = snapshot.days.filter { !$0.dayKey.isEmpty }
         let expectedAscending = Array(known.map(\.dayKey).reversed())
         expect(dump.days.map(\.dayKey) == expectedAscending, "原生日期升序与发布降序一一对应")
@@ -228,6 +231,11 @@ enum checkSimilarity {
             }
             expect(pairs.diagnostics == diagnostics,
                    "日期 \(native.dayKey) 诊断照片对、原因、明细和顺序一致（\(diagnostics.count)）")
+            if let retrieval = native.retrieval {
+                expect(retrieval.totalPairs == native.pairSummary.totalPairs
+                       && retrieval.comparedPairs + retrieval.skippedPairs == retrieval.totalPairs,
+                       "日期 \(native.dayKey) 检索计数自洽（\(retrieval.mode) 比较 \(retrieval.comparedPairs)/\(retrieval.totalPairs)）")
+            }
         }
         return compared
     }
@@ -459,6 +467,11 @@ enum similarityScenarios {
             log.expect(last.photosTotal == 136, "进度照片分母为 136（实测 \(last.photosTotal)）")
             log.expect(last.pairsTotal == 9180, "进度照片对分母为 9180（实测 \(last.pairsTotal)）")
             log.expect(last.daysTotal == 1, "进度日期分母为 1（实测 \(last.daysTotal)）")
+            log.expect(progress.contains { $0.photosDone > 0 && $0.photosDone < $0.photosTotal && $0.pairsDone == 0 },
+                       "首个照片块提取完成前已收到有效进度")
+            log.expect(zip(progress, progress.dropFirst()).allSatisfy { previous, next in
+                previous.photosDone <= next.photosDone && previous.pairsDone <= next.pairsDone && previous.daysDone <= next.daysDone
+            }, "提取张数、比较对数和分组天数各自单调递增")
             log.expect(progress.allSatisfy { $0.photosDone <= $0.photosTotal && $0.pairsDone <= $0.pairsTotal && $0.daysDone <= $0.daysTotal }, "各次分析进度均未超过总量")
         } else {
             log.fail("未收到原生进度事件")
@@ -604,8 +617,8 @@ enum similarityScenarios {
                 return "?"
             }.joined()
             let summary = summaries.first { $0.photoId == photo }
-            log.expect(colors == expected[orientation - 1] && image.width == (orientation < 5 ? 1280 : 853)
-                       && image.height == (orientation < 5 ? 853 : 1280), "EXIF \(orientation) 显示四角 \(colors)，尺寸 \(image.width)×\(image.height)")
+            log.expect(colors == expected[orientation - 1] && image.width == (orientation < 5 ? 6000 : 4000)
+                       && image.height == (orientation < 5 ? 4000 : 6000), "EXIF \(orientation) 原图四角 \(colors)，完整尺寸 \(image.width)×\(image.height)")
             log.expect(summary?.sourceWidth == (orientation < 5 ? 6000 : 4000) && summary?.sourceHeight == (orientation < 5 ? 4000 : 6000),
                        "EXIF \(orientation) 分析来源校正尺寸 \(summary?.sourceWidth ?? 0)×\(summary?.sourceHeight ?? 0)")
         }
@@ -1003,7 +1016,8 @@ enum similarityScenarios {
             store.send(.setSource(source))
             let image = try await store.image(for: displayRequest(revision: library.revision, photoId: first, source: source,
                                                                   role: .single, longEdge: 640))
-            log.expect(image.pixels.width > 0, "切换 \(source.rawValue) 实际交付 \(image.source.rawValue)")
+            log.expect(image.source == (source == .jpeg ? .jpeg : .rawDecode) && max(image.pixels.width, image.pixels.height) == 6000,
+                       "切换 \(source.rawValue) 实际交付 \(image.source.rawValue) 的 \(image.pixels.width)×\(image.pixels.height) 原图")
         }
         store.send(.rotate(90))
         store.send(.zoom(1.0))
@@ -1041,7 +1055,7 @@ enum similarityScenarios {
         log.expect(!dump.algorithmVersion.isEmpty && !dump.featureFingerprint.isEmpty
                    && !dump.evidenceFingerprint.isEmpty && !dump.configFingerprint.isEmpty,
                    "运行时算法版本与三个指纹非空（\(dump.algorithmVersion)、\(dump.featureFingerprint)、\(dump.evidenceFingerprint)、\(dump.configFingerprint)）")
-        log.expect(dump.config.featureThreads == 2 && dump.config.pairThreads == 2, "执行线程数按方案固定为 2")
+        log.expect(dump.config.featureThreads == 4 && dump.config.pairThreads == 2, "执行线程数为特征 4、照片对 2")
         log.expect(dump.config.sourceOrder == ["jpeg", "rawPreview", "rawDecode"], "正式配置来源顺序未改动（\(dump.config.sourceOrder.joined(separator: "、"))）")
         log.expect(dump.config.detailLongEdge == 1280 && dump.config.minSourceLongEdge == 1600,
                    "算法规格保持默认（细节长边 \(dump.config.detailLongEdge)、最低来源长边 \(dump.config.minSourceLongEdge)）")

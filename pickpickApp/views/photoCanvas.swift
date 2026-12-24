@@ -1,13 +1,10 @@
-// version: 1.0
+// version: 1.1
 // author: wilbur
 // decription: 照片画布、画布工具条与双击、拖动输入
 
 import AppKit
 import SwiftUI
 
-private let canvasMinimumLongEdge = 640
-private let canvasMaximumLongEdge = 6144
-private let canvasLongEdgeStep = 64
 private let canvasDragThreshold: CGFloat = 3
 
 struct photoCanvas: View {
@@ -16,10 +13,10 @@ struct photoCanvas: View {
     let role: displayRole
     let rotation: Int
 
-    @Environment(\.displayScale) private var scale
     @State private var shown: (canvasKey, displayImage)?
-    @State private var failed: canvasKey?
-    @State private var limited: canvasKey?
+    @State private var failure: canvasFailure?
+    @State private var reloadCount = 0
+    @State private var generation = 0
 
     init(store: any appController, photoId: String, role: displayRole, rotation: Int) {
         self.store = store
@@ -30,80 +27,127 @@ struct photoCanvas: View {
 
     var body: some View {
         let state = store.state
-        let source = state.viewer.source
-        let aspect = state.photosById[photoId].flatMap { canvasAspect($0, source: source) }
+        let photo = state.photosById[photoId]
+        let source = photo?.effectiveDisplaySource(for: state.viewer.source) ?? state.viewer.source
+        let request = state.library.map {
+            displayRequest(revision: $0.revision, photoId: photoId, source: source, role: role)
+        }
+        let key = canvasKey(request: request, invalidInputs: state.invalidInputs)
+        let taskKey = canvasTaskKey(key: key, reload: reloadCount)
         GeometryReader { proxy in
-            let request = state.library.map { library in
-                displayRequest(revision: library.revision, photoId: photoId, source: source, role: role,
-                               longEdge: canvasLongEdge(size: proxy.size, scale: scale, zoom: state.viewer.zoom,
-                                                        rotation: rotation, aspect: aspect))
-            }
-            let key = canvasKey(request: request, invalidInputs: state.invalidInputs)
             let kept = shown.flatMap { key.keeps($0.0) ? $0.1 : nil }
             canvasSurface(store: store, photoId: photoId, pixels: kept?.pixels, rotation: rotation,
                           zoom: state.viewer.zoom, pan: state.viewer.pan)
                 .frame(width: proxy.size.width, height: proxy.size.height)
-                .overlay { status(key: key, image: kept) }
-                .task(id: key) { await load(key) }
+                .overlay { status(key: key, image: kept, source: source) }
+                .task(id: taskKey) { await load(key, source: source) }
+                .onChange(of: key) { _, newKey in
+                    if let current = shown, !newKey.keeps(current.0) { shown = nil }
+                    if let current = failure, !newKey.keeps(current.key) { failure = nil }
+                }
                 .onDisappear { shown = nil }
         }
     }
 
     @ViewBuilder
-    private func status(key: canvasKey, image: displayImage?) -> some View {
-        if image == nil, failed == key {
-            VStack(spacing: 12) {
-                Image(systemName: "photo")
-                    .font(.system(size: 34, weight: .light))
-                Text(unavailableText)
-                    .font(.system(size: 12))
-            }
-            .foregroundStyle(theme.secondary)
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .background(theme.canvas)
-        } else if let notice = limited == key ? "分辨率受限，已保留当前图像" : image?.notice {
-            Text(notice)
-                .font(.system(size: 12))
-                .foregroundStyle(theme.secondary)
-                .padding(.horizontal, 10)
-                .padding(.vertical, 5)
-                .background(theme.surface.opacity(0.92), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                .overlay {
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .strokeBorder(theme.divider, lineWidth: 1)
+    private func status(key: canvasKey, image: displayImage?, source: displaySource) -> some View {
+        ZStack {
+            if image == nil, let failure, failure.key == key {
+                VStack(spacing: 12) {
+                    Image(systemName: "photo")
+                        .font(.system(size: 34, weight: .light))
+                    Text(failure.message)
+                        .font(.system(size: 12))
+                        .multilineTextAlignment(.center)
+                        .lineLimit(4)
+                        .padding(.horizontal, 24)
+                    Button("重试") { reloadCount += 1 }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .accessibilityIdentifier("photoCanvasRetry")
                 }
-                .padding(.bottom, 12)
-                .frame(maxHeight: .infinity, alignment: .bottom)
+                .foregroundStyle(theme.secondary)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(theme.canvas)
+            }
+            VStack {
+                Spacer()
+                displaySourceBadge(store: store, photoId: photoId, role: role, source: source)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background(theme.surface.opacity(0.92), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    .overlay {
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .strokeBorder(theme.divider, lineWidth: 1)
+                    }
+                    .padding(.bottom, 12)
+            }
+            .allowsHitTesting(false)
         }
     }
 
-    private var unavailableText: String {
-        let hasRaw = store.state.photosById[photoId]?.files.contains { $0.kind == .raw } == true
-        return hasRaw && store.state.viewer.source == .raw ? "无法读取 RAW 预览" : "无法显示照片"
-    }
-
-    private func load(_ key: canvasKey) async {
-        limited = nil
+    private func load(_ key: canvasKey, source: displaySource) async {
+        generation += 1
+        let currentGeneration = generation
+        failure = nil
         guard let request = key.request else {
             shown = nil
-            failed = nil
             return
         }
         if let current = shown, !key.keeps(current.0) { shown = nil }
-        failed = nil
+        let slot = displaySlotKey(revision: request.revision, photoId: photoId, role: role, source: source)
+        displayStatusCenter.shared.begin(slot: slot, generation: currentGeneration)
         do {
             let image = try await store.image(for: request)
             try Task.checkCancellation()
+            guard currentGeneration == generation, !Task.isCancelled else { return }
             guard store.state.library?.revision == request.revision,
                   store.state.invalidInputs == key.invalidInputs else { return }
+            guard let photo = store.state.photosById[photoId] else { return }
+            let effective = photo.effectiveDisplaySource(for: request.source)
+            guard effective == request.source else { return }
+            let expectedName = photo.displayRelativeName(for: request.source)
+            guard image.relativeName == expectedName else {
+                throw imageServiceError.invalidated(photoId: request.photoId, relativeName: expectedName)
+            }
+            if let file = photo.displayFile(for: request.source) {
+                let expectedSource: sourceKind = file.kind == .raw ? .rawDecode : .jpeg
+                guard image.source == expectedSource else {
+                    throw imageServiceError.unavailable(photoId: request.photoId, relativeName: expectedName,
+                                                        reason: "交付来源与选定原文件不一致")
+                }
+            } else if photo.sample == nil {
+                throw imageServiceError.unavailable(photoId: request.photoId, relativeName: expectedName,
+                                                    reason: "缺少可交付的原文件")
+            }
+            guard image.deliveredWidth == image.nativeWidth,
+                  image.deliveredHeight == image.nativeHeight,
+                  image.deliveredWidth == image.pixels.width,
+                  image.deliveredHeight == image.pixels.height else {
+                throw imageServiceError.unavailable(photoId: request.photoId, relativeName: image.relativeName,
+                                                    reason: "交付位图不是完整原生尺寸")
+            }
             shown = (key, image)
-        } catch imageServiceError.resolutionLimited {
-            guard !Task.isCancelled else { return }
-            if shown == nil { failed = key } else { limited = key }
+            displayStatusCenter.shared.setLoaded(slot: slot, generation: currentGeneration, info: image.sourceInfo)
+        } catch is CancellationError {
+            return
         } catch {
-            if !Task.isCancelled { failed = key }
+            guard !Task.isCancelled, currentGeneration == generation else { return }
+            let message = error.localizedDescription
+            failure = canvasFailure(key: key, message: message)
+            displayStatusCenter.shared.setFailed(slot: slot, generation: currentGeneration, message: message)
         }
     }
+}
+
+private struct canvasFailure {
+    let key: canvasKey
+    let message: String
+}
+
+private struct canvasTaskKey: Equatable, Sendable {
+    let key: canvasKey
+    let reload: Int
 }
 
 private struct canvasKey: Equatable, Sendable {
@@ -117,31 +161,45 @@ private struct canvasKey: Equatable, Sendable {
     }
 }
 
-func canvasAspect(_ photo: photoAsset, source: displaySource) -> CGSize? {
-    let kind: fileKind = source == .raw ? .raw : .jpeg
-    let file = photo.files.first { $0.kind == kind } ?? photo.files.first
-    guard let file, file.pixelWidth > 0, file.pixelHeight > 0 else { return nil }
-    return (5...8).contains(file.exifOrientation)
-        ? CGSize(width: file.pixelHeight, height: file.pixelWidth)
-        : CGSize(width: file.pixelWidth, height: file.pixelHeight)
-}
+struct displaySourceBadge: View {
+    let store: any appController
+    let photoId: String
+    let role: displayRole
+    let source: displaySource
 
-func canvasLongEdge(size: CGSize, scale: CGFloat, zoom: Double, rotation: Int, aspect: CGSize?) -> Int {
-    var limit = canvasMaximumLongEdge
-    var fitLongEdge = max(size.width, size.height)
-    if let aspect, aspect.width > 0, aspect.height > 0, aspect.width.isFinite, aspect.height.isFinite {
-        let width = rotation % 180 == 0 ? aspect.width : aspect.height
-        let height = rotation % 180 == 0 ? aspect.height : aspect.width
-        let sourceLongEdge = max(aspect.width, aspect.height)
-        if size.width > 0, size.height > 0 {
-            fitLongEdge = min(size.width / width, size.height / height) * sourceLongEdge
+    var body: some View {
+        let state = store.state
+        let photo = state.photosById[photoId]
+        let effective = photo?.effectiveDisplaySource(for: source) ?? source
+        let relativeName = photo?.displayRelativeName(for: effective) ?? photoId
+        if let library = state.library {
+            let slot = displaySlotKey(revision: library.revision, photoId: photoId, role: role, source: effective)
+            let status = displayStatusCenter.shared.state(for: slot)
+            let prefix = photo?.fixedSourceLabel.map { "\($0) · " } ?? ""
+            Text(prefix + displaySourceBadgeText(relativeName: relativeName, status: status))
+                .font(.system(size: 11))
+                .foregroundStyle(theme.secondary)
+                .lineLimit(1)
+                .truncationMode(.middle)
+                .help(prefix + status.text)
+                .allowsHitTesting(false)
         }
-        limit = min(limit, max(Int(sourceLongEdge.rounded(.down)), 1))
     }
-    guard size.width > 0, size.height > 0 else { return min(canvasMinimumLongEdge, limit) }
-    let needed = min(fitLongEdge * CGFloat(zoom) * min(max(scale, 1), 3), CGFloat(limit))
-    let stepped = (Int(needed.rounded(.up)) + canvasLongEdgeStep - 1) / canvasLongEdgeStep * canvasLongEdgeStep
-    return min(max(stepped, canvasMinimumLongEdge), limit)
+
+    private func displaySourceBadgeText(relativeName: String, status: displaySlotState) -> String {
+        switch status {
+        case .idle:
+            return "\(relativeName) · 等待载入原图"
+        case .loading:
+            return "\(relativeName) · 正在载入原图"
+        case .queued(let text), .rendering(let text):
+            return "\(relativeName) · \(text)"
+        case .loaded(let info):
+            return info.summaryText
+        case .failed(let message):
+            return "\(relativeName) · \(message)"
+        }
+    }
 }
 
 struct canvasPlacement {
@@ -173,6 +231,7 @@ func canvasDraw(_ pixels: CGImage, in context: CGContext, bounds: CGRect, rotati
     let width = CGFloat(pixels.width)
     let height = CGFloat(pixels.height)
     context.saveGState()
+    context.clip(to: bounds)
     context.interpolationQuality = .high
     context.translateBy(x: bounds.midX + placement.offset.width, y: bounds.midY - placement.offset.height)
     context.rotate(by: -CGFloat(rotation) * .pi / 180)
@@ -191,6 +250,7 @@ private struct canvasSurface: NSViewRepresentable {
 
     func makeNSView(context: Context) -> canvasImageView {
         let view = canvasImageView()
+        view.clipsToBounds = true
         view.setAccessibilityElement(true)
         view.setAccessibilityRole(.image)
         view.setAccessibilityIdentifier("photoCanvas")
@@ -327,12 +387,31 @@ struct viewerTools: View {
     let paired: Bool
     let source: displaySource
     let zoom: Double
+    let fixedLabel: String?
+
+    init(store: any appController, paired: Bool, source: displaySource, zoom: Double,
+         fixedLabel: String? = nil) {
+        self.store = store
+        self.paired = paired
+        self.source = source
+        self.zoom = zoom
+        self.fixedLabel = fixedLabel
+    }
 
     var body: some View {
         HStack(spacing: 2) {
             if paired {
                 viewerSourceSwitch(store: store, source: source)
                     .padding(.trailing, 12)
+            } else if let fixedLabel {
+                Text(fixedLabel)
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(theme.secondary)
+                    .padding(.horizontal, 9)
+                    .frame(height: 28)
+                    .background(viewerColor(0xEFF1F5), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                    .padding(.trailing, 12)
+                    .help("单源照片固定显示自身原图")
             }
             tool("rotate.left", "向左旋转 90°") { store.send(.rotate(-90)) }
             tool("rotate.right", "向右旋转 90°") { store.send(.rotate(90)) }
@@ -344,13 +423,19 @@ struct viewerTools: View {
             viewerButton(look: .zoomLabel) {
                 store.send(.fit)
             } label: { _ in
-                Text(zoom == 1 ? "适应" : "\(Int((zoom * 100).rounded()))%")
+                Text(zoomLabel)
                     .monospacedDigit()
-                    .frame(width: 48, height: 28)
+                    .frame(width: 56, height: 28)
             }
             .help("适应窗口 (R)")
             tool("plus", "放大 (+)") { store.send(.zoom(0.5)) }
         }
+    }
+
+    private var zoomLabel: String {
+        guard abs(zoom - 1) > 0.0001 else { return "适应" }
+        let text = String(format: "%.1f", zoom)
+        return text.hasSuffix(".0") ? "\(text.dropLast(2)) 倍" : "\(text) 倍"
     }
 
     private func tool(_ symbol: String, _ tip: String, action: @escaping () -> Void) -> some View {
@@ -372,7 +457,7 @@ private struct viewerSourceSwitch: View {
         HStack(spacing: 0) {
             option("JPG", selected: source == .jpeg) { store.send(.setSource(.jpeg)) }
             option("RAW", selected: source == .raw) { store.send(.setSource(.raw)) }
-                .help("RAW 内嵌预览图")
+                .help("从 RAW 原始数据显影")
         }
         .padding(2)
         .background(viewerColor(0xEFF1F5), in: RoundedRectangle(cornerRadius: 7, style: .continuous))

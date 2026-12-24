@@ -1,4 +1,4 @@
-// version: 1.0
+// version: 1.1
 // author: wilbur
 // decription: 大图库连续浏览、运行中取消和相似度资源预算检查
 
@@ -113,9 +113,11 @@ enum loadScenarios {
             try await settled(run)
             let usage = resources.usage()
             let display = images.usage()
-            log.expect(usage.peakDecodeBytes <= 384 << 20 && usage.decode.peakRunning <= 2 && usage.rawDecode.peakRunning <= 1
-                       && usage.peakDecodeWaitKeys <= 32 && display.peakMainCacheBytes <= 256 << 20
-                       && display.peakThumbnailCacheBytes <= 64 << 20 && display.peakVisibleBytes <= 256 << 20,
+            log.expect(usage.peakDecodeBytes <= resources.currentBudget.decodeBytes && usage.decode.peakRunning <= 2 && usage.rawDecode.peakRunning <= 1
+                       && usage.peakDecodeWaitKeys <= 32
+                       && display.peakMainCacheBytes <= imageBudget.initial.mainCacheBytes
+                       && display.peakThumbnailCacheBytes <= 64 << 20
+                       && display.peakVisibleBytes <= imageBudget.initial.visibleBytes,
                        "第 \(round) 轮 408 张缩略图和 34 张主图，取消重进 3 次，队列已排空，耗时 \(start.duration(to: .now))")
             log.note("内存峰值 \(checkSupport.peakResidentBytes())，在途峰值 \(usage.peakDecodeBytes)，\(display)")
         }
@@ -126,31 +128,30 @@ enum loadScenarios {
     private static func pressure(_ store: appStore, _ revision: UUID, _ ids: [String], _ log: checkRecorder) async throws {
         let fixed = try await store.image(for: .init(revision: revision, photoId: ids[2], source: .jpeg, role: .thumbnail, longEdge: 320))
         let fixedBytes = UInt64(fixed.pixels.bytesPerRow * fixed.pixels.height)
-        var held = [fixed]
-        let side: UInt64 = 103 << 20
-        for id in ids.prefix(2) {
-            let old = try await store.image(for: .init(revision: revision, photoId: id, source: .jpeg, role: .comparison, longEdge: 4608))
-            let bytes = UInt64(old.pixels.bytesPerRow * old.pixels.height)
-            guard bytes <= side && side < bytes + 96_000_000 else { throw checkError.step("未达到新旧图同时驻留的预算边界") }
-            held.append(old)
-        }
         var budget = imageBudget.initial
-        budget.visibleBytes = 2 * side + fixedBytes
+        budget.visibleBytes = 2 * (103 << 20) + fixedBytes
         images.setBudget(budget)
         defer { images.setBudget(.initial) }
-        try await withThrowingTaskGroup(of: Bool.self) { jobs in
-            for id in ids.prefix(2) {
-                jobs.addTask {
-                    do {
-                        let image = try await store.image(for: .init(revision: revision, photoId: id, source: .jpeg, role: .comparison, longEdge: 6000))
-                        return max(image.pixels.width, image.pixels.height) < 6000
-                    } catch imageServiceError.resolutionLimited { return true }
-                }
-            }
-            for try await limited in jobs { log.expect(limited, "双图升级超出共存预算时保留原图或降档") }
+        var held = [fixed]
+        for id in ids.prefix(2) {
+            let frame = try await store.image(for: .init(revision: revision, photoId: id, source: .jpeg, role: .comparison, longEdge: 640))
+            guard max(frame.pixels.width, frame.pixels.height) == 6000 else { throw checkError.step("双图低倍率请求未交付原图") }
+            held.append(frame)
+        }
+        let occupied = images.usage().visibleBytes
+        for (index, id) in ids.prefix(2).enumerated() {
+            let same = try await store.image(for: .init(revision: revision, photoId: id, source: .jpeg, role: .comparison, longEdge: 6000))
+            log.expect(same.pixels === held[index + 1].pixels, "双图增加倍率时复用原图")
+        }
+        do {
+            _ = try await store.image(for: .init(revision: revision, photoId: ids[3], source: .jpeg, role: .comparison, longEdge: 640))
+            log.fail("剩余额度不足时仍交付了第三张照片")
+        } catch imageServiceError.displayBudget {
+            log.pass("可见图额度不足时拒绝额外原图，不降档")
         }
         _ = withExtendedLifetime(held) {
-            log.expect(images.usage().visibleBytes <= budget.visibleBytes && images.usage().inFlightKeys == 0, "双图升级结束且可见图未超限")
+            log.expect(occupied <= budget.visibleBytes && images.usage().visibleBytes == occupied && images.usage().inFlightKeys == 0,
+                       "两张完整原图和固定缩略图的可见额度保持不变")
         }
     }
 

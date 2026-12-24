@@ -1,4 +1,4 @@
-// version: 1.0
+// version: 1.1
 // author: wilbur
 // decription: 配置校验与配置指纹
 
@@ -12,6 +12,7 @@
 
 #include "similarityCore/stableHash.h"
 #include "similarityCore/version.h"
+#include "retrievalCodebook.h"
 
 namespace pickpick::similarity {
 namespace {
@@ -249,6 +250,60 @@ void validateExecution(const executionConfig& config) {
     require(config.tilePhotos >= 1, "execution.tilePhotos 必须为正");
 }
 
+void validateRetrieval(const retrievalConfig& config) {
+    require(config.timeNeighborsPerSide >= 0, "retrieval.timeNeighborsPerSide 不能为负");
+    require(config.timeWindowSeconds >= 0, "retrieval.timeWindowSeconds 不能为负");
+    require(config.layoutTopK >= 0, "retrieval.layoutTopK 不能为负");
+    require(inRange(config.layoutMinColor, 0.0, 1.0), "retrieval.layoutMinColor 必须在 [0, 1] 内");
+    require(inRange(config.layoutMinGradient, 0.0, 1.0), "retrieval.layoutMinGradient 必须在 [0, 1] 内");
+    require(inRange(config.layoutBoundaryMargin, 0.0, 1.0), "retrieval.layoutBoundaryMargin 必须在 [0, 1] 内");
+    require(inRange(config.layoutMinWeight, 0.0, 1.0), "retrieval.layoutMinWeight 必须在 [0, 1] 内");
+    require(config.layoutExactPhotos >= 1, "retrieval.layoutExactPhotos 必须为正");
+    require(config.vladTopK >= 0, "retrieval.vladTopK 不能为负");
+    require(config.indexExactPhotos >= 1, "retrieval.indexExactPhotos 必须为正");
+    require(config.pHashTopK >= 0, "retrieval.pHashTopK 不能为负");
+    require(config.pHashMaxDistance >= 0 && config.pHashMaxDistance <= 128, "retrieval.pHashMaxDistance 必须在 [0, 128] 内");
+    require(config.componentCompletionMaxPairs >= 0, "retrieval.componentCompletionMaxPairs 不能为负");
+    require(positive(config.maxCandidateRatio) && config.maxCandidateRatio <= 1.0, "retrieval.maxCandidateRatio 必须在 (0, 1] 内");
+    require(config.auditSampleMax >= 0, "retrieval.auditSampleMax 不能为负");
+    require(config.auditPermille >= 0 && config.auditPermille <= 1000, "retrieval.auditPermille 必须在 [0, 1000] 内");
+    require(config.maxExpansionRounds >= 0, "retrieval.maxExpansionRounds 不能为负");
+    require(inRange(config.scoreBoundaryMargin, 0.0, 1.0), "retrieval.scoreBoundaryMargin 必须在 [0, 1] 内");
+    require(config.minPhotosForCandidates >= 2, "retrieval.minPhotosForCandidates 必须不小于 2");
+    require(config.featureWindow >= 1, "retrieval.featureWindow 必须为正");
+    require(config.codebookVersion == kRetrievalCodebookVersion, "retrieval.codebookVersion 与当前词典资源不一致");
+}
+
+std::uint64_t mixRetrieval(std::uint64_t seed, const retrievalConfig& config) {
+    seed = mixInt(seed, static_cast<std::int64_t>(config.mode));
+    seed = mixInt(seed, config.timeNeighborsPerSide);
+    seed = mixInt(seed, config.timeWindowSeconds);
+    seed = mixInt(seed, config.layoutTopK);
+    seed = mixDouble(seed, config.layoutMinColor);
+    seed = mixDouble(seed, config.layoutMinGradient);
+    seed = mixDouble(seed, config.layoutBoundaryMargin);
+    seed = mixDouble(seed, config.layoutMinWeight);
+    seed = mixInt(seed, config.layoutExactPhotos);
+    seed = mixInt(seed, config.vladTopK);
+    seed = mixInt(seed, config.vladMutualOnly ? 1 : 0);
+    seed = mixInt(seed, config.indexExactPhotos);
+    seed = mixInt(seed, config.pHashEnabled ? 1 : 0);
+    seed = mixInt(seed, config.pHashTopK);
+    seed = mixInt(seed, config.pHashMaxDistance);
+    seed = mixInt(seed, config.componentCompletion ? 1 : 0);
+    seed = mixInt(seed, config.componentCompletionMaxPairs);
+    seed = mixDouble(seed, config.maxCandidateRatio);
+    seed = mixInt(seed, config.auditSampleMax);
+    seed = mixInt(seed, config.auditPermille);
+    seed = mixInt(seed, config.maxExpansionRounds);
+    seed = mixDouble(seed, config.scoreBoundaryMargin);
+    seed = mixInt(seed, config.minPhotosForCandidates);
+    seed = mixInt(seed, config.featureWindow);
+    seed = fnv1a64(config.codebookVersion, seed);
+    seed = fnv1a64(kRetrievalCodebookSha256, seed);
+    return seed;
+}
+
 }  // namespace
 
 void analysisConfig::validate() const {
@@ -259,6 +314,7 @@ void analysisConfig::validate() const {
     validateStructure(structure);
     validateFusion(fusion);
     validateExecution(execution);
+    validateRetrieval(retrieval);
 }
 
 std::string featureFingerprint(const analysisConfig& config) {
@@ -281,6 +337,11 @@ std::string configFingerprint(const analysisConfig& config) {
     seed = fnv1a64(kAlgorithmVersion, seed);
     seed = mixFusion(seed, config.fusion);
     seed = mixExecution(seed, config.execution);
+    return hex16(seed);
+}
+
+std::string retrievalFingerprint(const analysisConfig& config) {
+    std::uint64_t seed = mixRetrieval(kFnvOffsetBasis, config.retrieval);
     return hex16(seed);
 }
 

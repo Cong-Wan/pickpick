@@ -1,4 +1,4 @@
-// version: 1.0
+// version: 1.1
 // author: wilbur
 // decription: 窗口路由、界面可读状态和统一操作入口
 
@@ -16,12 +16,33 @@ enum appDialog: Equatable, Sendable {
     case mode(modeContext)
     case shortcuts
     case template(left: String, right: String)
+    case trashManifest(trashDialogContext)
+    case trashConfirm(trashDialogContext)
+    case trashExecuting(trashDialogContext)
+    case trashResult(trashDialogContext)
+}
+
+struct workProgressRow: Equatable, Sendable {
+    let title: String
+    let detail: String
+    let fraction: Double?
 }
 
 struct workProgress: Equatable, Sendable {
     let title: String
     let detail: String
     let fraction: Double?
+    let rows: [workProgressRow]
+    let startedAtNanoseconds: UInt64?
+
+    init(title: String, detail: String, fraction: Double?, rows: [workProgressRow] = [],
+         startedAtNanoseconds: UInt64? = nil) {
+        self.title = title
+        self.detail = detail
+        self.fraction = fraction
+        self.rows = rows
+        self.startedAtNanoseconds = startedAtNanoseconds
+    }
 }
 
 struct appState {
@@ -30,6 +51,11 @@ struct appState {
     var library: acceptedLibrary?
     var candidate: libraryManifest?
     var snapshot: groupingSnapshot?
+    var analysisSnapshot: groupingSnapshot?
+    var trash: trashOperationState?
+    var trashEnabled = true
+    var residualPhotoIds: Set<String> = []
+    var filteredGroupingNote: String?
     var photosById: [String: photoAsset] = [:]
     var selectedDayKey: String?
     var selectedGroupId: String?
@@ -67,6 +93,9 @@ enum appAction: Equatable, Sendable {
     case selectPhoto(String), movePhoto(Int), toggleLike, toggleFavorites
     case setSource(displaySource), rotate(Int), zoom(Double), fit, pan(CGSize)
     case selectDay(String), openGroup(String), decide(reviewDecision), chooseTemplate(String), undo
+    case openTrashManifest, toggleTrashPhoto(String), toggleTrashGroup(String)
+    case trashRequestConfirm, trashBackToManifest, trashConfirmSubmit
+    case trashClearConflictMark(String), trashReturnToPreview(String?), trashDismissResult
     case windowClosed, windowReopened
 }
 
@@ -74,7 +103,9 @@ enum appAction: Equatable, Sendable {
     var state: appState { get }
     var albums: [sampleAlbum] { get }
     var resourceRoot: URL { get }
+    var isTrashExecuting: Bool { get }
     func send(_ action: appAction)
+    func requestTermination(_ reply: @escaping @MainActor @Sendable (Bool) -> Void)
     func importDrop(_ load: @escaping @MainActor () async throws -> URL)
     func image(for request: displayRequest) async throws -> displayImage
 }

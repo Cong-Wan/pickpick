@@ -1,4 +1,4 @@
-// version: 1.0
+// version: 1.1
 // author: wilbur
 // decription: 验证已取消分析、已复核图像与输入变化通知的迟到交付
 
@@ -190,7 +190,8 @@ enum deliveryScenarios {
             log.fail("已复核的旧图像覆盖失效状态")
         } catch imageServiceError.invalidated { log.pass("已完成复核的旧图像在主线程交付前被拒绝") }
         let alternate = try await store.image(for: .init(revision: library.revision, photoId: photo.id, source: .raw, role: .single, longEdge: 640))
-        log.expect(alternate.source == .rawPreview, "迟到 JPG 未影响健康 RAW")
+        log.expect(alternate.source == .rawDecode && alternate.pixels.width == 4000 && alternate.pixels.height == 6000,
+                   "迟到 JPG 未影响健康 RAW 的全尺寸显影")
     }
 
     static func lateChange(_ run: checkRun, _ log: checkRecorder, replace: Bool) async throws {

@@ -1,4 +1,4 @@
-// version: 1.0
+// version: 1.1
 // author: wilbur
 // decription: 应用入口、单窗口生命周期与主菜单
 
@@ -44,6 +44,15 @@ final class pickpickApp: NSObject, NSApplicationDelegate {
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        if store.isTrashExecuting {
+            router.detach()
+            store.requestTermination { reply in
+                Task { @MainActor in
+                    NSApp.reply(toApplicationShouldTerminate: reply)
+                }
+            }
+            return .terminateLater
+        }
         router.detach()
         store.send(.windowClosed)
         return .terminateNow

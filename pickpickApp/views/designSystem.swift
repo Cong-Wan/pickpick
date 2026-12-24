@@ -1,4 +1,4 @@
-// version: 1.0
+// version: 1.1
 // author: wilbur
 // decription: 页面共用的浅色主题、窗口尺寸与异步缩略图
 
@@ -38,9 +38,16 @@ private struct thumbnailKey: Equatable {
 struct photoThumbnail: View {
     let store: any appController
     let photoId: String
+    private let sparseFill: Bool
     @Environment(\.displayScale) private var scale
     @State private var shown: (thumbnailKey, displayImage)?
     @State private var failed: thumbnailKey?
+
+    init(store: any appController, photoId: String, sparseFill: Bool = false) {
+        self.store = store
+        self.photoId = photoId
+        self.sparseFill = sparseFill
+    }
 
     var body: some View {
         let request = store.state.library.map {
@@ -52,9 +59,7 @@ struct photoThumbnail: View {
             ZStack {
                 theme.canvas
                 if let shown, shown.0 == key {
-                    Image(decorative: shown.1.pixels, scale: 1)
-                        .resizable().scaledToFill()
-                        .frame(width: proxy.size.width, height: proxy.size.height)
+                    thumbnailImage(shown.1, size: proxy.size)
                 } else if failed == key {
                     Image(systemName: "photo.badge.exclamationmark").foregroundStyle(theme.secondary)
                 }
@@ -77,5 +82,29 @@ struct photoThumbnail: View {
             }
         }
         .onDisappear { shown = nil }
+    }
+
+    @MainActor
+    @ViewBuilder
+    private func thumbnailImage(_ image: displayImage, size: CGSize) -> some View {
+        let pixels = image.pixels
+        let aspect = CGFloat(pixels.width) / CGFloat(max(pixels.height, 1))
+        if sparseFill && normalCardUsesSparseFill(cellWidth: size.width, cellHeight: size.height, imageAspect: aspect) {
+            ZStack {
+                Image(decorative: pixels, scale: 1)
+                    .resizable().scaledToFill()
+                    .frame(width: size.width, height: size.height)
+                    .clipped()
+                Color.black.opacity(0.45)
+                    .frame(width: size.width, height: size.height)
+                Image(decorative: pixels, scale: 1)
+                    .resizable().scaledToFit()
+                    .frame(width: size.width, height: size.height)
+            }
+        } else {
+            Image(decorative: pixels, scale: 1)
+                .resizable().scaledToFill()
+                .frame(width: size.width, height: size.height)
+        }
     }
 }

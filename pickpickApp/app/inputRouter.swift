@@ -1,4 +1,4 @@
-// version: 1.0
+// version: 1.1
 // author: wilbur
 // decription: 窗口级键盘、触控板手势与鼠标多击序列的统一路由
 
@@ -113,10 +113,39 @@ final class inputRouter {
 
     func perform(_ action: appAction) {
         let state = store.state
-        if state.dialog != nil {
-            if case .mode(.candidate) = state.dialog, state.progress != nil {
-                guard action == .cancel || action == .dismissNotice else { return }
-            } else {
+        if let dialog = state.dialog {
+            switch dialog {
+            case .mode(.candidate):
+                if state.progress != nil {
+                    guard action == .cancel || action == .dismissNotice else { return }
+                } else {
+                    switch action {
+                    case .dismissDialog, .cancel, .chooseMode, .dismissNotice: break
+                    default: return
+                    }
+                }
+            case .trashManifest:
+                switch action {
+                case .dismissDialog, .cancel, .dismissNotice, .toggleTrashPhoto, .toggleTrashGroup,
+                     .trashRequestConfirm, .trashClearConflictMark, .trashReturnToPreview:
+                    break
+                default: return
+                }
+            case .trashConfirm:
+                switch action {
+                case .dismissDialog, .cancel, .dismissNotice, .trashBackToManifest, .trashConfirmSubmit:
+                    break
+                default: return
+                }
+            case .trashExecuting:
+                guard action == .dismissNotice else { return }
+            case .trashResult:
+                switch action {
+                case .dismissDialog, .cancel, .dismissNotice, .trashDismissResult, .trashReturnToPreview:
+                    break
+                default: return
+                }
+            default:
                 switch action {
                 case .dismissDialog, .cancel, .chooseMode, .chooseTemplate, .dismissNotice: break
                 default: return
@@ -191,13 +220,24 @@ final class inputRouter {
 
         if state.dialog != nil {
             guard !command else { return nil }
-            if case .template(let left, let right) = state.dialog {
+            switch state.dialog {
+            case .template(let left, let right):
                 switch key {
                 case .left: return .chooseTemplate(left)
                 case .right: return .chooseTemplate(right)
                 case .escape: return .dismissDialog
                 default: return nil
                 }
+            case .trashManifest:
+                return key == .escape ? .dismissDialog : nil
+            case .trashConfirm:
+                return key == .escape ? .trashBackToManifest : nil
+            case .trashResult:
+                return key == .escape ? .trashDismissResult : nil
+            case .trashExecuting:
+                return nil
+            default:
+                break
             }
             return key == .escape ? dialogDismiss(state) : nil
         }
@@ -301,7 +341,8 @@ final class inputRouter {
 
     private func isSequenceSensitive(_ action: appAction) -> Bool {
         switch action {
-        case .decide, .toggleLike, .chooseTemplate, .undo: return true
+        case .decide, .toggleLike, .chooseTemplate, .undo, .trashRequestConfirm, .trashConfirmSubmit:
+            return true
         default: return false
         }
     }
@@ -467,6 +508,11 @@ final class inputGate: appController {
     var state: appState { base.state }
     var albums: [sampleAlbum] { base.albums }
     var resourceRoot: URL { base.resourceRoot }
+    var isTrashExecuting: Bool { base.isTrashExecuting }
+
+    func requestTermination(_ reply: @escaping @MainActor @Sendable (Bool) -> Void) {
+        base.requestTermination(reply)
+    }
 
     func send(_ action: appAction) {
         guard let router else {

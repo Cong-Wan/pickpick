@@ -1,4 +1,4 @@
-// version: 1.0
+// version: 1.1
 // author: wilbur
 // decription: 照片对记录与分组结果的读写实现
 
@@ -53,7 +53,8 @@ const nameTable<pairVerdict>& verdictTable() {
     static const nameTable<pairVerdict> table = {{"similar", pairVerdict::similar},
                                                 {"different", pairVerdict::different},
                                                 {"uncertain", pairVerdict::uncertain},
-                                                {"unavailable", pairVerdict::unavailable}};
+                                                {"unavailable", pairVerdict::unavailable},
+                                                {"skipped", pairVerdict::skipped}};
     return table;
 }
 
@@ -71,7 +72,8 @@ const nameTable<pairReason>& reasonTable() {
         {"insufficientOverlapDetail", pairReason::insufficientOverlapDetail},
         {"insufficientEvidence", pairReason::insufficientEvidence},
         {"sourceUnavailable", pairReason::sourceUnavailable},
-        {"computeFailed", pairReason::computeFailed}};
+        {"computeFailed", pairReason::computeFailed},
+        {"candidateSkipped", pairReason::candidateSkipped}};
     return table;
 }
 
@@ -307,7 +309,12 @@ void writeIdArray(std::ostream& out, const std::vector<pickpick::similarity::Pho
     X(structure, ssimWindow) X(structure, maskErosion) X(structure, coarseWindowDivisions)                    \
     X(structure, coarseWindowSpan) X(structure, fineWindowDivisions) X(structure, fineWindowSpan)              \
     X(structure, coarseScaleDivisor) X(structure, minCoarseWindows) X(execution, featureThreads)               \
-    X(execution, pairThreads) X(execution, tilePhotos)
+    X(execution, pairThreads) X(execution, tilePhotos)                                                       \
+    X(retrieval, timeNeighborsPerSide) X(retrieval, timeWindowSeconds) X(retrieval, layoutTopK)               \
+    X(retrieval, layoutExactPhotos) X(retrieval, vladTopK) X(retrieval, indexExactPhotos)                     \
+    X(retrieval, pHashTopK) X(retrieval, pHashMaxDistance) X(retrieval, componentCompletionMaxPairs)            \
+    X(retrieval, auditSampleMax) X(retrieval, auditPermille) X(retrieval, maxExpansionRounds)                   \
+    X(retrieval, minPhotosForCandidates) X(retrieval, featureWindow)
 
 #define PICKPICK_DOUBLE_FIELDS(X)                                                                            \
     X(feature, siftContrastThreshold) X(feature, siftEdgeThreshold) X(feature, siftSigma)                      \
@@ -328,7 +335,9 @@ void writeIdArray(std::ostream& out, const std::vector<pickpick::similarity::Pho
     X(fusion, minEvidenceWeight) X(fusion, mergeThreshold) X(fusion, structureConflictArea)                           \
     X(fusion, structureConflictSeverity)                                                                              \
     X(fusion, layoutConflictColor) X(fusion, layoutConflictGradient)                                                 \
-    X(fusion, minLayoutEvidence)
+    X(fusion, minLayoutEvidence) X(retrieval, layoutMinColor) X(retrieval, layoutMinGradient)                         \
+    X(retrieval, layoutBoundaryMargin) X(retrieval, layoutMinWeight) X(retrieval, maxCandidateRatio)                    \
+    X(retrieval, scoreBoundaryMargin)
 
 #define PICKPICK_SIZE_FIELDS(X) X(execution, memoryBudgetBytes)
 
@@ -582,6 +591,33 @@ bool applyConfigOverride(analysisConfig& config, const std::string& key, const s
     } catch (const std::exception&) {
         error = "配置值无法解析: " + key + "=" + value;
         return false;
+    }
+    if (!matched) {
+        if (key == "retrieval.mode") {
+            if (value == "full") {
+                config.retrieval.mode = pickpick::similarity::retrievalMode::full;
+                matched = true;
+            } else if (value == "timeLayout") {
+                config.retrieval.mode = pickpick::similarity::retrievalMode::timeLayout;
+                matched = true;
+            } else if (value == "hybrid") {
+                config.retrieval.mode = pickpick::similarity::retrievalMode::hybrid;
+                matched = true;
+            } else {
+                error = "retrieval.mode 只能是 full、timeLayout 或 hybrid";
+                return false;
+            }
+        } else if (key == "retrieval.vladMutualOnly" || key == "retrieval.pHashEnabled" || key == "retrieval.componentCompletion") {
+            if (value != "0" && value != "1") {
+                error = "布尔配置只能是 0 或 1: " + key;
+                return false;
+            }
+            const bool enabled = value == "1";
+            if (key == "retrieval.vladMutualOnly") config.retrieval.vladMutualOnly = enabled;
+            if (key == "retrieval.pHashEnabled") config.retrieval.pHashEnabled = enabled;
+            if (key == "retrieval.componentCompletion") config.retrieval.componentCompletion = enabled;
+            matched = true;
+        }
     }
     if (!matched) {
         error = "未知配置项: " + key;

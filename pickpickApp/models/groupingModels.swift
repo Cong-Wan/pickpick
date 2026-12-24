@@ -1,4 +1,4 @@
-// version: 1.0
+// version: 1.1
 // author: wilbur
 // decription: 日期、预置场景与相似度分析共用的分组快照
 
@@ -11,6 +11,11 @@ enum sourceKind: String, Sendable { case jpeg, rawPreview, rawDecode }
 func stableGroupId(kind: groupKind, libraryId: String, dayKey: String, memberIds: [String]) -> String {
     let namespace = kind == .normal ? "normal" : "sampleSimilar"
     return stableIdentity.id([namespace, libraryId, dayKey] + memberIds.sorted())
+}
+
+/// 仅用于移入废纸篓后重建的当前选片分组标识，不参与核心分析或发布校验
+func selectionGroupId(kind: groupKind, libraryId: String, dayKey: String, memberIds: [String]) -> String {
+    stableIdentity.id(["selection", kind.rawValue, libraryId, dayKey] + memberIds.sorted())
 }
 
 struct groupingRequest: Equatable, Sendable {
@@ -34,6 +39,9 @@ struct groupingProgress: Equatable, Sendable {
     let photosDone: UInt64
     let pairsTotal: UInt64
     let pairsDone: UInt64
+    var comparedPairsTotal: UInt64 = 0
+    var comparedPairsDone: UInt64 = 0
+    var skippedPairs: UInt64 = 0
 }
 
 struct photoQuality: Equatable, Sendable {
@@ -97,6 +105,13 @@ struct dayGrouping: Identifiable, Equatable, Sendable {
     var groups: [reviewGroup] { (normalGroup.map { [$0] } ?? []) + similarGroups }
 }
 
+struct selectionSnapshotProvenance: Equatable, Sendable {
+    let analysisRequestId: UUID
+    let analysisManifestRevision: UUID
+    let filtered: Bool
+    let requiresReview: Bool
+}
+
 struct groupingSnapshot: Equatable, Sendable {
     let requestId: UUID
     let libraryId: String
@@ -107,4 +122,5 @@ struct groupingSnapshot: Equatable, Sendable {
     let featureFingerprint: String?
     let evidenceFingerprint: String?
     let configFingerprint: String?
+    var selectionProvenance: selectionSnapshotProvenance? = nil
 }

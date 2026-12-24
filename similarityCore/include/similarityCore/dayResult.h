@@ -1,4 +1,4 @@
-// version: 1.0
+// version: 1.1
 // author: wilbur
 // decription: 拍摄日分组快照的数据契约
 
@@ -29,6 +29,21 @@ struct failedPhoto {
     std::string reason;
 };
 
+struct retrievalDiagnostics {
+    std::string mode = "full";
+    std::size_t totalPairs = 0;
+    std::size_t comparedPairs = 0;
+    std::size_t skippedPairs = 0;
+    std::size_t candidatePairs = 0;
+    std::size_t componentCompletionPairs = 0;
+    std::size_t auditPairs = 0;
+    std::size_t timePairs = 0;
+    std::size_t layoutPairs = 0;
+    std::size_t vladPairs = 0;
+    std::size_t pHashPairs = 0;
+    std::string fallbackReason;
+};
+
 struct photoSummary {
     PhotoId photoId;
     bool analyzed = false;
@@ -53,6 +68,7 @@ struct dayResult {
     std::size_t timeFallbackCount = 0;
     // 当日全部照片对记录，按排序后下标的上三角顺序排列
     std::vector<pairRecord> pairs;
+    retrievalDiagnostics retrieval;
 };
 
 }  // namespace pickpick::similarity

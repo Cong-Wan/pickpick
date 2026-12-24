@@ -1,4 +1,4 @@
-// version: 1.0
+// version: 1.1
 // author: wilbur
 // decription: 应用流程集成检查 E01–E12：导入、预览、时间、选片、输入、生命周期、负载与原片核对
 
@@ -602,43 +602,7 @@ enum flowScenarios {
         log.expect(rawLibrary.manifest.photos.count == 136 && rawLibrary.manifest.photos.allSatisfy(\.isPaired),
                    "真实图库为 136 对（实测 \(rawLibrary.manifest.photos.count) 张，配对 \(rawLibrary.manifest.photos.filter(\.isPaired).count)）")
         let pairId = try checkFlow.photoId(rawStore, "P1004658.JPG")
-        let coordinator = resourceCoordinator.shared
-        var budget = coordinator.currentBudget
-        budget.rawDecodeSlots = 0
-        coordinator.setBudget(budget)
-        let before = photoImageService.shared.usage().rawFullDecodes
-        let first = try await rawStore.image(for: displayRequest(revision: rawLibrary.revision, photoId: pairId,
-                                                                 source: .raw, role: .single, longEdge: 2560))
-        let firstRecord = photoImageService.shared.recentRecords(limit: 8).last { $0.photoId == pairId }
-        log.expect(first.source == .rawPreview, "禁用全解码时只读内嵌预览（实际来源 \(first.source.rawValue)）")
-        log.expect(first.notice != nil, "禁用全解码时给出低分辨率提示（实测：\(first.notice ?? "无")）")
-        if let record = firstRecord {
-            log.expect(record.embeddedOffset == 6144 && record.embeddedLength == 540013,
-                       "内嵌预览偏移 6144、长度 540013（实测 \(record.embeddedOffset)、\(record.embeddedLength)）")
-            log.expect(record.sourceWidth == 1920 && record.sourceHeight == 1280 && record.orientation == 8,
-                       "内嵌预览 1920×1280、方向 8（实测 \(record.sourceWidth)×\(record.sourceHeight)、方向 \(record.orientation)）")
-            log.expect(record.effectiveWidth == 1280 && record.effectiveHeight == 1920,
-                       "方向校正后 1280×1920（实测 \(record.effectiveWidth)×\(record.effectiveHeight)）")
-            log.expect(max(record.deliveredWidth, record.deliveredHeight) == 1920,
-                       "禁用全解码时保留长边 1920（实测 \(record.deliveredWidth)×\(record.deliveredHeight)）")
-            log.measured("第一轮读取路径", "\(record.path.rawValue)、提示 \(record.notice ?? "无")、升级说明 \(record.upgradeNote ?? "无")")
-        } else {
-            log.fail("未取得第一轮 RAW 读取记录")
-        }
-        coordinator.setBudget(.initial)
-        let second = try await rawStore.image(for: displayRequest(revision: rawLibrary.revision, photoId: pairId,
-                                                                  source: .raw, role: .single, longEdge: 2560))
-        let secondRecord = photoImageService.shared.recentRecords(limit: 8).last { $0.photoId == pairId }
-        log.expect(second.source == .rawDecode, "开放额度后升级到系统 RAW 解码（实际来源 \(second.source.rawValue)）")
-        if let record = secondRecord {
-            log.expect(max(record.deliveredWidth, record.deliveredHeight) == 2560,
-                       "升级后长边 2560（实测 \(record.deliveredWidth)×\(record.deliveredHeight)）")
-            log.measured("第二轮读取路径", "\(record.path.rawValue)、有效尺寸 \(record.effectiveWidth)×\(record.effectiveHeight)")
-        } else {
-            log.fail("未取得第二轮 RAW 读取记录")
-        }
-        let after = photoImageService.shared.usage().rawFullDecodes
-        log.expect(after - before == 1, "全解码调用次数增加 1（实测 \(after - before)）")
+        try await originalImageChecks.verify(rawStore, library: rawLibrary, pairId: pairId, log: log)
 
         store.send(.selectPhoto(order[0]))
         store.send(.zoom(0.5))
@@ -648,7 +612,7 @@ enum flowScenarios {
         store.send(.zoom(10))
         log.expect(store.state.viewer.zoom == 5, "缩放上限 5 倍（实测 \(store.state.viewer.zoom)）")
         try await deliveryScenarios.lateImage(run, log)
-        log.skip("画布平移与窗口事件另由窗口检查执行")
+        try await canvasClippingScenarios.e03(run, log)
     }
 
     @MainActor
@@ -1237,6 +1201,7 @@ enum flowScenarios {
         store.send(.switchMode(.preview))
         log.expect(store.state.route == .preview, "切回预览")
         log.expect(store.state.reviews.photo(likeId).disposition == .deleted, "预览中 4142 仍为删除标记")
+        try await selectionFixScenarios.verify(run, log)
         log.skip("日期滚入视区、心形与手势提示需要真实界面，本命令行检查未执行")
     }
 
@@ -1621,11 +1586,13 @@ enum flowScenarios {
         log.expect(usage.decode.peakRunning <= 2, "解码并发峰值不超过 2（实测 \(usage.decode.peakRunning)）")
         log.expect(usage.rawDecode.peakRunning <= 1, "RAW 全解码并发峰值不超过 1（实测 \(usage.rawDecode.peakRunning)）")
         log.expect(usage.peakDecodeWaitKeys <= 32, "等待队列不同键峰值不超过 32（实测 \(usage.peakDecodeWaitKeys)）")
-        log.expect(usage.peakDecodeBytes <= 384 << 20, "在途解码字节峰值不超过 384 MiB（实测 \(usage.peakDecodeBytes)）")
+        log.expect(usage.peakDecodeBytes <= coordinator.currentBudget.decodeBytes,
+                   "在途解码峰值 \(usage.peakDecodeBytes) 字节，额度 \(coordinator.currentBudget.decodeBytes) 字节")
         log.expect(usage.decode.running == 0 && usage.decode.waiting == 0, "队列排空后解码执行与等待归零")
         let images = photoImageService.shared.usage()
-        log.expect(images.peakThumbnailCacheBytes <= 64 << 20 && images.peakMainCacheBytes <= 256 << 20
-                   && images.peakVisibleBytes <= 256 << 20,
+        log.expect(images.peakThumbnailCacheBytes <= 64 << 20
+                   && images.peakMainCacheBytes <= imageBudget.initial.mainCacheBytes
+                   && images.peakVisibleBytes <= imageBudget.initial.visibleBytes,
                    "缩略图、主图与可见图峰值分别为 \(images.peakThumbnailCacheBytes)、\(images.peakMainCacheBytes)、\(images.peakVisibleBytes) 字节，均在预算内")
         log.measured("进程常驻内存峰值", "\(checkSupport.peakResidentBytes() >> 20) MiB")
         log.measured("缓存条目", "缩略图 \(images.thumbnailCacheCount)、主图 \(images.mainCacheCount)、合并请求 \(images.coalescedRequests)、淘汰 \(images.evictedEntries)")

@@ -1,4 +1,4 @@
-// version: 1.0
+// version: 1.1
 // author: wilbur
 // decription: 组内单图挑选、双图对比与完成缓冲页
 
@@ -157,23 +157,33 @@ private struct reviewSingle: View {
         let photo = state.photosById[id]
         VStack(spacing: 0) {
             HStack(spacing: 12) {
-                HStack(spacing: 14) {
-                    Text(photo?.displayName ?? id)
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-                        .help(photo?.displayName ?? id)
-                    if state.reviews.photo(id).liked {
-                        Image(systemName: "heart.fill")
-                            .font(.system(size: 13))
-                            .foregroundStyle(theme.like)
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 14) {
+                        Text(photo?.displayName ?? id)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                            .help(photo?.displayName ?? id)
+                        if state.residualPhotoIds.contains(id) {
+                            Text("配对仅剩一个文件，待核对")
+                                .font(.system(size: 11, weight: .medium))
+                                .foregroundStyle(theme.delete)
+                                .fixedSize()
+                        }
+                        if state.reviews.photo(id).liked {
+                            Image(systemName: "heart.fill")
+                                .font(.system(size: 13))
+                                .foregroundStyle(theme.like)
+                        }
                     }
+                    .font(.system(size: 13))
+                    .foregroundStyle(viewerColor(0x3E4754))
+                    displaySourceBadge(store: store, photoId: id, role: .single, source: state.viewer.source)
                 }
-                .font(.system(size: 13))
-                .foregroundStyle(viewerColor(0x3E4754))
                 .frame(maxWidth: .infinity, alignment: .leading)
 
                 viewerTools(store: store, paired: photo?.isPaired == true,
-                            source: state.viewer.source, zoom: state.viewer.zoom)
+                            source: state.viewer.source, zoom: state.viewer.zoom,
+                            fixedLabel: photo?.fixedSourceLabel)
                     .fixedSize()
 
                 HStack(spacing: 6) {
@@ -202,12 +212,13 @@ private struct reviewSingle: View {
                 .background(theme.canvas)
 
             HStack(spacing: 14) {
-                reviewDecisionButton(store: store, decision: .delete, tint: .delete, width: 186,
-                                     tip: "只添加状态标记，不会修改或删除原片") { icon in
+                reviewDecisionButton(store: store, decision: .delete, tint: .delete, width: 232,
+                                     tip: "只标记待删除，不会移动或修改原片") { icon in
                     HStack(spacing: 10) {
                         Image(systemName: "trash")
                             .foregroundStyle(icon)
-                        Text("删除")
+                        Text("标记待删除")
+                            .fixedSize()
                         HStack(spacing: 4) {
                             viewerKeycap(text: "←")
                             viewerKeycap(text: "A")
@@ -215,7 +226,7 @@ private struct reviewSingle: View {
                         .padding(.leading, 6)
                     }
                 }
-                reviewDecisionButton(store: store, decision: .likeAndKeep, tint: .like, width: 186,
+                reviewDecisionButton(store: store, decision: .likeAndKeep, tint: .like, width: 232,
                                      tip: "喜欢并保留") { icon in
                     HStack(spacing: 8) {
                         Image(systemName: "heart")
@@ -225,7 +236,7 @@ private struct reviewSingle: View {
                         viewerKeycap(text: "空格")
                     }
                 }
-                reviewDecisionButton(store: store, decision: .keep, tint: .keep, width: 186,
+                reviewDecisionButton(store: store, decision: .keep, tint: .keep, width: 232,
                                      tip: "保留") { icon in
                     HStack(spacing: 10) {
                         Image(systemName: "checkmark")
@@ -246,12 +257,12 @@ private struct reviewSingle: View {
             }
 
             HStack(spacing: 14) {
-                Text("双指左滑 · 只添加状态标记")
-                    .frame(width: 186)
+                Text("双指左滑 · 只标记待删除")
+                    .frame(width: 232)
                 Text("双指双击")
-                    .frame(width: 186)
+                    .frame(width: 232)
                 Text("双指右滑")
-                    .frame(width: 186)
+                    .frame(width: 232)
             }
             .font(.system(size: 12))
             .tracking(0.7)
@@ -309,11 +320,11 @@ private struct reviewCompare: View {
                     }
                 }
                 reviewDecisionButton(store: store, decision: .deleteBoth, tint: .delete, width: nil,
-                                     tip: "只添加状态标记，不会修改或删除原片") { icon in
+                                     tip: "只标记待删除，不会移动或修改原片") { icon in
                     HStack(spacing: 10) {
                         Image(systemName: "trash")
                             .foregroundStyle(icon)
-                        Text("两张都不选")
+                        Text("两张都标记待删除")
                     }
                 }
                 reviewDecisionButton(store: store, decision: .keepRight, tint: .keep, width: nil,
@@ -343,21 +354,29 @@ private struct reviewCompare: View {
         let photo = state.photosById[id]
         return VStack(spacing: 0) {
             HStack(spacing: 14) {
-                Text(photo?.displayName ?? id)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-                    .help(photo?.displayName ?? id)
-                if let captured = photo?.captured, captured.source != .missing {
-                    Text(captured.clock)
-                        .font(.system(size: 12))
-                        .foregroundStyle(theme.secondary)
-                        .monospacedDigit()
-                        .fixedSize()
-                } else {
-                    Text("日期未知")
-                        .font(.system(size: 12))
-                        .foregroundStyle(theme.secondary)
-                        .fixedSize()
+                VStack(alignment: .leading, spacing: 1) {
+                    HStack(spacing: 10) {
+                        Text(photo?.displayName ?? id)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                            .help(photo?.displayName ?? id)
+                        if let captured = photo?.captured, captured.source != .missing {
+                            Text(captured.clock)
+                                .font(.system(size: 12))
+                                .foregroundStyle(theme.secondary)
+                                .monospacedDigit()
+                                .fixedSize()
+                        } else {
+                            Text("日期未知")
+                                .font(.system(size: 12))
+                                .foregroundStyle(theme.secondary)
+                                .fixedSize()
+                        }
+                    }
+                    .font(.system(size: 13))
+                    .foregroundStyle(viewerColor(0x3E4754))
+                    displaySourceBadge(store: store, photoId: id, role: .comparison,
+                                       source: state.viewer.source)
                 }
                 Spacer(minLength: 0)
                 viewerButton(look: .paneDelete) {
@@ -368,14 +387,12 @@ private struct reviewCompare: View {
                         .foregroundStyle(colors.icon)
                         .frame(width: 34, height: 34)
                 }
-                .help(side == 0 ? "删除左侧照片" : "删除右侧照片")
-                .accessibilityLabel(side == 0 ? "删除左侧照片" : "删除右侧照片")
+                .help(side == 0 ? "标记左侧照片待删除" : "标记右侧照片待删除")
+                .accessibilityLabel(side == 0 ? "标记左侧照片待删除" : "标记右侧照片待删除")
             }
-            .font(.system(size: 13))
-            .foregroundStyle(viewerColor(0x3E4754))
             .padding(.leading, 20)
             .padding(.trailing, 14)
-            .frame(height: 43)
+            .frame(minHeight: 43)
             .background(theme.surface)
 
             photoCanvas(store: store, photoId: id, role: .comparison, rotation: rotation)
@@ -394,7 +411,7 @@ private struct reviewSummary: View {
         HStack(spacing: spacing) {
             item("checkmark", theme.keep, "保留", counts.kept)
             item("heart", theme.like, "喜欢", counts.liked)
-            item("trash", theme.delete, "删除", counts.deleted)
+            item("trash", theme.delete, "待删除", counts.deleted)
         }
         .font(.system(size: 13))
         .foregroundStyle(viewerColor(0x495463))

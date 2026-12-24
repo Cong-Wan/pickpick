@@ -1,4 +1,4 @@
-// version: 1.0
+// version: 1.1
 // author: wilbur
 // decription: 桥接链接检查程序，核对核心版本与配置指纹，并在真实照片上执行一次 analyze
 
@@ -7,17 +7,21 @@
 #import <ImageIO/ImageIO.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <iomanip>
 #include <map>
 #include <memory>
 #include <set>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <vector>
 
+#include "metalNeighborMatcher.h"
 #include "similarityCore/analysisConfig.h"
 #include "similarityCore/imageSource.h"
 #include "similarityCore/photoAsset.h"
@@ -32,6 +36,7 @@ using pickpick::similarity::analysisRequest;
 using pickpick::similarity::analysisResult;
 using pickpick::similarity::captureTime;
 using pickpick::similarity::imageSource;
+using pickpick::similarity::neighborMatcherSelection;
 using pickpick::similarity::photoAsset;
 using pickpick::similarity::pixelBuffer;
 using pickpick::similarity::pixelFormat;
@@ -57,11 +62,14 @@ private:
 struct options {
     std::string inputDirectory;
     std::size_t limit = 8;
+    bool compareCpu = false;
 };
 
 void printUsage() {
-    std::printf("用法：similarityLinkCheck [--input <只读目录>] [--limit <照片数>]\n");
+    std::printf("用法：similarityLinkCheck [--input <只读目录>] [--limit <照片数>] [--compare]\n");
     std::printf("  无 --input 时只核对核心版本、配置校验与指纹\n");
+    std::printf("  --compare 同时运行 CPU 后端并逐字段核对选定后端结果\n");
+    std::printf("  PICKPICK_MATCHER=cpu|metal 选择近邻搜索后端，默认 metal，不可用时回退 CPU\n");
 }
 
 bool parseOptions(int argc, const char *argv[], options &parsed, std::string &failure) {
@@ -82,6 +90,10 @@ bool parseOptions(int argc, const char *argv[], options &parsed, std::string &fa
                 return false;
             }
             parsed.limit = static_cast<std::size_t>(value);
+            continue;
+        }
+        if (argument == "--compare") {
+            parsed.compareCpu = true;
             continue;
         }
         failure = "未知参数 " + argument;
@@ -343,6 +355,106 @@ bool readMetadata(const std::string &path, sourceFile &file, captureTime &captur
     }
 }
 
+void appendHexDouble(std::ostringstream &out, double value) {
+    out << std::hexfloat << value << std::defaultfloat << ' ';
+}
+
+std::string serializeAnalysis(const analysisResult &result) {
+    std::ostringstream out;
+    out << "versions " << result.algorithmVersion << ' ' << result.featureFingerprint << ' ' << result.evidenceFingerprint << ' '
+        << result.configFingerprint << '\n';
+    for (const auto &day : result.days) {
+        out << "day " << day.dayKey << ' ' << day.timeFallbackCount << '\n';
+        for (const auto &id : day.normalMembers) out << "normal " << id << '\n';
+        for (const auto &group : day.similarGroups) {
+            out << "group " << group.groupId << ' ' << group.minPairFirst << ' ' << group.minPairSecond << ' ';
+            appendHexDouble(out, group.minPairScore);
+            for (const auto &id : group.members) out << id << ' ';
+            out << '\n';
+        }
+        for (const auto &failure : day.failures) out << "failure " << failure.photoId << ' ' << failure.reason << '\n';
+        for (const auto &photo : day.photos) {
+            out << "photo " << photo.photoId << ' ' << photo.analyzed << ' ' << static_cast<int>(photo.usedSource) << ' '
+                << photo.sourceWidth << ' ' << photo.sourceHeight << ' ' << photo.keypoints << ' ' << photo.weakKeypoints << ' ';
+            appendHexDouble(out, photo.quality.exposureGood);
+            appendHexDouble(out, photo.quality.medianLuma);
+            appendHexDouble(out, photo.quality.sharpness);
+            out << photo.quality.activeCells << '\n';
+        }
+        for (const auto &record : day.pairs) {
+            const auto &e = record.evidence;
+            const auto &d = record.decision;
+            out << "pair " << record.first << ' ' << record.second << ' ' << record.evidenceFingerprint << ' ' << e.available << ' '
+                << e.identicalSource << ' ' << e.weakTextureUsed << ' ' << e.failureReason << '\n';
+            out << "layout " << e.layout.available << ' ';
+            appendHexDouble(out, e.layout.colorSimilarity);
+            appendHexDouble(out, e.layout.gradientSimilarity);
+            appendHexDouble(out, e.layout.firstQuality.exposureGood);
+            appendHexDouble(out, e.layout.firstQuality.medianLuma);
+            out << e.layout.firstQuality.activeCells << ' ';
+            appendHexDouble(out, e.layout.firstQuality.sharpness);
+            appendHexDouble(out, e.layout.secondQuality.exposureGood);
+            appendHexDouble(out, e.layout.secondQuality.medianLuma);
+            out << e.layout.secondQuality.activeCells << ' ';
+            appendHexDouble(out, e.layout.secondQuality.sharpness);
+            out << '\n';
+            out << "geometry " << static_cast<int>(e.geometry.status) << ' ' << static_cast<int>(e.geometry.failure) << ' ';
+            for (double value : e.geometry.transform) appendHexDouble(out, value);
+            out << e.geometry.keypointsFirst << ' ' << e.geometry.keypointsSecond << ' ' << e.geometry.matches << ' '
+                << e.geometry.inliers << ' ';
+            appendHexDouble(out, e.geometry.inlierRatio);
+            out << e.geometry.gridCells << ' ';
+            appendHexDouble(out, e.geometry.hullArea);
+            appendHexDouble(out, e.geometry.medianError);
+            appendHexDouble(out, e.geometry.scale);
+            appendHexDouble(out, e.geometry.angleDegrees);
+            appendHexDouble(out, e.geometry.overlap);
+            out << e.geometry.trusted << '\n';
+            const auto &s = e.structure;
+            out << "structure " << s.available << ' ';
+            appendHexDouble(out, s.overlap);
+            appendHexDouble(out, s.meanSsim);
+            appendHexDouble(out, s.minCoarseSsim);
+            out << s.coarseWindows << ' ' << s.lowCoarseWindows << ' ';
+            appendHexDouble(out, s.minFineSsim);
+            out << s.fineWindows << ' ' << s.lowFineWindows << ' ';
+            appendHexDouble(out, s.changedArea);
+            appendHexDouble(out, s.coarseChangedArea);
+            appendHexDouble(out, s.coarseMeanSsim);
+            appendHexDouble(out, s.coarseMinSsim);
+            out << s.coarseScaleWindows << ' ' << s.skippedCoarseWindows << ' ';
+            appendHexDouble(out, s.luminanceGain);
+            appendHexDouble(out, s.luminanceOffset);
+            out << '\n';
+            out << "steps " << static_cast<int>(e.steps.preparation) << ' ' << static_cast<int>(e.steps.matching) << ' '
+                << static_cast<int>(e.steps.geometry) << ' ' << static_cast<int>(e.steps.alignment) << '\n';
+            out << "decision " << static_cast<int>(d.verdict) << ' ' << static_cast<int>(d.reason) << ' ';
+            appendHexDouble(out, d.score);
+            appendHexDouble(out, d.evidenceWeight);
+            for (const auto *channel : {&d.color, &d.gradient, &d.local, &d.aligned}) {
+                out << channel->available << ' ';
+                appendHexDouble(out, channel->similarity);
+                appendHexDouble(out, channel->reliability);
+                appendHexDouble(out, channel->weight);
+            }
+            out << '\n';
+        }
+    }
+    return out.str();
+}
+
+void printMatcherDiagnostics(const pickpick::similarity::matcherDiagnostics &matcher) {
+    std::printf("匹配后端：请求 %s，实际 %s，版本 %s，着色器 %s，设备 %s，回退原因 %s\n", matcher.requestedBackend.c_str(),
+                matcher.backend.c_str(), matcher.version.c_str(), matcher.shaderSource.c_str(), matcher.device.c_str(),
+                matcher.fallbackReason.empty() ? "无" : matcher.fallbackReason.c_str());
+    std::printf("匹配统计：命令缓冲 %llu，派发 %llu，照片对 %llu（GPU %llu，回退 %llu），处理行 %llu（GPU %llu，验证通过 %llu，CPU 回退 %llu，回退比例 %.6f）\n",
+                static_cast<unsigned long long>(matcher.commandBuffers), static_cast<unsigned long long>(matcher.dispatches),
+                static_cast<unsigned long long>(matcher.pairsProcessed), static_cast<unsigned long long>(matcher.gpuPairs),
+                static_cast<unsigned long long>(matcher.fallbackPairs), static_cast<unsigned long long>(matcher.rowsProcessed),
+                static_cast<unsigned long long>(matcher.gpuRows), static_cast<unsigned long long>(matcher.verifiedRows),
+                static_cast<unsigned long long>(matcher.cpuFallbackRows), matcher.cpuFallbackRatio);
+}
+
 std::string lowercasedExtension(NSString *name) {
     return [name.pathExtension.lowercaseString UTF8String];
 }
@@ -567,21 +679,60 @@ int run(const options &parsed) {
             report.fail(failure);
         } else {
             std::printf("输入 %s：照片 %zu 张，其中 %zu 张没有 EXIF 拍摄时间\n", parsed.inputDirectory.c_str(), photos.size(), undatedCount);
-            analysisRequest request;
-            request.photos = photos;
-            request.config = config;
-            request.source = std::make_shared<linkCheckImageSource>();
-            analysisProgress lastProgress;
-            bool progressSeen = false;
-            request.progress = [&](const analysisProgress &state) {
-                progressSeen = true;
-                lastProgress = state;
+            const neighborMatcherSelection selection = pickpick::bridge::selectNeighborMatcherFromEnvironment();
+            const auto runOnce = [&](const neighborMatcherSelection &matcherSelection, analysisResult &output) -> bool {
+                analysisRequest request;
+                request.photos = photos;
+                request.config = config;
+                request.source = std::make_shared<linkCheckImageSource>();
+                request.matcher = matcherSelection;
+                analysisProgress lastProgress;
+                bool progressSeen = false;
+                request.progress = [&](const analysisProgress &state) {
+                    progressSeen = true;
+                    lastProgress = state;
+                };
+                try {
+                    output = pickpick::similarity::analyze(request);
+                    verifyResult(output, config, photos, lastProgress, progressSeen, report);
+                    return true;
+                } catch (const std::exception &error) {
+                    report.fail(std::string("analyze 抛出异常：") + error.what());
+                    return false;
+                }
             };
-            try {
-                const analysisResult result = pickpick::similarity::analyze(request);
-                verifyResult(result, config, photos, lastProgress, progressSeen, report);
-            } catch (const std::exception &error) {
-                report.fail(std::string("analyze 抛出异常：") + error.what());
+            analysisResult selectedResult;
+            if (runOnce(selection, selectedResult)) {
+                printMatcherDiagnostics(selectedResult.matcher);
+                if (selection.requestedBackend == "metal") {
+                    if (selectedResult.matcher.backend != "metal") {
+                        report.fail("请求 Metal 但实际后端为 " + selectedResult.matcher.backend + "：" +
+                                    selectedResult.matcher.fallbackReason);
+                    } else if (selectedResult.matcher.pairsProcessed > 0 && selectedResult.matcher.commandBuffers == 0) {
+                        report.fail("Metal 后端已处理照片对但未产生命令缓冲");
+                    } else if (selectedResult.matcher.pairsProcessed > 0 && selectedResult.matcher.gpuRows == 0) {
+                        report.fail("Metal 后端已处理照片对但未成功处理任何行");
+                    }
+                }
+                if (parsed.compareCpu) {
+                    neighborMatcherSelection cpuSelection;
+                    cpuSelection.requestedBackend = "cpu";
+                    analysisResult cpuResult;
+                    if (runOnce(cpuSelection, cpuResult)) {
+                        printMatcherDiagnostics(cpuResult.matcher);
+                        const std::string selectedText = serializeAnalysis(selectedResult);
+                        const std::string cpuText = serializeAnalysis(cpuResult);
+                        if (selectedText == cpuText) {
+                            std::printf("CPU 与选定后端逐字段一致（%zu 字节快照）\n", selectedText.size());
+                        } else {
+                            std::size_t offset = 0;
+                            while (offset < selectedText.size() && offset < cpuText.size() && selectedText[offset] == cpuText[offset]) {
+                                ++offset;
+                            }
+                            report.fail("CPU 与选定后端结果不一致，首个差异偏移 " + std::to_string(offset));
+                        }
+                    }
+                }
             }
         }
     }

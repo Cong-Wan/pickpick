@@ -1,4 +1,4 @@
-// version: 1.0
+// version: 1.1
 // author: wilbur
 // decription: 固定线程数的并行循环，用于特征提取与照片对比较
 
@@ -53,8 +53,18 @@ void parallelFor(std::size_t count, unsigned threads, Body&& body) {
     };
     std::vector<std::thread> pool;
     pool.reserve(workers - 1);
-    for (std::size_t worker = 1; worker < workers; ++worker) {
-        pool.emplace_back(run);
+    try {
+        for (std::size_t worker = 1; worker < workers; ++worker) {
+            pool.emplace_back(run);
+        }
+    } catch (...) {
+        next.store(count, std::memory_order_relaxed);
+        for (std::thread& thread : pool) {
+            if (thread.joinable()) {
+                thread.join();
+            }
+        }
+        throw;
     }
     run();
     for (std::thread& thread : pool) {

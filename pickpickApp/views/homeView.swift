@@ -1,6 +1,6 @@
-// version: 1.0
+// version: 1.1
 // author: wilbur
-// decription: 首页的顶栏、拖放区、示例图库和只读提示，以及本组页面共用的原型色值与基础控件
+// decription: 首页的顶栏、拖放区、示例图库和随文件操作能力变化的只读提示，以及本组页面共用的原型色值与基础控件
 
 import ImageIO
 import SwiftUI
@@ -237,14 +237,67 @@ struct galleryBrand: View {
     }
 }
 
+enum galleryFileActionState: Equatable, Sendable {
+    case markingOnly, confirmedTrash, sampleOnly
+}
+
+enum galleryFileOperations {
+    static let trashConfirmationEnabled = true
+}
+
+func galleryFileActionMode(manifest: libraryManifest?, source: groupingSource? = nil,
+                           trashEnabled: Bool = galleryFileOperations.trashConfirmationEnabled) -> galleryFileActionState {
+    if manifest?.isSample == true || source == .sample { return .sampleOnly }
+    return trashEnabled ? .confirmedTrash : .markingOnly
+}
+
+func galleryFileActionNote(_ mode: galleryFileActionState) -> String {
+    switch mode {
+    case .markingOnly: return "当前只记录标记"
+    case .confirmedTrash: return "确认后才移入废纸篓"
+    case .sampleOnly: return "示例照片仅供挑选"
+    }
+}
+
+func gallerySafetyNoteText(_ mode: galleryFileActionState) -> String {
+    switch mode {
+    case .markingOnly: return "本地处理，标记不移动原片"
+    case .confirmedTrash: return "本地处理，标记不移动原片，确认后移入废纸篓"
+    case .sampleOnly: return "示例照片仅供挑选"
+    }
+}
+
+func appVersionText(bundle: Bundle = .main) -> String {
+    let short = (bundle.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String)?
+        .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    guard !short.isEmpty else { return "版本未知" }
+    return "版本 \(short)"
+}
+
+struct appVersionLabel: View {
+    var body: some View {
+        Text(appVersionText())
+            .font(.system(size: 12))
+            .foregroundStyle(galleryTint.mutedText)
+            .monospacedDigit()
+            .fixedSize(horizontal: true, vertical: false)
+            .accessibilityLabel("应用\(appVersionText())")
+    }
+}
+
 struct gallerySafetyNote: View {
+    var mode: galleryFileActionState = .markingOnly
+
     var body: some View {
         HStack(spacing: 7) {
             galleryGlyph("checkmark.shield", size: 15)
-            Text("本地处理，原片不会被修改")
+                .accessibilityHidden(true)
+            Text(gallerySafetyNoteText(mode))
+                .fixedSize(horizontal: false, vertical: true)
         }
         .font(.system(size: 12))
         .foregroundStyle(galleryTint.mutedText)
+        .accessibilityElement(children: .combine)
     }
 }
 
@@ -472,11 +525,18 @@ struct homeView: View {
         .accessibilityLabel("示例图库")
     }
 
+    @MainActor
     private var foot: some View {
-        gallerySafetyNote()
-            .frame(maxWidth: .infinity)
-            .padding(.bottom, 12)
-            .frame(height: footHeight)
+        HStack(spacing: 12) {
+            gallerySafetyNote(mode: galleryFileActionMode(manifest: store.state.manifest, source: store.state.snapshot?.source,
+                                                          trashEnabled: store.state.trashEnabled))
+            Spacer(minLength: 12)
+            appVersionLabel()
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.horizontal, metrics.narrow ? 15 : 28)
+        .padding(.bottom, 12)
+        .frame(height: footHeight)
     }
 
     @MainActor

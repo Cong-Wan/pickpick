@@ -1,4 +1,4 @@
-// version: 1.0
+// version: 1.1
 // author: wilbur
 // decription: 照片对证据、判定与记录的数据契约
 
@@ -125,7 +125,7 @@ struct pairEvidence {
     pairSteps steps;
 };
 
-enum class pairVerdict : std::uint8_t { similar, different, uncertain, unavailable };
+enum class pairVerdict : std::uint8_t { similar, different, uncertain, unavailable, skipped };
 
 enum class pairReason : std::uint8_t {
     identicalSource,
@@ -140,7 +140,8 @@ enum class pairReason : std::uint8_t {
     insufficientOverlapDetail,
     insufficientEvidence,
     sourceUnavailable,
-    computeFailed
+    computeFailed,
+    candidateSkipped
 };
 
 // 参与融合的单个通道

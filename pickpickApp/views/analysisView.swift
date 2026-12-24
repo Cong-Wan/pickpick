@@ -1,7 +1,8 @@
-// version: 1.0
+// version: 1.1
 // author: wilbur
 // decription: 分析等待页的实际阶段与进度、取消入口，以及失败原因、重试、返回和重新导入
 
+import Foundation
 import SwiftUI
 
 struct analysisView: View {
@@ -49,6 +50,7 @@ struct analysisView: View {
         let work = store.state.progress
         let title = work?.title.isEmpty == false ? work?.title ?? "" : "正在分析照片"
         let detail = work?.detail.isEmpty == false ? work?.detail ?? "" : "正在分析照片"
+        let rows = work?.rows ?? []
         return VStack(spacing: 18) {
             VStack(spacing: 0) {
                 galleryGlyph("square.on.square", size: 44, weight: .light)
@@ -63,23 +65,75 @@ struct analysisView: View {
                     .foregroundStyle(theme.secondary)
                     .multilineTextAlignment(.center)
                     .padding(.bottom, 26)
-                galleryBar(fraction: work?.fraction)
-                HStack(spacing: 8) {
-                    Text(detail)
-                    Spacer(minLength: 0)
-                    if let fraction = work?.fraction {
-                        Text("\(Int((fraction * 100).rounded()))%")
+                if rows.isEmpty {
+                    galleryBar(fraction: work?.fraction)
+                    HStack(spacing: 8) {
+                        Text(detail)
+                        Spacer(minLength: 0)
+                        if let fraction = work?.fraction {
+                            Text("\(Int((fraction * 100).rounded()))%")
+                        }
                     }
+                    .font(.system(size: 13))
+                    .foregroundStyle(theme.secondary)
+                    .padding(.top, 10)
+                    .padding(.bottom, 34)
+                    elapsed(work)
+                        .padding(.bottom, 24)
+                } else {
+                    VStack(alignment: .leading, spacing: 14) {
+                        ForEach(Array(rows.enumerated()), id: \.offset) { _, row in
+                            VStack(alignment: .leading, spacing: 6) {
+                                HStack(spacing: 8) {
+                                    Text("\(row.title) \(row.detail)")
+                                        .font(.system(size: 13, weight: .medium))
+                                        .foregroundStyle(theme.text)
+                                    Spacer(minLength: 0)
+                                    if let fraction = row.fraction {
+                                        Text("\(Int((fraction * 100).rounded()))%")
+                                            .font(.system(size: 13))
+                                            .foregroundStyle(theme.secondary)
+                                    }
+                                }
+                                if row.fraction != nil {
+                                    galleryBar(fraction: row.fraction, height: 4)
+                                }
+                            }
+                        }
+                        elapsed(work)
+                    }
+                    .padding(.top, 2)
+                    .padding(.bottom, 28)
                 }
-                .font(.system(size: 13))
-                .foregroundStyle(theme.secondary)
-                .padding(.top, 10)
-                .padding(.bottom, 34)
                 galleryActionButton(store: store, action: .cancel, title: "取消分析")
             }
             .frame(width: columnWidth)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private func elapsed(_ work: workProgress?) -> some View {
+        Group {
+            if let started = work?.startedAtNanoseconds {
+                TimelineView(.periodic(from: .now, by: 1)) { _ in
+                    if let text = elapsedText(started) {
+                        Text("本阶段已用 \(text)")
+                            .font(.system(size: 12))
+                            .foregroundStyle(theme.secondary)
+                    }
+                }
+            }
+        }
+    }
+
+    private func elapsedText(_ started: UInt64) -> String? {
+        let now = importTrace.now()
+        guard now > started else { return nil }
+        let seconds = Double(now - started) / 1_000_000_000
+        guard seconds >= 1 else { return nil }
+        if seconds < 60 { return "\(Int(seconds)) 秒" }
+        let total = Int(seconds)
+        return "\(total / 60) 分 \(String(format: "%02d", total % 60)) 秒"
     }
 
     @MainActor

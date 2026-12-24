@@ -1,4 +1,4 @@
-// version: 1.0
+// version: 1.1
 // author: wilbur
 // decription: 选择打开方式弹窗的图库信息、扫描警告、模式入口与候选复核进度
 
@@ -155,7 +155,7 @@ struct modeView: View {
     private func modeList(_ context: modeContext) -> some View {
         VStack(spacing: 12) {
             modeOption(store: store, action: .chooseMode(context, .preview), symbol: "eye",
-                       title: "预览照片", detail: "浏览文件夹中的照片，可标记喜欢，无法删除")
+                       title: "预览照片", detail: "浏览文件夹中的照片，可标记喜欢，不会移动原片")
             modeOption(store: store, action: .chooseMode(context, .pick), symbol: "checklist",
                        title: "挑选照片", detail: "按拍摄日期分组，逐张挑选或对比相似照片")
         }

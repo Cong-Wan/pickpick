@@ -1,4 +1,4 @@
-// version: 1.0
+// version: 1.1
 // author: wilbur
 // decription: 重复检测的入口接口、进度与取消
 
@@ -15,6 +15,7 @@
 #include "similarityCore/analysisConfig.h"
 #include "similarityCore/dayResult.h"
 #include "similarityCore/imageSource.h"
+#include "similarityCore/nearestNeighbor.h"
 #include "similarityCore/pairRecord.h"
 #include "similarityCore/photoAsset.h"
 
@@ -27,6 +28,9 @@ struct analysisProgress {
     std::size_t photosDone = 0;
     std::size_t pairsTotal = 0;
     std::size_t pairsDone = 0;
+    std::size_t comparedPairsTotal = 0;
+    std::size_t comparedPairsDone = 0;
+    std::size_t skippedPairs = 0;
 };
 
 using progressCallback = std::function<void(const analysisProgress&)>;
@@ -50,6 +54,8 @@ struct analysisRequest {
     std::vector<photoAsset> photos;
     analysisConfig config;
     std::shared_ptr<imageSource> source;
+    // 可为空；为空或不可用时使用 CPU 全量路径，不改变判定与指纹
+    neighborMatcherSelection matcher;
     // 可为空；在线程池的工作线程中调用
     progressCallback progress;
     // 可为空
@@ -63,6 +69,9 @@ struct analysisResult {
     std::string featureFingerprint;
     std::string evidenceFingerprint;
     std::string configFingerprint;
+    std::string retrievalFingerprint;
+    // 执行后端单列诊断，不参与指纹与选片结果
+    matcherDiagnostics matcher;
 };
 
 // 对整批照片按拍摄日分析并分组。

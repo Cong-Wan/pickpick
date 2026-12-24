@@ -1,4 +1,4 @@
-// version: 1.0
+// version: 1.1
 // author: wilbur
 // decription: 进程内唯一的执行位、等待队列与字节额度协调器
 
@@ -15,7 +15,9 @@ struct resourceBudget: Equatable, Sendable {
     var decodeSlots = 2
     var rawDecodeSlots = 1
     var decodeWaitKeys = 32
-    var decodeBytes: UInt64 = 384 << 20
+    // 原图模式下单次全尺寸 RAW 显影的预留量按实测重算为约 1035 MiB，
+    // 1280 MiB 在保留一张完整 JPG 原图并发额度的同时覆盖该峰值。
+    var decodeBytes: UInt64 = 1280 << 20
     var analysisBytes: UInt64 = 1536 << 20
 
     static let initial = resourceBudget()
@@ -162,6 +164,7 @@ final class resourceCoordinator: NSObject, similarityBridgeResources, @unchecked
                                 decodeWaitKeys: max(0, newValue.decodeWaitKeys),
                                 decodeBytes: newValue.decodeBytes,
                                 analysisBytes: newValue.analysisBytes)
+        rejectImpossibleWaitersLocked(effects: &effects)
         drainLocked(effects: &effects)
         lock.unlock()
         flush(effects)
@@ -497,6 +500,14 @@ final class resourceCoordinator: NSObject, similarityBridgeResources, @unchecked
     }
 
     private func enqueueDecodeLocked(_ waiter: leaseWaiter, effects: inout pendingEffects) {
+        guard budget.decodeSlots > 0 else {
+            resolveLocked(waiter, .rejected(resourceFailure("解码执行位已禁用")), effects: &effects)
+            return
+        }
+        if waiter.kind == .rawDecode, budget.rawDecodeSlots <= 0 {
+            resolveLocked(waiter, .rejected(resourceFailure("RAW 显影位已禁用")), effects: &effects)
+            return
+        }
         guard waiter.bytes <= budget.decodeBytes else {
             resolveLocked(waiter, .rejected(resourceFailure("解码申请 \(waiter.bytes) 字节超过在途额度 \(budget.decodeBytes)")),
                           effects: &effects)
@@ -541,6 +552,31 @@ final class resourceCoordinator: NSObject, similarityBridgeResources, @unchecked
         if waiter.kind == .rawDecode { rawRunning += 1 }
         decodeBytes += waiter.bytes
         leases[waiter.id] = leaseRecord(kind: waiter.kind, bytes: waiter.bytes)
+        updateDecodePeaksLocked()
+    }
+
+    private func rejectImpossibleWaitersLocked(effects: inout pendingEffects) {
+        guard !decodeWaiters.isEmpty else { return }
+        var remaining: [leaseWaiter] = []
+        remaining.reserveCapacity(decodeWaiters.count)
+        for waiter in decodeWaiters {
+            let reason: String?
+            if budget.decodeSlots <= 0 {
+                reason = "解码执行位已禁用"
+            } else if waiter.kind == .rawDecode, budget.rawDecodeSlots <= 0 {
+                reason = "RAW 显影位已禁用"
+            } else if waiter.bytes > budget.decodeBytes {
+                reason = "解码申请 \(waiter.bytes) 字节超过在途额度 \(budget.decodeBytes)"
+            } else {
+                reason = nil
+            }
+            if let reason {
+                resolveLocked(waiter, .rejected(resourceFailure(reason)), effects: &effects)
+            } else {
+                remaining.append(waiter)
+            }
+        }
+        decodeWaiters = remaining
         updateDecodePeaksLocked()
     }
 
