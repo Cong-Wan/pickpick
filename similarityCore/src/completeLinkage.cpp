@@ -1,6 +1,6 @@
-// version: 1.0
+// version: 1.3
 // author: wilbur
-// decription: 完全链接层次聚类，只合并跨簇照片对全部合格的簇
+// decription: 完全链接层次聚类，支持完整记录与稀疏已比较记录，未比较对按不可合并边处理
 
 #include "completeLinkage.h"
 
@@ -14,37 +14,52 @@
 namespace pickpick::similarity {
 namespace {
 
+std::size_t totalPairCount(std::size_t photoCount, const char* message) {
+    if (photoCount < 2) {
+        return 0;
+    }
+    if (photoCount > std::numeric_limits<std::size_t>::max() / (photoCount - 1)) {
+        throw std::invalid_argument(message);
+    }
+    return photoCount * (photoCount - 1) / 2;
+}
+
 bool pairCountMatches(std::size_t photoCount, std::size_t pairCount) {
     if (photoCount < 2) {
         return pairCount == 0;
     }
-    // photoCount 极大时 n * (n - 1) 会溢出，此时照片对数量不可能匹配
     if (photoCount > std::numeric_limits<std::size_t>::max() / (photoCount - 1)) {
         return false;
     }
     return photoCount * (photoCount - 1) / 2 == pairCount;
 }
 
-}  // namespace
+struct linkageGraph {
+    std::vector<double> score;
+    std::vector<char> linkable;
+};
 
-std::vector<cluster> clusterByCompleteLinkage(const std::vector<pairRecord>& pairs, std::size_t photoCount) {
-    if (!pairCountMatches(photoCount, pairs.size())) {
-        throw std::invalid_argument("照片对数量与照片数不匹配: photoCount=" + std::to_string(photoCount) +
-                                    ", pairs=" + std::to_string(pairs.size()));
-    }
-
-    // 簇以其最小成员下标为编号，簇对只使用 first < second 的那一半格子
-    std::vector<double> linkScore(photoCount * photoCount, 0.0);
-    std::vector<char> linkable(photoCount * photoCount, 0);
-    for (std::size_t first = 0; first < photoCount; ++first) {
-        for (std::size_t second = first + 1; second < photoCount; ++second) {
-            const pairDecision& decision = pairs[pairIndex(first, second, photoCount)].decision;
-            const std::size_t cell = first * photoCount + second;
-            linkScore[cell] = decision.score;
-            linkable[cell] = decision.verdict == pairVerdict::similar ? 1 : 0;
+std::pair<std::size_t, std::size_t> indicesOfSlot(std::size_t slot, std::size_t photoCount) {
+    const auto rowStart = [photoCount](std::size_t row) {
+        return row * photoCount - row * (row + 1) / 2;
+    };
+    std::size_t low = 0;
+    std::size_t high = photoCount - 1;
+    while (low + 1 < high) {
+        const std::size_t mid = low + (high - low) / 2;
+        if (rowStart(mid) <= slot) {
+            low = mid;
+        } else {
+            high = mid;
         }
     }
+    const std::size_t second = low + 1 + (slot - rowStart(low));
+    return {low, second};
+}
 
+std::vector<cluster> clusterFromGraph(linkageGraph graph, std::size_t photoCount) {
+    std::vector<double>& linkScore = graph.score;
+    std::vector<char>& linkable = graph.linkable;
     const auto cellOf = [photoCount](std::size_t left, std::size_t right) {
         return left < right ? left * photoCount + right : right * photoCount + left;
     };
@@ -111,6 +126,58 @@ std::vector<cluster> clusterByCompleteLinkage(const std::vector<pairRecord>& pai
         clusters.push_back(std::move(result));
     }
     return clusters;
+}
+
+}  // namespace
+
+std::vector<cluster> clusterByCompleteLinkage(const std::vector<pairRecord>& pairs, std::size_t photoCount) {
+    if (!pairCountMatches(photoCount, pairs.size())) {
+        throw std::invalid_argument("照片对数量与照片数不匹配: photoCount=" + std::to_string(photoCount) +
+                                    ", pairs=" + std::to_string(pairs.size()));
+    }
+    linkageGraph graph;
+    graph.score.assign(photoCount * photoCount, 0.0);
+    graph.linkable.assign(photoCount * photoCount, 0);
+    for (std::size_t first = 0; first < photoCount; ++first) {
+        for (std::size_t second = first + 1; second < photoCount; ++second) {
+            const pairDecision& decision = pairs[pairIndex(first, second, photoCount)].decision;
+            const std::size_t cell = first * photoCount + second;
+            graph.score[cell] = decision.score;
+            graph.linkable[cell] = decision.verdict == pairVerdict::similar ? 1 : 0;
+        }
+    }
+    return clusterFromGraph(std::move(graph), photoCount);
+}
+
+std::vector<cluster> clusterByCompleteLinkageSparse(const std::vector<pairRecord>& pairs, const std::vector<std::size_t>& pairSlots,
+                                                    std::size_t photoCount) {
+    if (pairSlots.size() != pairs.size()) {
+        throw std::invalid_argument("稀疏照片对记录与下标表长度不一致: pairs=" + std::to_string(pairs.size()) +
+                                    ", slots=" + std::to_string(pairSlots.size()));
+    }
+    const std::size_t total = totalPairCount(photoCount, "照片数导致照片对数量溢出");
+    std::size_t previous = 0;
+    bool hasPrevious = false;
+    linkageGraph graph;
+    graph.score.assign(photoCount * photoCount, 0.0);
+    graph.linkable.assign(photoCount * photoCount, 0);
+    for (std::size_t index = 0; index < pairs.size(); ++index) {
+        const std::size_t slot = pairSlots[index];
+        if (slot >= total) {
+            throw std::invalid_argument("稀疏照片对下标越界: slot=" + std::to_string(slot));
+        }
+        if (hasPrevious && slot <= previous) {
+            throw std::invalid_argument("稀疏照片对下标未严格递增: slot=" + std::to_string(slot));
+        }
+        hasPrevious = true;
+        previous = slot;
+        const auto [first, second] = indicesOfSlot(slot, photoCount);
+        const pairDecision& decision = pairs[index].decision;
+        const std::size_t cell = first * photoCount + second;
+        graph.score[cell] = decision.score;
+        graph.linkable[cell] = decision.verdict == pairVerdict::similar ? 1 : 0;
+    }
+    return clusterFromGraph(std::move(graph), photoCount);
 }
 
 }  // namespace pickpick::similarity

@@ -1,4 +1,4 @@
-// version: 1.1
+// version: 1.2
 // author: wilbur
 // decription: 按拍摄日串联特征提取、照片对比较、判定、聚类与分组
 
@@ -84,9 +84,9 @@ analysisResult analyze(const analysisRequest& request) {
                 clusters[index].members.push_back(index);
             }
         } else {
-            clusters = clusterByCompleteLinkage(analysis.pairs, batch.photos.size());
+            clusters = clusterByCompleteLinkageSparse(analysis.pairs, analysis.pairSlots, batch.photos.size());
         }
-        dayResult assembled = assembleDay(batch, clusters, analysis.pairs, analysis.summaries, analysis.failures);
+        dayResult assembled = assembleDaySparse(batch, clusters, analysis.pairs, analysis.pairSlots, analysis.summaries, analysis.failures);
         assembled.retrieval = analysis.retrieval;
         result.days.push_back(std::move(assembled));
         progress.daysDone += 1;
@@ -108,19 +108,15 @@ std::vector<dayResult> rescore(const std::vector<photoAsset>& photos, const std:
         }
     }
 
-    std::vector<std::vector<pairRecord>> dayRecords(batches.size());
-    for (std::size_t dayIndex = 0; dayIndex < batches.size(); ++dayIndex) {
-        const std::size_t count = batches[dayIndex].photos.size();
-        dayRecords[dayIndex].resize(batches[dayIndex].dayKey.empty() ? 0 : pairCount(count));
-        for (pairRecord& record : dayRecords[dayIndex]) {
-            record.evidence.available = false;
-            record.evidence.failureReason = "缺少照片对记录";
-            record.evidence.steps.preparation = stepState::failed;
-            record.decision = decidePair(record.evidence, config);
-        }
-    }
-
-    for (const pairRecord& record : records) {
+    struct pendingRecord {
+        std::size_t slot = 0;
+        std::size_t order = 0;
+        pairRecord record;
+    };
+    std::vector<std::vector<pendingRecord>> dayRecords(batches.size());
+    std::size_t order = 0;
+    for (const pairRecord& input : records) {
+        pairRecord record = input;
         const auto first = location.find(record.first);
         const auto second = location.find(record.second);
         if (first == location.end() || second == location.end() || first->second.first != second->second.first) {
@@ -136,20 +132,40 @@ std::vector<dayResult> rescore(const std::vector<photoAsset>& photos, const std:
         if (low == high) {
             continue;
         }
-        pairRecord& target = dayRecords[dayIndex][pairIndex(low, high, count)];
-        target = record;
-        if (target.first > target.second) {
-            std::swap(target.first, target.second);
+        if (record.first > record.second) {
+            std::swap(record.first, record.second);
         }
-        if (target.decision.verdict != pairVerdict::skipped) {
-            target.decision = decidePair(target.evidence, config);
+        if (record.decision.verdict == pairVerdict::skipped) {
+            continue;
         }
+        record.decision = decidePair(record.evidence, config);
+        dayRecords[dayIndex].push_back(pendingRecord{pairIndex(low, high, count), order++, std::move(record)});
     }
 
+    const char* modeName = config.retrieval.mode == retrievalMode::hybrid
+                               ? "hybrid"
+                               : (config.retrieval.mode == retrievalMode::timeLayout ? "timeLayout" : "full");
     std::vector<dayResult> results;
     results.reserve(batches.size());
     for (std::size_t dayIndex = 0; dayIndex < batches.size(); ++dayIndex) {
         const dayBatch& batch = batches[dayIndex];
+        std::vector<pairRecord> dayPairs;
+        std::vector<std::size_t> daySlots;
+        std::vector<pendingRecord>& pending = dayRecords[dayIndex];
+        std::sort(pending.begin(), pending.end(), [](const pendingRecord& left, const pendingRecord& right) {
+            if (left.slot != right.slot) {
+                return left.slot < right.slot;
+            }
+            return left.order < right.order;
+        });
+        for (std::size_t index = 0; index < pending.size(); ++index) {
+            const bool replaced = index + 1 < pending.size() && pending[index + 1].slot == pending[index].slot;
+            if (replaced) {
+                continue;
+            }
+            daySlots.push_back(pending[index].slot);
+            dayPairs.push_back(std::move(pending[index].record));
+        }
         std::vector<cluster> clusters;
         if (batch.dayKey.empty()) {
             clusters.resize(batch.photos.size());
@@ -157,9 +173,15 @@ std::vector<dayResult> rescore(const std::vector<photoAsset>& photos, const std:
                 clusters[index].members.push_back(index);
             }
         } else {
-            clusters = clusterByCompleteLinkage(dayRecords[dayIndex], batch.photos.size());
+            clusters = clusterByCompleteLinkageSparse(dayPairs, daySlots, batch.photos.size());
         }
-        results.push_back(assembleDay(batch, clusters, dayRecords[dayIndex], {}, {}));
+        dayResult assembled = assembleDaySparse(batch, clusters, dayPairs, daySlots, {}, {});
+        const std::size_t total = batch.dayKey.empty() ? 0 : pairCount(batch.photos.size());
+        assembled.retrieval.mode = modeName;
+        assembled.retrieval.totalPairs = total;
+        assembled.retrieval.comparedPairs = dayPairs.size();
+        assembled.retrieval.skippedPairs = total - dayPairs.size();
+        results.push_back(std::move(assembled));
     }
     return results;
 }

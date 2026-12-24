@@ -1,4 +1,4 @@
-// version: 1.0
+// version: 1.1
 // author: wilbur
 // decription: 分组请求与分组快照的发布前校验
 
@@ -375,6 +375,10 @@ enum groupingValidator {
         let comparablePairs = analyzedCount >= 2 ? analyzedCount * (analyzedCount - 1) / 2 : 0
         guard pairs.totalPairs == totalPairs else {
             throw failure("日期 \(label) 的照片对总数与照片数不符：汇总 \(pairs.totalPairs)，应为 \(totalPairs)")
+        }
+        guard let comparedPairs = pairs.comparedPairs, let skippedPairs = pairs.skippedPairs,
+              comparedPairs + skippedPairs == totalPairs else {
+            throw failure("日期 \(label) 的照片对已比较与跳过计数不自洽")
         }
         guard pairs.computeFailedCount == 0 else {
             throw failure("日期 \(label) 存在 \(pairs.computeFailedCount) 对计算失败")

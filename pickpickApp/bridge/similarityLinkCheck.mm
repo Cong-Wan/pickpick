@@ -1,4 +1,4 @@
-// version: 1.1
+// version: 1.2
 // author: wilbur
 // decription: 桥接链接检查程序，核对核心版本与配置指纹，并在真实照片上执行一次 analyze
 
@@ -583,13 +583,24 @@ void verifyResult(const analysisResult &result, const analysisConfig &config, co
         const std::size_t dayPhotos = day.photos.size();
         totalPhotos += dayPhotos;
         if (day.dayKey.empty()) {
-            if (!day.pairs.empty()) {
+            if (!day.pairs.empty() || !day.pairSlots.empty()) {
                 report.fail("未知日期 " + std::to_string(dayPhotos) + " 张不应有照片对");
             }
         } else {
             const std::size_t expectedPairs = dayPhotos * (dayPhotos > 0 ? dayPhotos - 1 : 0) / 2;
-            if (day.pairs.size() != expectedPairs) {
-                report.fail("日期 " + day.dayKey + " 的照片对数 " + std::to_string(day.pairs.size()) + " 不等于 " + std::to_string(expectedPairs));
+            if (day.retrieval.totalPairs != expectedPairs) {
+                report.fail("日期 " + day.dayKey + " 的检索总对数 " + std::to_string(day.retrieval.totalPairs) +
+                            " 不等于 " + std::to_string(expectedPairs));
+            }
+            if (day.pairSlots.size() != day.pairs.size() || day.retrieval.comparedPairs != day.pairs.size()) {
+                report.fail("日期 " + day.dayKey + " 的稀疏记录、下标表与已比较对数不一致");
+            }
+            if (day.retrieval.comparedPairs + day.retrieval.skippedPairs != expectedPairs) {
+                report.fail("日期 " + day.dayKey + " 的已比较与跳过对数之和不等于总对数");
+            }
+            if (day.retrieval.mode == "full" && day.pairs.size() != expectedPairs) {
+                report.fail("日期 " + day.dayKey + " 的 full 模式照片对数 " + std::to_string(day.pairs.size()) +
+                            " 不等于 " + std::to_string(expectedPairs));
             }
         }
         for (const auto &summary : day.photos) {
@@ -606,8 +617,8 @@ void verifyResult(const analysisResult &result, const analysisConfig &config, co
         for (const auto &member : day.normalMembers) {
             ++memberSeen[member];
         }
-        std::printf("日期 %s：照片 %zu，照片对 %zu，相似组 %zu，失败 %zu，回退 %zu\n", day.dayKey.c_str(), dayPhotos,
-                    day.pairs.size(), day.similarGroups.size(), day.failures.size(), day.timeFallbackCount);
+        std::printf("日期 %s：照片 %zu，已比较对数 %zu/%zu，相似组 %zu，失败 %zu，回退 %zu\n", day.dayKey.c_str(), dayPhotos,
+                    day.pairs.size(), day.retrieval.totalPairs, day.similarGroups.size(), day.failures.size(), day.timeFallbackCount);
     }
     if (totalPhotos != photos.size()) {
         report.fail("结果照片数 " + std::to_string(totalPhotos) + " 与提交照片数 " + std::to_string(photos.size()) + " 不一致");

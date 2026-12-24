@@ -34,12 +34,16 @@ add_library(similarityCore STATIC
     src/retrievalSignature.cpp
     src/similarityAnalyzer.cpp
     src/structureOps.cpp
+    src/vladIndex.cpp
 )
 target_include_directories(similarityCore
     PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include"
     PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src"
 )
 target_link_libraries(similarityCore PUBLIC ${OpenCV_LIBS})
+if(APPLE)
+    target_link_libraries(similarityCore PUBLIC "-framework Accelerate")
+endif()
 target_compile_options(similarityCore PRIVATE -Wall -Wextra)
 
 # 分区、聚类与分组的集成检查

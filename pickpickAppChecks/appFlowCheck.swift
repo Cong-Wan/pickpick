@@ -1,4 +1,4 @@
-// version: 1.1
+// version: 1.2
 // author: wilbur
 // decription: 独立集成检查程序入口：按 E01–E12 与 S01–S10 用生产模块、真实应用资源与真实文件执行可复现检查
 
@@ -384,6 +384,8 @@ struct nativePairDiagnostic: Codable, Sendable {
 
 struct nativePairSummary: Codable, Sendable {
     let totalPairs: UInt64
+    let comparedPairs: UInt64?
+    let skippedPairs: UInt64?
     let sourceUnavailableCount: UInt64
     let computeFailedCount: UInt64
     let diagnostics: [nativePairDiagnostic]
@@ -401,6 +403,8 @@ struct nativeRetrieval: Codable, Sendable {
     let layoutPairs: UInt64
     let vladPairs: UInt64
     let pHashPairs: UInt64
+    let indexMode: String?
+    let indexVersion: String?
     let fallbackReason: String
 }
 

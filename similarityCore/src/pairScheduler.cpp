@@ -1,4 +1,4 @@
-// version: 1.1
+// version: 1.2
 // author: wilbur
 // decription: 照片对矩阵的分块调度、特征缓存与并行比较
 
@@ -353,28 +353,12 @@ dayAnalysis analyzeDayPairs(const dayBatch& batch, imageSource& source, const an
     analysis.retrieval.mode = "full";
     analysis.retrieval.totalPairs = analysis.pairs.size();
     analysis.retrieval.comparedPairs = analysis.pairs.size();
+    analysis.pairSlots.resize(analysis.pairs.size());
+    for (std::size_t index = 0; index < analysis.pairSlots.size(); ++index) {
+        analysis.pairSlots[index] = index;
+    }
     return analysis;
 }
-
-namespace {
-
-pairRecord skippedPairRecord(const photoAsset& left, const photoAsset& right, const std::string& fingerprint, std::size_t photoCount,
-                             std::size_t firstIndex, std::size_t secondIndex) {
-    (void)photoCount;
-    (void)firstIndex;
-    (void)secondIndex;
-    pairRecord record;
-    const photoAsset& first = right.id < left.id ? right : left;
-    const photoAsset& second = right.id < left.id ? left : right;
-    record.first = first.id;
-    record.second = second.id;
-    record.evidenceFingerprint = fingerprint;
-    record.decision.verdict = pairVerdict::skipped;
-    record.decision.reason = pairReason::candidateSkipped;
-    return record;
-}
-
-}  // namespace
 
 dayAnalysis analyzeDayPairsCandidate(const dayBatch& batch, imageSource& source, const analysisConfig& config,
                                      matcherRunState* matcherRuntime, const cancelToken* cancel,
@@ -383,7 +367,6 @@ dayAnalysis analyzeDayPairsCandidate(const dayBatch& batch, imageSource& source,
     const std::size_t totalPairs = count * (count - 1) / 2;
     dayAnalysis analysis;
     analysis.summaries.resize(count);
-    analysis.pairs.resize(totalPairs);
     const std::string fingerprint = evidenceFingerprint(config);
     const retrievalConfig& retrieval = config.retrieval;
     analysis.retrieval.mode = retrieval.mode == retrievalMode::hybrid ? "hybrid" : "timeLayout";
@@ -393,25 +376,67 @@ dayAnalysis analyzeDayPairsCandidate(const dayBatch& batch, imageSource& source,
     const unsigned pairThreads = resolveThreads(config.execution.pairThreads);
     const std::size_t progressStep = 64;
 
-    for (std::size_t left = 0; left < count; ++left) {
-        for (std::size_t right = left + 1; right < count; ++right) {
-            analysis.pairs[pairIndex(left, right, count)] =
-                skippedPairRecord(batch.photos[left], batch.photos[right], fingerprint, count, left, right);
-        }
+    const bool layoutActive = retrieval.layoutTopK > 0 || (retrieval.layoutMinColor < 1.0 && retrieval.layoutMinGradient < 1.0);
+    const std::size_t cacheBudget =
+        layoutActive ? config.execution.memoryBudgetBytes : std::max<std::size_t>(1, config.execution.memoryBudgetBytes / 2);
+    std::vector<std::shared_ptr<const photoFeatures>> pinnedFeatures;
+    if (layoutActive) {
+        pinnedFeatures.resize(count);
     }
-
-    std::vector<std::shared_ptr<const photoFeatures>> features(count);
+    featureStore featureCache(cacheBudget);
+    std::mutex featureMutex;
     std::vector<std::string> errors(count);
     std::vector<retrievalSignature> signatures(count);
     std::vector<char> failed(count, 0);
     std::vector<const photoFeatures*> featurePointers(count, nullptr);
     std::vector<char> compared(totalPairs, 0);
     std::vector<std::pair<std::size_t, std::size_t>> comparedPairs;
+    std::vector<pairRecord> comparedRecords;
+    std::vector<std::size_t> comparedSlots;
     std::size_t countedPairs = 0;
 
-    auto compareList = [&](const std::vector<std::pair<std::size_t, std::size_t>>& list, bool fullProgress) {
+    struct fetchedFeature {
+        std::shared_ptr<const photoFeatures> features;
+        std::string error;
+    };
+    auto fetchFeature = [&](std::size_t index) -> fetchedFeature {
+        if (layoutActive) {
+            if (failed[index] != 0) {
+                return {nullptr, errors[index]};
+            }
+            return {pinnedFeatures[index], {}};
+        }
+        {
+            std::lock_guard<std::mutex> lock(featureMutex);
+            if (failed[index] != 0) {
+                return {nullptr, errors[index]};
+            }
+            if (auto found = featureCache.find(batch.photos[index].id)) {
+                return {found, {}};
+            }
+        }
+        extractedFeatures again = extractOne(batch.photos[index], source, config);
+        if (again.ok) {
+            std::lock_guard<std::mutex> lock(featureMutex);
+            featureCache.insert(batch.photos[index].id, again.features);
+            return {again.features, {}};
+        }
+        std::lock_guard<std::mutex> lock(featureMutex);
+        if (failed[index] == 0) {
+            failed[index] = 1;
+            errors[index] = again.error;
+            analysis.failures.push_back(failedPhoto{batch.photos[index].id, again.error});
+        }
+        return {nullptr, errors[index]};
+    };
+
+    auto compareList = [&](const std::vector<std::pair<std::size_t, std::size_t>>& list, bool fullProgress)
+        -> std::pair<std::size_t, std::size_t> {
         std::vector<std::pair<std::size_t, std::size_t>> todo;
+        std::vector<std::size_t> targetIndices;
         todo.reserve(list.size());
+        targetIndices.reserve(list.size());
+        const std::size_t firstRecord = comparedRecords.size();
         for (const auto& [left, right] : list) {
             const std::size_t slot = pairIndex(left, right, count);
             if (compared[slot] != 0) {
@@ -419,18 +444,22 @@ dayAnalysis analyzeDayPairsCandidate(const dayBatch& batch, imageSource& source,
             }
             compared[slot] = 1;
             comparedPairs.emplace_back(left, right);
+            comparedSlots.push_back(slot);
+            targetIndices.push_back(comparedRecords.size());
+            comparedRecords.emplace_back();
             todo.emplace_back(left, right);
         }
         if (todo.empty()) {
-            return;
+            return {firstRecord, 0};
         }
         std::atomic<std::size_t> finished{0};
         parallelFor(todo.size(), pairThreads, [&](std::size_t slot) {
             checkCancelled(cancel);
             const auto [left, right] = todo[slot];
-            const std::size_t pairSlot = pairIndex(left, right, count);
-            fillPairRecord(analysis.pairs[pairSlot], batch.photos[left], batch.photos[right], features[left].get(), features[right].get(),
-                           errors[left], errors[right], config, fingerprint, matcherRuntime);
+            const fetchedFeature leftFeature = fetchFeature(left);
+            const fetchedFeature rightFeature = fetchFeature(right);
+            fillPairRecord(comparedRecords[targetIndices[slot]], batch.photos[left], batch.photos[right], leftFeature.features.get(),
+                           rightFeature.features.get(), leftFeature.error, rightFeature.error, config, fingerprint, matcherRuntime);
             const std::size_t done = finished.fetch_add(1, std::memory_order_relaxed) + 1;
             if (!fullProgress && done % progressStep == 0) {
                 reporter.addComparedPairs(progressStep);
@@ -443,6 +472,7 @@ dayAnalysis analyzeDayPairsCandidate(const dayBatch& batch, imageSource& source,
             }
         }
         countedPairs += todo.size();
+        return {firstRecord, todo.size()};
     };
 
     const std::size_t windowSize = std::max<std::size_t>(1, static_cast<std::size_t>(std::max(1, retrieval.featureWindow)));
@@ -471,18 +501,23 @@ dayAnalysis analyzeDayPairsCandidate(const dayBatch& batch, imageSource& source,
                 failed[index] = 1;
                 analysis.failures.push_back(failedPhoto{batch.photos[index].id, errors[index]});
             } else {
-                features[index] = windowExtracted[slot].features;
+                if (layoutActive) {
+                    pinnedFeatures[index] = windowExtracted[slot].features;
+                    featurePointers[index] = pinnedFeatures[index].get();
+                } else {
+                    featureCache.insert(batch.photos[index].id, windowExtracted[slot].features);
+                }
                 signatures[index] = std::move(windowSignatures[slot]);
-                featurePointers[index] = features[index].get();
             }
         }
     };
-    const std::size_t firstWindowEnd = std::min(count, windowSize);
+    const std::size_t firstWindowSize = std::max<std::size_t>(1, windowSize / 2);
+    const std::size_t firstWindowEnd = std::min(count, firstWindowSize);
     extractRange(0, firstWindowEnd);
     {
         std::vector<std::pair<std::size_t, std::size_t>> earlyTimePairs;
         for (std::size_t right = 0; right < firstWindowEnd; ++right) {
-            if (failed[right] != 0 || featurePointers[right] == nullptr) {
+            if (failed[right] != 0) {
                 continue;
             }
             for (int step = 1; step <= retrieval.timeNeighborsPerSide; ++step) {
@@ -490,7 +525,7 @@ dayAnalysis analyzeDayPairsCandidate(const dayBatch& batch, imageSource& source,
                     break;
                 }
                 const std::size_t left = right - static_cast<std::size_t>(step);
-                if (failed[left] != 0 || featurePointers[left] == nullptr) {
+                if (failed[left] != 0) {
                     continue;
                 }
                 if (!isTimeNeighborPair(batch, left, right, config)) {
@@ -503,11 +538,13 @@ dayAnalysis analyzeDayPairsCandidate(const dayBatch& batch, imageSource& source,
         }
         compareList(earlyTimePairs, false);
     }
-    extractRange(firstWindowEnd, count);
+    for (std::size_t windowStart = firstWindowEnd; windowStart < count; windowStart += windowSize) {
+        extractRange(windowStart, std::min(count, windowStart + windowSize));
+    }
 
     std::vector<const retrievalSignature*> signaturePointers(count, nullptr);
     for (std::size_t index = 0; index < count; ++index) {
-        if (featurePointers[index] != nullptr) {
+        if (failed[index] == 0 && analysis.summaries[index].analyzed) {
             signaturePointers[index] = &signatures[index];
         }
     }
@@ -518,6 +555,8 @@ dayAnalysis analyzeDayPairsCandidate(const dayBatch& batch, imageSource& source,
     analysis.retrieval.layoutPairs = plan.layoutPairs;
     analysis.retrieval.vladPairs = plan.vladPairs;
     analysis.retrieval.pHashPairs = plan.pHashPairs;
+    analysis.retrieval.indexMode = plan.indexMode;
+    analysis.retrieval.indexVersion = plan.indexVersion;
 
     auto finishFull = [&](const std::string& reason) {
         std::vector<std::pair<std::size_t, std::size_t>> allPairs;
@@ -527,13 +566,20 @@ dayAnalysis analyzeDayPairsCandidate(const dayBatch& batch, imageSource& source,
                 allPairs.emplace_back(left, right);
             }
         }
+        std::vector<pairRecord> full(totalPairs);
         parallelFor(allPairs.size(), pairThreads, [&](std::size_t slot) {
             checkCancelled(cancel);
             const auto [left, right] = allPairs[slot];
-            const std::size_t pairSlot = pairIndex(left, right, count);
-            fillPairRecord(analysis.pairs[pairSlot], batch.photos[left], batch.photos[right], features[left].get(), features[right].get(),
-                           errors[left], errors[right], config, fingerprint, matcherRuntime);
+            const fetchedFeature leftFeature = fetchFeature(left);
+            const fetchedFeature rightFeature = fetchFeature(right);
+            fillPairRecord(full[pairIndex(left, right, count)], batch.photos[left], batch.photos[right], leftFeature.features.get(),
+                           rightFeature.features.get(), leftFeature.error, rightFeature.error, config, fingerprint, matcherRuntime);
         });
+        analysis.pairs = std::move(full);
+        analysis.pairSlots.resize(totalPairs);
+        for (std::size_t index = 0; index < totalPairs; ++index) {
+            analysis.pairSlots[index] = index;
+        }
         if (countedPairs < totalPairs) {
             reporter.addPairs(totalPairs - countedPairs);
         }
@@ -561,7 +607,7 @@ dayAnalysis analyzeDayPairsCandidate(const dayBatch& batch, imageSource& source,
     compareList(plan.pairs, false);
 
     completionOutcome completion =
-        buildComponentCompletion(count, analysis.pairs, compared, failed, comparedPairs, totalPairs, config);
+        buildComponentCompletion(count, comparedRecords, comparedPairs, compared, failed, totalPairs, config);
     if (completion.budgetExceeded) {
         finishFull("componentCompletionBudgetExceeded");
         return analysis;
@@ -572,15 +618,20 @@ dayAnalysis analyzeDayPairsCandidate(const dayBatch& batch, imageSource& source,
         analysis.retrieval.componentCompletionPairs = completion.added;
     }
 
+    std::vector<PhotoId> orderedIds;
+    orderedIds.reserve(count);
+    for (const photoAsset& photo : batch.photos) {
+        orderedIds.push_back(photo.id);
+    }
     const std::vector<std::pair<std::size_t, std::size_t>> audit =
-        selectAuditPairs(count, analysis.pairs, compared, config);
+        selectAuditPairs(count, orderedIds, compared, config);
     bool auditHit = false;
     if (!audit.empty()) {
         reporter.setComparedTotal(comparedPairs.size() + audit.size());
-        compareList(audit, false);
+        const auto [auditRecordStart, auditAdded] = compareList(audit, false);
         analysis.retrieval.auditPairs = audit.size();
-        for (const auto& [left, right] : audit) {
-            if (analysis.pairs[pairIndex(left, right, count)].decision.verdict == pairVerdict::similar) {
+        for (std::size_t index = 0; index < auditAdded; ++index) {
+            if (comparedRecords[auditRecordStart + index].decision.verdict == pairVerdict::similar) {
                 auditHit = true;
                 break;
             }
@@ -596,12 +647,27 @@ dayAnalysis analyzeDayPairsCandidate(const dayBatch& batch, imageSource& source,
         return analysis;
     }
 
-    const std::size_t skipped = totalPairs - comparedPairs.size();
+    const std::size_t comparedCount = comparedPairs.size();
+    const std::size_t skipped = totalPairs - comparedCount;
+    std::vector<std::size_t> order(comparedCount);
+    for (std::size_t index = 0; index < comparedCount; ++index) {
+        order[index] = index;
+    }
+    std::sort(order.begin(), order.end(), [&](std::size_t left, std::size_t right) {
+        return comparedSlots[left] < comparedSlots[right];
+    });
+    analysis.pairs.resize(comparedCount);
+    analysis.pairSlots.resize(comparedCount);
+    for (std::size_t position = 0; position < comparedCount; ++position) {
+        const std::size_t sourceIndex = order[position];
+        analysis.pairs[position] = std::move(comparedRecords[sourceIndex]);
+        analysis.pairSlots[position] = comparedSlots[sourceIndex];
+    }
     if (skipped > 0) {
         reporter.addPairs(skipped);
     }
-    reporter.completeCompared(comparedPairs.size(), skipped);
-    analysis.retrieval.comparedPairs = comparedPairs.size();
+    reporter.completeCompared(comparedCount, skipped);
+    analysis.retrieval.comparedPairs = comparedCount;
     analysis.retrieval.skippedPairs = skipped;
     return analysis;
 }

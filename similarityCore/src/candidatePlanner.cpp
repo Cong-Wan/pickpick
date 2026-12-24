@@ -1,4 +1,4 @@
-// version: 1.0
+// version: 1.1
 // author: wilbur
 // decription: 非学习多通道候选生成与连通分量补比的确定性实现
 
@@ -15,10 +15,15 @@
 #include <unordered_map>
 #include <vector>
 
+#if defined(__APPLE__)
+#include <Accelerate/Accelerate.h>
+#endif
+
 #include "completeLinkage.h"
 #include "parallelFor.h"
 #include "retrievalCodebook.h"
 #include "similarityCore/stableHash.h"
+#include "vladIndex.h"
 
 namespace pickpick::similarity {
 namespace {
@@ -278,38 +283,25 @@ candidatePlan buildCandidatePlan(const dayBatch& batch, const std::vector<const 
             }
         }
         const std::size_t activeCount = active.size();
-        std::vector<std::vector<std::uint32_t>> top(activeCount);
         if (activeCount >= 2) {
             const std::size_t dims = kVladDims;
-            for (std::size_t row = 0; row < activeCount; ++row) {
-                const std::vector<float>& query = signatures[active[row]]->vlad;
-                std::vector<std::pair<double, std::size_t>> scores;
-                scores.reserve(activeCount - 1);
-                for (std::size_t column = 0; column < activeCount; ++column) {
-                    if (column == row) {
+            std::vector<float> matrix(activeCount * dims);
+            for (std::size_t index = 0; index < activeCount; ++index) {
+                const std::vector<float>& source = signatures[active[index]]->vlad;
+                const std::size_t copied = std::min(source.size(), dims);
+                std::copy(source.begin(), source.begin() + static_cast<std::ptrdiff_t>(copied),
+                          matrix.begin() + static_cast<std::ptrdiff_t>(index * dims));
+            }
+            const vladNeighborSelection selection =
+                searchVladNeighbors(matrix.data(), activeCount, dims, retrieval.vladTopK, retrieval.indexExactPhotos);
+            plan.indexMode = selection.indexMode;
+            plan.indexVersion = selection.indexVersion;
+            const auto& top = selection.neighbors;
+            for (std::size_t row = 0; row < activeCount && row < top.size(); ++row) {
+                for (std::uint32_t column : top[row]) {
+                    if (column >= activeCount) {
                         continue;
                     }
-                    const std::vector<float>& other = signatures[active[column]]->vlad;
-                    double dot = 0.0;
-                    for (std::size_t dim = 0; dim < dims; ++dim) {
-                        dot += static_cast<double>(query[dim]) * other[dim];
-                    }
-                    scores.emplace_back(dot, column);
-                }
-                std::sort(scores.begin(), scores.end(), [](const auto& a, const auto& b) {
-                    if (a.first != b.first) {
-                        return a.first > b.first;
-                    }
-                    return a.second < b.second;
-                });
-                const std::size_t limit = std::min(scores.size(), static_cast<std::size_t>(retrieval.vladTopK));
-                top[row].reserve(limit);
-                for (std::size_t index = 0; index < limit; ++index) {
-                    top[row].push_back(static_cast<std::uint32_t>(scores[index].second));
-                }
-            }
-            for (std::size_t row = 0; row < activeCount; ++row) {
-                for (std::uint32_t column : top[row]) {
                     if (retrieval.vladMutualOnly) {
                         const auto& reverse = top[column];
                         if (std::find(reverse.begin(), reverse.end(), row) == reverse.end()) {
@@ -342,9 +334,9 @@ candidatePlan buildCandidatePlan(const dayBatch& batch, const std::vector<const 
     return plan;
 }
 
-completionOutcome buildComponentCompletion(std::size_t photoCount, const std::vector<pairRecord>& records,
-                                           const std::vector<char>& compared, const std::vector<char>& failed,
+completionOutcome buildComponentCompletion(std::size_t photoCount, const std::vector<pairRecord>& comparedRecords,
                                            const std::vector<std::pair<std::size_t, std::size_t>>& comparedPairs,
+                                           const std::vector<char>& compared, const std::vector<char>& failed,
                                            std::size_t totalPairs, const analysisConfig& config) {
     completionOutcome outcome;
     if (!config.retrieval.componentCompletion || photoCount < 2) {
@@ -352,12 +344,13 @@ completionOutcome buildComponentCompletion(std::size_t photoCount, const std::ve
     }
     std::vector<std::size_t> parent(photoCount);
     std::iota(parent.begin(), parent.end(), 0);
-    for (const auto& [left, right] : comparedPairs) {
+    for (std::size_t index = 0; index < comparedPairs.size(); ++index) {
+        const auto& [left, right] = comparedPairs[index];
         const std::size_t slot = pairIndex(left, right, photoCount);
-        if (slot >= records.size() || compared[slot] == 0) {
+        if (slot >= compared.size() || compared[slot] == 0 || index >= comparedRecords.size()) {
             continue;
         }
-        if (records[slot].decision.verdict == pairVerdict::similar) {
+        if (comparedRecords[index].decision.verdict == pairVerdict::similar) {
             unite(parent, left, right);
         }
     }
@@ -393,7 +386,7 @@ completionOutcome buildComponentCompletion(std::size_t photoCount, const std::ve
 }
 
 std::vector<std::pair<std::size_t, std::size_t>> selectAuditPairs(
-    std::size_t photoCount, const std::vector<pairRecord>& records, const std::vector<char>& compared,
+    std::size_t photoCount, const std::vector<PhotoId>& orderedIds, const std::vector<char>& compared,
     const analysisConfig& config) {
     std::vector<std::pair<std::size_t, std::size_t>> result;
     if (config.retrieval.auditPermille <= 0 || config.retrieval.auditSampleMax <= 0 || photoCount < 2) {
@@ -412,10 +405,10 @@ std::vector<std::pair<std::size_t, std::size_t>> selectAuditPairs(
     for (std::size_t left = 0; left < photoCount; ++left) {
         for (std::size_t right = left + 1; right < photoCount; ++right) {
             const std::size_t slot = pairIndex(left, right, photoCount);
-            if (compared[slot] != 0) {
+            if (slot >= compared.size() || compared[slot] != 0) {
                 continue;
             }
-            skipped.push_back(item{pairHash(records[slot].first, records[slot].second), left, right});
+            skipped.push_back(item{pairHash(orderedIds[left], orderedIds[right]), left, right});
         }
     }
     if (skipped.empty()) {

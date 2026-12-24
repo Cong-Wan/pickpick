@@ -1,4 +1,4 @@
-// version: 1.1
+// version: 1.2
 // author: wilbur
 // decription: 真实图库的相似度分组提供者：经 Objective-C++ 桥接调用 similarityCore，按资源协调器预留与归还
 
@@ -473,7 +473,11 @@ struct similarityGroupingProvider: groupingProvider {
             return pairDiagnostic(first: item.first, second: item.second, reason: reason, details: item.details)
         }
         let value = pairSummary(totalPairs: raw.totalPairs, sourceUnavailableCount: raw.sourceUnavailableCount,
-                               computeFailedCount: raw.computeFailedCount, diagnostics: diagnostics)
+                               computeFailedCount: raw.computeFailedCount, diagnostics: diagnostics,
+                               comparedPairs: raw.comparedPairs, skippedPairs: raw.skippedPairs)
+        if raw.comparedPairs + raw.skippedPairs != raw.totalPairs {
+            issues.append("照片对汇总的已比较与跳过计数之和不等于总数")
+        }
         return (value, issues)
     }
 

@@ -1,4 +1,4 @@
-// version: 1.1
+// version: 1.2
 // author: wilbur
 // decription: 大图库连续浏览、运行中取消和相似度资源预算检查
 
@@ -167,7 +167,6 @@ enum loadScenarios {
         }
         store.send(.openGroup(group.id))
         store.send(.decide(.keep))
-        let before = store.state
         try await settled(run)
         resources.resetPeaks()
         let start = ContinuousClock.now
@@ -175,14 +174,6 @@ enum loadScenarios {
         try await settled(run)
         let usage = resources.usage()
         log.measured(name, "\(id)，\(count) 张，\(days) 天，\(UInt64(days) * pairs) 对，耗时 \(start.duration(to: .now))，RSS 峰值 \(checkSupport.peakResidentBytes())，\(usage)")
-        if count == 1000 {
-            guard case .failed(let failure) = outcome else { throw checkError.step("1000 张同日照片未按预算拒绝") }
-            let entered = run.productionTrace().contains("analysis request=\(id) event=enter")
-            log.expect(failure.code == .resources && !entered && usage.decode.peakRunning == 0, "进入核心前拒绝，\(failure.message)")
-            try restore(store, group, before)
-            log.pass("预算拒绝后原快照和选片状态保留并实际撤回")
-            return
-        }
         guard case .published(let result) = outcome, let dump else { throw checkError.step("\(name) 未发布或缺少原生结果，\(checkSimilarity.message(outcome))") }
         log.attach(checkSupport.nativeURL(run.output, id))
         log.expect(result.requestId == id && result.days.count == days && result.days.allSatisfy { $0.pairSummary?.totalPairs == pairs }

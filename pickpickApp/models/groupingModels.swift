@@ -1,4 +1,4 @@
-// version: 1.1
+// version: 1.2
 // author: wilbur
 // decription: 日期、预置场景与相似度分析共用的分组快照
 
@@ -79,6 +79,8 @@ struct pairSummary: Equatable, Sendable {
     let sourceUnavailableCount: UInt64
     let computeFailedCount: UInt64
     let diagnostics: [pairDiagnostic]
+    var comparedPairs: UInt64? = nil
+    var skippedPairs: UInt64? = nil
 }
 
 struct reviewGroup: Identifiable, Equatable, Sendable {

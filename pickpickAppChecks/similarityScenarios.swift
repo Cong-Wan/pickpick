@@ -1,4 +1,4 @@
-// version: 1.1
+// version: 1.2
 // author: wilbur
 // decription: 相似度接入集成检查 S01–S10：数据映射、日期、原生对照、来源、取消、拒绝、重组、对数与构建
 
@@ -151,8 +151,8 @@ enum checkSimilarity {
         if let retrieval = dump.retrievalFingerprint {
             expect(!retrieval.isEmpty, "检索指纹非空（\(retrieval)）")
         }
-        expect(dump.config.featureThreads == 4 && dump.config.pairThreads == 2,
-               "执行线程数为特征 4、照片对 2（特征 \(dump.config.featureThreads)、照片对 \(dump.config.pairThreads)）")
+        expect(dump.config.featureThreads == 8 && dump.config.pairThreads == 6,
+               "执行线程数为特征 8、照片对 6（特征 \(dump.config.featureThreads)、照片对 \(dump.config.pairThreads)）")
         let known = snapshot.days.filter { !$0.dayKey.isEmpty }
         let expectedAscending = Array(known.map(\.dayKey).reversed())
         expect(dump.days.map(\.dayKey) == expectedAscending, "原生日期升序与发布降序一一对应")
@@ -223,6 +223,11 @@ enum checkSimilarity {
             }
             expect(pairs.totalPairs == native.pairSummary.totalPairs,
                    "日期 \(native.dayKey) 照片对总数一致（\(native.pairSummary.totalPairs)）")
+            if let compared = native.pairSummary.comparedPairs, let skipped = native.pairSummary.skippedPairs {
+                expect(compared + skipped == native.pairSummary.totalPairs
+                       && pairs.comparedPairs == compared && pairs.skippedPairs == skipped,
+                       "日期 \(native.dayKey) 稀疏已比较与跳过对数一致（\(compared) + \(skipped)）")
+            }
             expect(pairs.sourceUnavailableCount == native.pairSummary.sourceUnavailableCount
                    && pairs.computeFailedCount == native.pairSummary.computeFailedCount,
                    "日期 \(native.dayKey) 不可用与计算失败对数一致")
@@ -233,8 +238,12 @@ enum checkSimilarity {
                    "日期 \(native.dayKey) 诊断照片对、原因、明细和顺序一致（\(diagnostics.count)）")
             if let retrieval = native.retrieval {
                 expect(retrieval.totalPairs == native.pairSummary.totalPairs
-                       && retrieval.comparedPairs + retrieval.skippedPairs == retrieval.totalPairs,
-                       "日期 \(native.dayKey) 检索计数自洽（\(retrieval.mode) 比较 \(retrieval.comparedPairs)/\(retrieval.totalPairs)）")
+                       && retrieval.comparedPairs + retrieval.skippedPairs == retrieval.totalPairs
+                       && retrieval.comparedPairs == (native.pairSummary.comparedPairs ?? retrieval.comparedPairs)
+                       && retrieval.skippedPairs == (native.pairSummary.skippedPairs ?? retrieval.skippedPairs)
+                       && (retrieval.indexMode == nil || retrieval.indexMode == "exact" || retrieval.indexMode == "hnsw")
+                       && retrieval.indexVersion?.isEmpty != true,
+                       "日期 \(native.dayKey) 检索计数与索引诊断自洽（\(retrieval.mode) 比较 \(retrieval.comparedPairs)/\(retrieval.totalPairs)）")
             }
         }
         return compared
@@ -1055,7 +1064,7 @@ enum similarityScenarios {
         log.expect(!dump.algorithmVersion.isEmpty && !dump.featureFingerprint.isEmpty
                    && !dump.evidenceFingerprint.isEmpty && !dump.configFingerprint.isEmpty,
                    "运行时算法版本与三个指纹非空（\(dump.algorithmVersion)、\(dump.featureFingerprint)、\(dump.evidenceFingerprint)、\(dump.configFingerprint)）")
-        log.expect(dump.config.featureThreads == 4 && dump.config.pairThreads == 2, "执行线程数为特征 4、照片对 2")
+        log.expect(dump.config.featureThreads == 8 && dump.config.pairThreads == 6, "执行线程数为特征 8、照片对 6")
         log.expect(dump.config.sourceOrder == ["jpeg", "rawPreview", "rawDecode"], "正式配置来源顺序未改动（\(dump.config.sourceOrder.joined(separator: "、"))）")
         log.expect(dump.config.detailLongEdge == 1280 && dump.config.minSourceLongEdge == 1600,
                    "算法规格保持默认（细节长边 \(dump.config.detailLongEdge)、最低来源长边 \(dump.config.minSourceLongEdge)）")

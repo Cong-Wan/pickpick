@@ -1,4 +1,4 @@
-// version: 1.1
+// version: 1.2
 // author: wilbur
 // decription: 配置校验与配置指纹
 
@@ -301,6 +301,7 @@ std::uint64_t mixRetrieval(std::uint64_t seed, const retrievalConfig& config) {
     seed = mixInt(seed, config.featureWindow);
     seed = fnv1a64(config.codebookVersion, seed);
     seed = fnv1a64(kRetrievalCodebookSha256, seed);
+    seed = fnv1a64("vlad-hnsw-m16-efc200-v1", seed);
     return seed;
 }
 

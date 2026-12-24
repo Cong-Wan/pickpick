@@ -1,4 +1,4 @@
-// version: 1.0
+// version: 1.1
 // author: wilbur
 // decription: 日照片候选计划、通道候选生成、连通分量补比与审计抽样
 
@@ -27,6 +27,8 @@ struct candidatePlan {
     std::size_t layoutPairs = 0;
     std::size_t vladPairs = 0;
     std::size_t pHashPairs = 0;
+    std::string indexMode = "exact";
+    std::string indexVersion = "vlad-exact-v1";
     bool fallback = false;
     std::string fallbackReason;
 };
@@ -42,13 +44,13 @@ struct completionOutcome {
     std::size_t maxPairs = 0;
 };
 
-completionOutcome buildComponentCompletion(std::size_t photoCount, const std::vector<pairRecord>& records,
-                                           const std::vector<char>& compared, const std::vector<char>& failed,
+completionOutcome buildComponentCompletion(std::size_t photoCount, const std::vector<pairRecord>& comparedRecords,
                                            const std::vector<std::pair<std::size_t, std::size_t>>& comparedPairs,
+                                           const std::vector<char>& compared, const std::vector<char>& failed,
                                            std::size_t totalPairs, const analysisConfig& config);
 
 std::vector<std::pair<std::size_t, std::size_t>> selectAuditPairs(
-    std::size_t photoCount, const std::vector<pairRecord>& records, const std::vector<char>& compared,
+    std::size_t photoCount, const std::vector<PhotoId>& orderedIds, const std::vector<char>& compared,
     const analysisConfig& config);
 
 bool isTimeNeighborPair(const dayBatch& batch, std::size_t left, std::size_t right, const analysisConfig& config);

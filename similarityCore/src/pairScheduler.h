@@ -1,4 +1,4 @@
-// version: 1.1
+// version: 1.2
 // author: wilbur
 // decription: 枚举同日照片对，按内存预算分块，调度比较与结果写入
 
@@ -19,8 +19,10 @@ namespace pickpick::similarity {
 class matcherRunState;
 
 struct dayAnalysis {
-    // 上三角顺序，长度为 n(n−1)/2
+    // 已完整比较的照片对记录，按 pairSlots 严格升序排列
     std::vector<pairRecord> pairs;
+    // 与 pairs 同长的上三角 pairIndex
+    std::vector<std::size_t> pairSlots;
     // 与 batch.photos 同序
     std::vector<photoSummary> summaries;
     std::vector<failedPhoto> failures;

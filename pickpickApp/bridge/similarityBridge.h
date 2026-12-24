@@ -1,4 +1,4 @@
-// version: 1.1
+// version: 1.2
 // author: wilbur
 // decription: pickpick 与 similarityCore 的 Objective-C++ 桥接：不可变输入输出 DTO、任务句柄、限频进度与唯一终态
 
@@ -233,6 +233,8 @@ typedef NS_ENUM(NSInteger, similarityBridgePairReason) {
 
 @interface similarityBridgePairSummary : NSObject
 @property (nonatomic, readonly) uint64_t totalPairs;
+@property (nonatomic, readonly) uint64_t comparedPairs;
+@property (nonatomic, readonly) uint64_t skippedPairs;
 @property (nonatomic, readonly) uint64_t sourceUnavailableCount;
 @property (nonatomic, readonly) uint64_t computeFailedCount;
 @property (nonatomic, readonly, copy) NSArray<similarityBridgePairDiagnostic *> *diagnostics;

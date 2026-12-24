@@ -1,4 +1,4 @@
-// version: 1.1
+// version: 1.2
 // author: wilbur
 // decription: 相似度桥接实现：请求深拷贝、资源接管、串行原生分析、独立限频回调、幂等取消、唯一终态与异常映射
 
@@ -101,6 +101,8 @@ struct taskState;
 
 @interface similarityBridgePairSummary ()
 - (instancetype)initWithTotalPairs:(uint64_t)totalPairs
+                     comparedPairs:(uint64_t)comparedPairs
+                      skippedPairs:(uint64_t)skippedPairs
             sourceUnavailableCount:(uint64_t)sourceUnavailableCount
                 computeFailedCount:(uint64_t)computeFailedCount
                        diagnostics:(NSArray<similarityBridgePairDiagnostic *> *)diagnostics;
@@ -159,8 +161,8 @@ using pickpick::bridge::platformImageSource;
 using pickpick::bridge::selectNeighborMatcherFromEnvironment;
 using pickpick::bridge::sourceManifest;
 
-constexpr int kFeatureThreads = 4;
-constexpr int kPairThreads = 2;
+constexpr int kFeatureThreads = 8;
+constexpr int kPairThreads = 6;
 
 constexpr std::chrono::nanoseconds kProgressInterval{50 * 1000 * 1000};
 
@@ -1025,12 +1027,24 @@ peakEstimate estimatePeak(const requestInput &input, const std::vector<expectedD
     base.addProduct(photoCount, idAlloc + kIndexBytesPerPhoto);
     base.addProduct(days.size(), 64);
     base.addProduct(sourceCount + 1, pathAlloc + idAlloc + relativeAlloc + kMarkerBytesPerSource);
+    const bool candidateMode = config.retrieval.mode != retrievalMode::full;
+    const bool layoutActive = config.retrieval.layoutTopK > 0 ||
+                              (config.retrieval.layoutMinColor < 1.0 && config.retrieval.layoutMinGradient < 1.0);
+    if (candidateMode) {
+        const std::uint64_t signatureBytesPerPhoto = 64ull * 128ull * sizeof(float) + 128;
+        base.addProduct(photoCount, signatureBytesPerPhoto);
+    }
     if (base.overflow) {
         estimate.overflow = true;
         return estimate;
     }
 
     const std::uint64_t budget = config.execution.memoryBudgetBytes;
+    const std::uint64_t featureCacheBudget = candidateMode && !layoutActive ? std::max<std::uint64_t>(1, budget / 2) : budget;
+    const std::uint64_t featureWindowCount =
+        candidateMode && !layoutActive
+            ? std::min<std::uint64_t>(photoCount, static_cast<std::uint64_t>(std::max(1, config.retrieval.featureWindow)))
+            : 0;
     const std::uint64_t pairThreads = static_cast<std::uint64_t>(std::max(1, config.execution.pairThreads));
     const std::uint64_t featureThreads = static_cast<std::uint64_t>(std::max(1, config.execution.featureThreads));
 
@@ -1045,8 +1059,17 @@ peakEstimate estimatePeak(const requestInput &input, const std::vector<expectedD
             return estimate;
         }
         totalPairs.add(pairs);
+        std::uint64_t estimatedRecords = pairs;
+        if (candidateMode) {
+            const double ratio = std::min(1.0, std::max(0.0, config.retrieval.maxCandidateRatio));
+            const double allowed = ratio * static_cast<double>(pairs);
+            const std::uint64_t allowedPairs = allowed >= static_cast<double>(pairs) ? pairs : static_cast<std::uint64_t>(std::floor(allowed));
+            estimatedRecords = std::min(pairs, allowedPairs);
+        }
         byteTotal dayPairs;
-        dayPairs.addProduct(pairs, perPair);
+        dayPairs.addProduct(estimatedRecords, perPair + sizeof(std::size_t));
+        // 候选标记、已比较位图与稀疏排序临时表
+        dayPairs.addProduct(pairs, 3);
         if (dayPairs.overflow || totalPairs.overflow) {
             estimate.overflow = true;
             return estimate;
@@ -1058,8 +1081,8 @@ peakEstimate estimatePeak(const requestInput &input, const std::vector<expectedD
             estimate.overflow = true;
             return estimate;
         }
-        const bool evictionPossible = cacheBytes > budget;
-        cacheBytes = std::max(perFeature, std::min(budget, cacheBytes));
+        const bool evictionPossible = cacheBytes > featureCacheBudget;
+        cacheBytes = std::max(perFeature, std::min(featureCacheBudget, cacheBytes));
         const std::uint64_t pinnedCount = std::min<std::uint64_t>(count, 2 * tile);
 
         byteTotal stage;
@@ -1067,7 +1090,10 @@ peakEstimate estimatePeak(const requestInput &input, const std::vector<expectedD
         stage.add(retained.value);
         stage.add(pairBytes);
         stage.add(cacheBytes);
-        if (evictionPossible) {
+        if (featureWindowCount > 0) {
+            stage.addProduct(featureWindowCount, perFeature);
+        }
+        if (evictionPossible && !(candidateMode && !layoutActive)) {
             stage.addProduct(pinnedCount, perFeature);
             stage.addProduct(pinnedCount, perFeature);
         }
@@ -1168,6 +1194,8 @@ struct pairDiagnosticRecord {
 struct dayScan {
     std::vector<std::string> errors;
     std::uint64_t totalPairs = 0;
+    std::uint64_t comparedPairs = 0;
+    std::uint64_t skippedPairs = 0;
     std::uint64_t sourceUnavailable = 0;
     std::uint64_t computeFailed = 0;
     std::size_t sourceUnavailableDiagnostics = 0;
@@ -1176,7 +1204,6 @@ struct dayScan {
 };
 
 void accumulatePair(dayScan &scan, const pairRecord &record) {
-    scan.totalPairs += 1;
     if (record.decision.verdict != pairVerdict::unavailable) {
         return;
     }
@@ -1210,6 +1237,8 @@ similarityBridgePairSummary *makePairSummary(const dayScan &scan) {
                                                                              details:toNSString(record.details)]];
     }
     return [[similarityBridgePairSummary alloc] initWithTotalPairs:scan.totalPairs
+                                                     comparedPairs:scan.comparedPairs
+                                                      skippedPairs:scan.skippedPairs
                                            sourceUnavailableCount:scan.sourceUnavailable
                                                computeFailedCount:scan.computeFailed
                                                       diagnostics:[diagnostics copy]];
@@ -1361,68 +1390,109 @@ similarityBridgeDay *validateAndConvertDay(const dayResult &day, const expectedD
     if (!pairCountOf(count, expectedPairs)) {
         scan.errors.push_back(prefix + "照片对数量溢出");
     }
-    if (day.pairs.size() != expectedPairs) {
-        scan.errors.push_back(prefix + "照片对数量 " + std::to_string(day.pairs.size()) + " 与输入 " + std::to_string(expectedPairs) + " 不一致");
+    scan.totalPairs = expectedPairs;
+    const std::size_t comparedPairs = day.pairs.size();
+    scan.comparedPairs = comparedPairs;
+    scan.skippedPairs = day.retrieval.skippedPairs;
+    if (day.pairSlots.size() != comparedPairs) {
+        scan.errors.push_back(prefix + "稀疏照片对记录与下标表长度不一致: 记录 " + std::to_string(comparedPairs) +
+                              "，下标 " + std::to_string(day.pairSlots.size()));
+    }
+    if (day.retrieval.totalPairs != expectedPairs) {
+        scan.errors.push_back(prefix + "检索诊断照片对总数 " + std::to_string(day.retrieval.totalPairs) + " 与输入 " +
+                              std::to_string(expectedPairs) + " 不一致");
+    }
+    if (day.retrieval.comparedPairs != comparedPairs) {
+        scan.errors.push_back(prefix + "检索诊断已比较对数 " + std::to_string(day.retrieval.comparedPairs) +
+                              " 与稀疏记录数 " + std::to_string(comparedPairs) + " 不一致");
+    }
+    if (comparedPairs > expectedPairs || day.retrieval.skippedPairs != expectedPairs - comparedPairs) {
+        scan.errors.push_back(prefix + "检索诊断跳过对数 " + std::to_string(day.retrieval.skippedPairs) +
+                              " 与输入总对数 " + std::to_string(expectedPairs) + "、已比较 " + std::to_string(comparedPairs) + " 不一致");
+    }
+    if (day.retrieval.mode != "full" && day.retrieval.mode != "timeLayout" && day.retrieval.mode != "hybrid") {
+        scan.errors.push_back(prefix + "检索模式非法: " + day.retrieval.mode);
+    }
+    if (day.retrieval.indexMode != "exact" && day.retrieval.indexMode != "hnsw") {
+        scan.errors.push_back(prefix + "检索索引模式非法: " + day.retrieval.indexMode);
+    }
+    if (day.retrieval.indexVersion.empty()) {
+        scan.errors.push_back(prefix + "检索索引版本为空");
     }
     std::vector<std::uint64_t> groupPairCounts(day.similarGroups.size(), 0);
     std::vector<char> groupMinFound(day.similarGroups.size(), 0);
     std::vector<double> groupMinScore(day.similarGroups.size(), 0);
     std::vector<PhotoId> groupMinFirst(day.similarGroups.size());
     std::vector<PhotoId> groupMinSecond(day.similarGroups.size());
-    for (std::size_t first = 0; first < count; ++first) {
-        for (std::size_t second = first + 1; second < count; ++second) {
-            const std::size_t slot = pairIndex(first, second, count);
-            if (slot >= day.pairs.size()) {
-                continue;
+    std::size_t previousSlot = 0;
+    bool hasPreviousSlot = false;
+    for (std::size_t recordIndex = 0; recordIndex < comparedPairs; ++recordIndex) {
+        const pairRecord &record = day.pairs[recordIndex];
+        const std::size_t slot = recordIndex < day.pairSlots.size() ? day.pairSlots[recordIndex] : expectedPairs;
+        if (slot >= expectedPairs) {
+            scan.errors.push_back(prefix + "稀疏照片对下标越界: " + record.first + " / " + record.second);
+            continue;
+        }
+        if (hasPreviousSlot && slot <= previousSlot) {
+            scan.errors.push_back(prefix + "稀疏照片对下标未严格递增: slot=" + std::to_string(slot));
+        }
+        hasPreviousSlot = true;
+        previousSlot = slot;
+        const auto firstFound = indexOf.find(record.first);
+        const auto secondFound = indexOf.find(record.second);
+        if (firstFound == indexOf.end() || secondFound == indexOf.end() || firstFound->second == secondFound->second) {
+            scan.errors.push_back(prefix + "照片对记录引用未知或相同照片: " + record.first + " / " + record.second);
+            continue;
+        }
+        const std::size_t first = firstFound->second;
+        const std::size_t second = secondFound->second;
+        const std::size_t lowIndex = std::min(first, second);
+        const std::size_t highIndex = std::max(first, second);
+        if (pairIndex(lowIndex, highIndex, count) != slot) {
+            scan.errors.push_back(prefix + "稀疏照片对下标与记录成员不一致: slot=" + std::to_string(slot));
+            continue;
+        }
+        const PhotoId &lowId = expected.ids[first] < expected.ids[second] ? expected.ids[first] : expected.ids[second];
+        const PhotoId &highId = expected.ids[first] < expected.ids[second] ? expected.ids[second] : expected.ids[first];
+        if (record.first != lowId || record.second != highId) {
+            scan.errors.push_back(prefix + "照片对记录顺序与上三角不符: " + record.first + " / " + record.second);
+            continue;
+        }
+        accumulatePair(scan, record);
+        if (record.evidenceFingerprint != evidenceFingerprintText) {
+            scan.errors.push_back(prefix + "照片对证据指纹与本次配置不一致: " + record.first + " / " + record.second);
+        }
+        if (record.decision.verdict == pairVerdict::skipped) {
+            scan.errors.push_back(prefix + "稀疏记录中不允许出现候选跳过占位: " + record.first + " / " + record.second);
+            continue;
+        }
+        if (!acceptableScore(record.decision.score)) {
+            scan.errors.push_back(prefix + "照片对分值非法: " + record.first + " / " + record.second);
+        }
+        const bool unavailable = record.decision.verdict == pairVerdict::unavailable;
+        const bool sourceUnavailable = record.decision.reason == pairReason::sourceUnavailable;
+        const bool computeFailed = record.decision.reason == pairReason::computeFailed;
+        if (unavailable != (sourceUnavailable || computeFailed)) {
+            scan.errors.push_back(prefix + "照片对判定与原因组合非法: " + record.first + " / " + record.second);
+        }
+        const bool involvesFailure = firstFailed[first] != 0 || firstFailed[second] != 0;
+        if (involvesFailure && !(unavailable && sourceUnavailable)) {
+            scan.errors.push_back(prefix + "涉及首次失败照片的照片对未归为来源不可用: " + record.first + " / " + record.second);
+        }
+        if (unavailable && sourceUnavailable && !involvesFailure) {
+            scan.errors.push_back(prefix + "来源不可用的照片对未关联首次失败照片: " + record.first + " / " + record.second);
+        }
+        if (groupOf[first] >= 0 && groupOf[first] == groupOf[second]) {
+            const std::size_t groupIndex = static_cast<std::size_t>(groupOf[first]);
+            groupPairCounts[groupIndex] += 1;
+            if (record.decision.verdict != pairVerdict::similar) {
+                scan.errors.push_back(prefix + "相似组内照片对判定不是 similar: " + record.first + " / " + record.second);
             }
-            const pairRecord &record = day.pairs[slot];
-            accumulatePair(scan, record);
-            const PhotoId &lowId = expected.ids[first] < expected.ids[second] ? expected.ids[first] : expected.ids[second];
-            const PhotoId &highId = expected.ids[first] < expected.ids[second] ? expected.ids[second] : expected.ids[first];
-            if (record.first != lowId || record.second != highId) {
-                scan.errors.push_back(prefix + "照片对记录顺序与上三角不符: " + record.first + " / " + record.second);
-                continue;
-            }
-            if (record.evidenceFingerprint != evidenceFingerprintText) {
-                scan.errors.push_back(prefix + "照片对证据指纹与本次配置不一致: " + record.first + " / " + record.second);
-            }
-            if (record.decision.verdict == pairVerdict::skipped) {
-                if (record.decision.reason != pairReason::candidateSkipped) {
-                    scan.errors.push_back(prefix + "候选跳过记录的原因非法: " + record.first + " / " + record.second);
-                }
-                if (record.decision.score != 0 || record.decision.evidenceWeight != 0) {
-                    scan.errors.push_back(prefix + "候选跳过记录带有非零分值: " + record.first + " / " + record.second);
-                }
-                continue;
-            }
-            if (!acceptableScore(record.decision.score)) {
-                scan.errors.push_back(prefix + "照片对分值非法: " + record.first + " / " + record.second);
-            }
-            const bool unavailable = record.decision.verdict == pairVerdict::unavailable;
-            const bool sourceUnavailable = record.decision.reason == pairReason::sourceUnavailable;
-            const bool computeFailed = record.decision.reason == pairReason::computeFailed;
-            if (unavailable != (sourceUnavailable || computeFailed)) {
-                scan.errors.push_back(prefix + "照片对判定与原因组合非法: " + record.first + " / " + record.second);
-            }
-            const bool involvesFailure = firstFailed[first] != 0 || firstFailed[second] != 0;
-            if (involvesFailure && !(unavailable && sourceUnavailable)) {
-                scan.errors.push_back(prefix + "涉及首次失败照片的照片对未归为来源不可用: " + record.first + " / " + record.second);
-            }
-            if (unavailable && sourceUnavailable && !involvesFailure) {
-                scan.errors.push_back(prefix + "来源不可用的照片对未关联首次失败照片: " + record.first + " / " + record.second);
-            }
-            if (groupOf[first] >= 0 && groupOf[first] == groupOf[second]) {
-                const std::size_t groupIndex = static_cast<std::size_t>(groupOf[first]);
-                groupPairCounts[groupIndex] += 1;
-                if (record.decision.verdict != pairVerdict::similar) {
-                    scan.errors.push_back(prefix + "相似组内照片对判定不是 similar: " + record.first + " / " + record.second);
-                }
-                if (groupMinFound[groupIndex] == 0 || record.decision.score < groupMinScore[groupIndex]) {
-                    groupMinFound[groupIndex] = 1;
-                    groupMinScore[groupIndex] = record.decision.score;
-                    groupMinFirst[groupIndex] = record.first;
-                    groupMinSecond[groupIndex] = record.second;
-                }
+            if (groupMinFound[groupIndex] == 0 || record.decision.score < groupMinScore[groupIndex]) {
+                groupMinFound[groupIndex] = 1;
+                groupMinScore[groupIndex] = record.decision.score;
+                groupMinFirst[groupIndex] = record.first;
+                groupMinSecond[groupIndex] = record.second;
             }
         }
     }
@@ -1749,9 +1819,15 @@ bool applyDerivation(analysisResult &result, similarityBridgeCheckDerivation der
         return true;
     }
     groupLocation location;
-    const auto groupPair = [&](std::size_t first, std::size_t second) -> pairRecord & {
+    const auto groupPair = [&](std::size_t first, std::size_t second) -> pairRecord * {
         dayResult &day = result.days[location.dayIndex];
-        return day.pairs[pairIndex(first, second, expected[location.dayIndex].ids.size())];
+        const std::size_t slot = pairIndex(first, second, expected[location.dayIndex].ids.size());
+        const auto found = std::lower_bound(day.pairSlots.begin(), day.pairSlots.end(), slot);
+        if (found == day.pairSlots.end() || *found != slot) {
+            return nullptr;
+        }
+        const std::size_t index = static_cast<std::size_t>(found - day.pairSlots.begin());
+        return index < day.pairs.size() ? &day.pairs[index] : nullptr;
     };
 
     switch (derivation) {
@@ -1766,7 +1842,11 @@ bool applyDerivation(analysisResult &result, similarityBridgeCheckDerivation der
                 return false;
             }
             similarGroup &group = result.days[location.dayIndex].similarGroups[location.groupIndex];
-            pairRecord &record = groupPair(location.memberIndices[0], location.memberIndices[1]);
+            pairRecord *record = groupPair(location.memberIndices[0], location.memberIndices[1]);
+            if (record == nullptr) {
+                error = "相似组内缺少照片对记录";
+                return false;
+            }
             if (derivation == similarityBridgeCheckDerivationMinScoreOnly) {
                 group.minPairScore = group.minPairScore > 0.5 ? group.minPairScore - 0.25 : group.minPairScore + 0.25;
                 return true;
@@ -1789,7 +1869,7 @@ bool applyDerivation(analysisResult &result, similarityBridgeCheckDerivation der
                     score = std::numeric_limits<double>::quiet_NaN();
                     break;
             }
-            record.decision.score = score;
+            record->decision.score = score;
             group.minPairScore = score;
             return true;
         }
@@ -1798,10 +1878,14 @@ bool applyDerivation(analysisResult &result, similarityBridgeCheckDerivation der
                 similarGroup &group = result.days[location.dayIndex].similarGroups[location.groupIndex];
                 for (std::size_t first = 0; first < location.memberIndices.size(); ++first) {
                     for (std::size_t second = first + 1; second < location.memberIndices.size(); ++second) {
-                        const pairRecord &other = groupPair(location.memberIndices[first], location.memberIndices[second]);
-                        if (other.first != group.minPairFirst || other.second != group.minPairSecond) {
-                            group.minPairFirst = other.first;
-                            group.minPairSecond = other.second;
+                        const pairRecord *other = groupPair(location.memberIndices[first], location.memberIndices[second]);
+                        if (other == nullptr) {
+                            error = "相似组内缺少照片对记录";
+                            return false;
+                        }
+                        if (other->first != group.minPairFirst || other->second != group.minPairSecond) {
+                            group.minPairFirst = other->first;
+                            group.minPairSecond = other->second;
                             return true;
                         }
                     }
@@ -1822,17 +1906,21 @@ bool applyDerivation(analysisResult &result, similarityBridgeCheckDerivation der
                 error = "没有可用的相似组";
                 return false;
             }
-            pairRecord &record = groupPair(location.memberIndices[0], location.memberIndices[1]);
+            pairRecord *record = groupPair(location.memberIndices[0], location.memberIndices[1]);
+            if (record == nullptr) {
+                error = "相似组内缺少照片对记录";
+                return false;
+            }
             if (derivation == similarityBridgeCheckDerivationGroupVerdictDifferent) {
-                record.decision.verdict = pairVerdict::different;
+                record->decision.verdict = pairVerdict::different;
             } else if (derivation == similarityBridgeCheckDerivationEvidenceFingerprint) {
-                record.evidenceFingerprint = "0000000000000000";
+                record->evidenceFingerprint = "0000000000000000";
             } else {
-                record.evidence.available = false;
-                record.evidence.failureReason = "派生输入";
-                record.evidence.steps.preparation = stepState::done;
-                record.decision.verdict = pairVerdict::unavailable;
-                record.decision.reason = pairReason::computeFailed;
+                record->evidence.available = false;
+                record->evidence.failureReason = "派生输入";
+                record->evidence.steps.preparation = stepState::done;
+                record->decision.verdict = pairVerdict::unavailable;
+                record->decision.reason = pairReason::computeFailed;
             }
             return true;
         }
@@ -1867,28 +1955,37 @@ bool applyDerivation(analysisResult &result, similarityBridgeCheckDerivation der
                 return false;
             }
             day.pairs.pop_back();
+            if (!day.pairSlots.empty()) {
+                day.pairSlots.pop_back();
+            }
             return true;
         }
         case similarityBridgeCheckDerivationUnavailableWithoutFailure: {
             dayResult &day = result.days.front();
             const std::size_t count = expected.front().ids.size();
-            for (std::size_t first = 0; first < count; ++first) {
-                for (std::size_t second = first + 1; second < count; ++second) {
-                    const std::size_t slot = pairIndex(first, second, count);
-                    if (slot >= day.pairs.size() || first >= day.photos.size() || second >= day.photos.size()) {
-                        continue;
-                    }
-                    if (!day.photos[first].analyzed || !day.photos[second].analyzed) {
-                        continue;
-                    }
-                    pairRecord &record = day.pairs[slot];
-                    record.evidence.available = false;
-                    record.evidence.failureReason = "派生输入";
-                    record.evidence.steps.preparation = stepState::failed;
-                    record.decision.verdict = pairVerdict::unavailable;
-                    record.decision.reason = pairReason::sourceUnavailable;
-                    return true;
+            std::unordered_map<PhotoId, std::size_t> position;
+            position.reserve(count);
+            for (std::size_t index = 0; index < expected.front().ids.size(); ++index) {
+                position.emplace(expected.front().ids[index], index);
+            }
+            for (pairRecord &record : day.pairs) {
+                const auto firstFound = position.find(record.first);
+                const auto secondFound = position.find(record.second);
+                if (firstFound == position.end() || secondFound == position.end()) {
+                    continue;
                 }
+                if (firstFound->second >= day.photos.size() || secondFound->second >= day.photos.size()) {
+                    continue;
+                }
+                if (!day.photos[firstFound->second].analyzed || !day.photos[secondFound->second].analyzed) {
+                    continue;
+                }
+                record.evidence.available = false;
+                record.evidence.failureReason = "派生输入";
+                record.evidence.steps.preparation = stepState::failed;
+                record.decision.verdict = pairVerdict::unavailable;
+                record.decision.reason = pairReason::sourceUnavailable;
+                return true;
             }
             error = "没有可用的照片对";
             return false;
@@ -1960,6 +2057,10 @@ void appendJsonDouble(std::string &out, double value) {
 void appendPairSummaryJson(std::string &out, const dayScan &scan) {
     out += "{\"totalPairs\":";
     appendJsonUnsigned(out, scan.totalPairs);
+    out += ",\"comparedPairs\":";
+    appendJsonUnsigned(out, scan.comparedPairs);
+    out += ",\"skippedPairs\":";
+    appendJsonUnsigned(out, scan.skippedPairs);
     out += ",\"sourceUnavailableCount\":";
     appendJsonUnsigned(out, scan.sourceUnavailable);
     out += ",\"computeFailedCount\":";
@@ -2172,6 +2273,12 @@ std::string buildNativeDump(const analysisResult &result, const std::shared_ptr<
         }
         out += "],\"pairSummary\":";
         dayScan scan;
+        scan.totalPairs = day.retrieval.totalPairs;
+        scan.comparedPairs = day.retrieval.comparedPairs;
+        scan.skippedPairs = day.retrieval.skippedPairs;
+        if (scan.totalPairs == 0 && !day.photos.empty()) {
+            pairCountOf(day.photos.size(), scan.totalPairs);
+        }
         for (const pairRecord &record : day.pairs) {
             accumulatePair(scan, record);
         }
@@ -2198,6 +2305,10 @@ std::string buildNativeDump(const analysisResult &result, const std::shared_ptr<
         appendJsonUnsigned(out, day.retrieval.vladPairs);
         out += ",\"pHashPairs\":";
         appendJsonUnsigned(out, day.retrieval.pHashPairs);
+        out += ",\"indexMode\":";
+        appendJsonString(out, day.retrieval.indexMode);
+        out += ",\"indexVersion\":";
+        appendJsonString(out, day.retrieval.indexVersion);
         out += ",\"fallbackReason\":";
         appendJsonString(out, day.retrieval.fallbackReason);
         out += "}";
@@ -2941,12 +3052,16 @@ void schedulePump(id<similarityBridgeResources> resources) {
 
 @implementation similarityBridgePairSummary
 - (instancetype)initWithTotalPairs:(uint64_t)totalPairs
+                     comparedPairs:(uint64_t)comparedPairs
+                      skippedPairs:(uint64_t)skippedPairs
             sourceUnavailableCount:(uint64_t)sourceUnavailableCount
                 computeFailedCount:(uint64_t)computeFailedCount
                        diagnostics:(NSArray<similarityBridgePairDiagnostic *> *)diagnostics {
     self = [super init];
     if (self) {
         _totalPairs = totalPairs;
+        _comparedPairs = comparedPairs;
+        _skippedPairs = skippedPairs;
         _sourceUnavailableCount = sourceUnavailableCount;
         _computeFailedCount = computeFailedCount;
         _diagnostics = [diagnostics copy];

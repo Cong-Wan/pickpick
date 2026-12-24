@@ -1,4 +1,4 @@
-// version: 1.1
+// version: 1.2
 // author: wilbur
 // decription: 拍摄日分组快照的数据契约
 
@@ -41,6 +41,8 @@ struct retrievalDiagnostics {
     std::size_t layoutPairs = 0;
     std::size_t vladPairs = 0;
     std::size_t pHashPairs = 0;
+    std::string indexMode = "exact";
+    std::string indexVersion = "vlad-exact-v1";
     std::string fallbackReason;
 };
 
@@ -66,8 +68,10 @@ struct dayResult {
     std::vector<photoSummary> photos;
     // 拍摄时间回退到文件修改时间的照片数
     std::size_t timeFallbackCount = 0;
-    // 当日全部照片对记录，按排序后下标的上三角顺序排列
+    // 当日已完整比较的照片对记录，按 pairSlots 严格升序排列；跳过对不保存占位记录
     std::vector<pairRecord> pairs;
+    // 与 pairs 同长，对应上三角 pairIndex；稀疏记录查找与校验使用
+    std::vector<std::size_t> pairSlots;
     retrievalDiagnostics retrieval;
 };
 
