@@ -1,0 +1,5 @@
+# version: 1.0
+# author: wilbur
+# decription: 忽略 Windows 构建产物
+
+windows/target/

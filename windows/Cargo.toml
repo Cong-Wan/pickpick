@@ -1,0 +1,10 @@
+# version: 1.0
+# author: wilbur
+# decription: Windows 初版 Cargo 工作区
+
+[workspace]
+resolver = "2"
+members = [
+    "crates/pickpick-core",
+    "crates/pickpick-rules",
+]

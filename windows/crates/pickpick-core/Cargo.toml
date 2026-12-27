@@ -1,0 +1,13 @@
+# version: 1.0
+# author: wilbur
+# decription: pickpick-core 包清单
+
+[package]
+name = "pickpick-core"
+version = "0.1.0"
+edition = "2021"
+description = "pickpick 选片事务、直方图、身份与分组校验（无平台 API）"
+publish = false
+
+[dependencies]
+sha2 = "0.10"

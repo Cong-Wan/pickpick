@@ -1,0 +1,10 @@
+# version: 1.0
+# author: wilbur
+# decription: pickpick-rules 包清单
+
+[package]
+name = "pickpick-rules"
+version = "0.1.0"
+edition = "2021"
+description = "pickpick 平台无关规则：配对、输入、布局、预算、分析配置、错误码"
+publish = false
