@@ -67,6 +67,9 @@ endif()
 add_executable(abiCheck bridge/abi_check.cpp)
 target_link_libraries(abiCheck PRIVATE pickpickBridge)
 
+add_executable(folderCheck bridge/folder_check.cpp)
+target_link_libraries(folderCheck PRIVATE pickpickBridge)
+
 # pickpickBridge 已经定义。文件不在就跳过，不要求每台机器都带上这两份脚本。
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/cuda.cmake")
     include("${CMAKE_CURRENT_SOURCE_DIR}/cuda.cmake")
