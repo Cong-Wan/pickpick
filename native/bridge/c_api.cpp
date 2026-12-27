@@ -4,11 +4,21 @@
 
 #include "c_api.h"
 
+#include "cuda_neighbor_matcher.h"
 #include "win_image_source.h"
 
 #include "similarityCore/similarityAnalyzer.h"
 
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+
 #include <algorithm>
+#include <cctype>
 #include <cstdio>
 #include <cstring>
 #include <mutex>
@@ -161,6 +171,7 @@ void runAnalysis(pickpick_analyze_handle* handle, std::vector<std::uint8_t> list
         request.config = pickpick::win::coreDefaultConfig();
         request.photos = parsePhotos(list.data(), list.size(), libraryId.c_str());
         request.source = std::make_shared<pickpick::win::winImageSource>();
+        request.matcher = pickpick::bridge::selectCudaNeighborMatcherFromEnvironment();
         request.cancel = &handle->cancel;
         request.progress = [handle](const pickpick::similarity::analysisProgress& state) {
             std::lock_guard<std::mutex> guard(handle->mutex);
@@ -215,13 +226,110 @@ const pickpick::similarity::analysisResult* readyResult(const pickpick_analyze_h
     return &*handle->result;
 }
 
+std::string requestedMatcher() {
+    char buffer[128];
+    const DWORD length = GetEnvironmentVariableA("PICKPICK_MATCHER", buffer, static_cast<DWORD>(sizeof(buffer)));
+    if (length == 0 || length >= sizeof(buffer)) {
+        return "auto";
+    }
+    std::string value(buffer, buffer + length);
+    std::size_t begin = 0;
+    while (begin < value.size() && std::isspace(static_cast<unsigned char>(value[begin])) != 0) {
+        ++begin;
+    }
+    std::size_t end = value.size();
+    while (end > begin && std::isspace(static_cast<unsigned char>(value[end - 1])) != 0) {
+        --end;
+    }
+    value = value.substr(begin, end - begin);
+    std::transform(value.begin(), value.end(), value.begin(), [](unsigned char character) {
+        return static_cast<char>(std::tolower(character));
+    });
+    if (value.empty()) {
+        return "auto";
+    }
+    return value;
+}
+
 }  // namespace
+
+extern "C" int pickpick_cuda_device_usable_fallback(pickpick_cuda_probe_pod* out) {
+    if (out != nullptr) {
+        *out = {};
+        std::snprintf(out->failure_reason, sizeof(out->failure_reason), "%s", "未链接 NVIDIA 驱动");
+    }
+    return 0;
+}
+
+extern "C" void* pickpick_cuda_create_matcher_fallback(char* failure, int failure_capacity) {
+    if (failure != nullptr && failure_capacity > 0) {
+        std::snprintf(failure, static_cast<std::size_t>(failure_capacity), "%s", "未链接 NVIDIA 驱动");
+    }
+    return nullptr;
+}
+
+extern "C" void pickpick_cuda_destroy_matcher_fallback(void*) {}
+
+#pragma comment(linker, "/alternatename:pickpick_cuda_device_usable=pickpick_cuda_device_usable_fallback")
+#pragma comment(linker, "/alternatename:pickpick_cuda_create_matcher=pickpick_cuda_create_matcher_fallback")
+#pragma comment(linker, "/alternatename:pickpick_cuda_destroy_matcher=pickpick_cuda_destroy_matcher_fallback")
+
+namespace pickpick::bridge {
+
+similarity::neighborMatcherSelection selectCudaNeighborMatcherFromEnvironment() {
+    similarity::neighborMatcherSelection selection;
+    const std::string requested = requestedMatcher();
+    selection.requestedBackend = requested;
+    if (requested == "cpu") {
+        return selection;
+    }
+    if (requested != "auto" && requested != "cuda") {
+        selection.fallbackReason = "不支持的 PICKPICK_MATCHER 值 " + requested + "，使用 CPU";
+        selection.requestedBackend = "cpu";
+        return selection;
+    }
+    pickpick_cuda_probe_pod pod{};
+    if (pickpick_cuda_device_usable(&pod) == 0) {
+        selection.fallbackReason = pod.failure_reason[0] != '\0' ? pod.failure_reason : "CUDA 近邻搜索后端不可用";
+        return selection;
+    }
+    char failure[512] = {};
+    void* raw = pickpick_cuda_create_matcher(failure, static_cast<int>(sizeof(failure)));
+    if (raw == nullptr) {
+        selection.fallbackReason = failure[0] != '\0' ? failure : "CUDA 近邻搜索后端不可用";
+        return selection;
+    }
+    selection.matcher = std::shared_ptr<similarity::neighborMatcher>(static_cast<similarity::neighborMatcher*>(raw), [](similarity::neighborMatcher* pointer) {
+        pickpick_cuda_destroy_matcher(pointer);
+    });
+    return selection;
+}
+
+}  // namespace pickpick::bridge
 
 extern "C" {
 
 pickpick_matcher_probe_result pickpick_matcher_probe(void) {
     pickpick_matcher_probe_result result{};
-    std::snprintf(result.failure_reason, sizeof(result.failure_reason), "%s", "未链接 NVIDIA 驱动");
+    const std::string requested = requestedMatcher();
+    if (requested == "cpu") {
+        std::snprintf(result.failure_reason, sizeof(result.failure_reason), "%s", "PICKPICK_MATCHER=cpu");
+        return result;
+    }
+    if (requested != "auto" && requested != "cuda") {
+        std::snprintf(result.failure_reason, sizeof(result.failure_reason), "不支持的 PICKPICK_MATCHER 值 %s，使用 CPU", requested.c_str());
+        return result;
+    }
+    pickpick_cuda_probe_pod pod{};
+    if (pickpick_cuda_device_usable(&pod) == 0) {
+        std::snprintf(result.failure_reason, sizeof(result.failure_reason), "%s",
+                      pod.failure_reason[0] != '\0' ? pod.failure_reason : "未链接 NVIDIA 驱动");
+        return result;
+    }
+    result.cuda_selected = 1;
+    std::snprintf(result.device_name, sizeof(result.device_name), "%s", pod.device_name);
+    result.compute_major = pod.compute_major;
+    result.compute_minor = pod.compute_minor;
     return result;
 }
 
