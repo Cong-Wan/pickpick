@@ -78,11 +78,7 @@ SSH 公钥已登录为 `Cong-Wan`。初版已放入本分支：纯规则在 `win
 
 ### W3 真实 C ABI 与 JPG 分析（方案 P1）
 
-1. 用 `c_api.h` 里已有的探针、开始、取消、轮询、等待、释放替换空桩。错误码归类保持方案第 7 节，以 `similarityBridge.mm` 为准。
-2. Windows `imageSource`：JPG/JPEG 用 libjpeg-turbo 全尺寸解码；`rawPreview` 只解析 RW2 `0x002E` 与 CR2 标明的 JPEG 区间。RAW 文件不交给 OpenCV `imgcodecs`。
-3. 匹配器先接核心自带的 CPU 路径。
-4. 正式请求使用 `coreDefault`：特征 8 线程、比较 6 线程、`hybrid`。
-5. 验收：同一 JPG 文件夹，经 C ABI 的分组与直接调用 `analyze` 的分组一致；取消、坏文件、短边不足有记录。
+已完成。`native/bridge` 在后台线程调用 `analyze`，匹配器为空，走 CPU。配置是特征 8 线程、比较 6 线程、`hybrid`，非法 `PICKPICK_CANDIDATE` 返回错误码 2。JPG 用 libjpeg-turbo 解成 RGB 并校正 EXIF 方向。`rawPreview` 读取 RW2 `0x002E` 和 CR2 的 JPEG 区间，不把 RAW 交给 OpenCV `imgcodecs`。`rawDecode` 仍返回来源不存在。`abiCheck` 输出「全部通过」：合格 JPG 的分组和指纹与直接调用 `analyze` 一致，短边和坏文件记入失败原因并返回错误码 5，取消返回 1。下一步从 W4 开始。
 
 ### W4 补齐纯 Rust 契约
 

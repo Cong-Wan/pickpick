@@ -1,21 +1,218 @@
 // version: 1.0
 // author: wilbur
-// decription: similarityCore 的 C ABI 空桩
-
-// 初版桩。不要包含 similarityCore，不要写 SIFT，不要写 CUDA。
+// decription: 把照片清单交给 similarityCore 并按错误码 1 到 6 返回
 
 #include "c_api.h"
 
+#include "win_image_source.h"
+
+#include "similarityCore/similarityAnalyzer.h"
+
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
+#include <mutex>
+#include <new>
+#include <optional>
+#include <stdexcept>
+#include <string>
+#include <thread>
+#include <utility>
+#include <vector>
+
+struct pickpick_analyze_handle {
+    std::mutex mutex;
+    std::thread worker;
+    pickpick::similarity::cancelToken cancel;
+    bool finished = false;
+    int code = 6;
+    int hasInputChanges = 0;
+    std::string message;
+    pickpick_progress progress{};
+    std::optional<pickpick::similarity::analysisResult> result;
+};
 
 namespace {
 
-void write_message(char *buffer, size_t size, const char *text) {
-    if (buffer == nullptr || size == 0) {
-        return;
+constexpr std::uint32_t kMagic = 0x3150504Bu;
+constexpr std::uint32_t kVersion = 1;
+
+class reader {
+public:
+    reader(const std::uint8_t* data, std::size_t size) : data_(data), size_(size) {}
+
+    std::uint32_t u32() { return read<std::uint32_t>(); }
+    std::uint64_t u64() { return read<std::uint64_t>(); }
+    std::int32_t i32() { return static_cast<std::int32_t>(read<std::uint32_t>()); }
+
+    std::string text() {
+        const std::uint32_t length = u32();
+        if (static_cast<std::size_t>(length) > size_ - cursor_) {
+            throw std::invalid_argument("照片清单被截断");
+        }
+        std::string value(reinterpret_cast<const char*>(data_ + cursor_), length);
+        cursor_ += length;
+        return value;
     }
-    std::snprintf(buffer, size, "%s", text);
+
+private:
+    template <typename T>
+    T read() {
+        if (size_ - cursor_ < sizeof(T)) {
+            throw std::invalid_argument("照片清单被截断");
+        }
+        T value = 0;
+        std::memcpy(&value, data_ + cursor_, sizeof(T));
+        cursor_ += sizeof(T);
+        return value;
+    }
+
+    const std::uint8_t* data_;
+    std::size_t size_;
+    std::size_t cursor_ = 0;
+};
+
+pickpick::similarity::timeSource timeSourceFrom(std::uint32_t value) {
+    switch (value) {
+        case 0:
+            return pickpick::similarity::timeSource::rawCapture;
+        case 1:
+            return pickpick::similarity::timeSource::jpegCapture;
+        case 2:
+            return pickpick::similarity::timeSource::otherMetadata;
+        case 3:
+            return pickpick::similarity::timeSource::fileModified;
+        case 4:
+            return pickpick::similarity::timeSource::missing;
+        default:
+            throw std::invalid_argument("拍摄时间来源不合法");
+    }
+}
+
+std::vector<pickpick::similarity::photoAsset> parsePhotos(const std::uint8_t* bytes, std::size_t size, const char* libraryId) {
+    if (libraryId == nullptr || libraryId[0] == '\0') {
+        throw std::invalid_argument("图库 ID 为空");
+    }
+    if (bytes == nullptr || size < 12) {
+        throw std::invalid_argument("照片清单为空");
+    }
+    reader input(bytes, size);
+    if (input.u32() != kMagic || input.u32() != kVersion) {
+        throw std::invalid_argument("照片清单版本不合法");
+    }
+    const std::uint32_t photoCount = input.u32();
+    if (photoCount == 0) {
+        throw std::invalid_argument("照片清单为空");
+    }
+    std::vector<pickpick::similarity::photoAsset> photos;
+    photos.reserve(photoCount);
+    for (std::uint32_t index = 0; index < photoCount; ++index) {
+        pickpick::similarity::photoAsset photo;
+        photo.id = input.text();
+        photo.libraryId = libraryId;
+        if (photo.id.empty()) {
+            throw std::invalid_argument("照片 ID 为空");
+        }
+        photo.captured.year = input.i32();
+        photo.captured.month = input.i32();
+        photo.captured.day = input.i32();
+        photo.captured.hour = input.i32();
+        photo.captured.minute = input.i32();
+        photo.captured.second = input.i32();
+        photo.captured.nanosecond = input.i32();
+        photo.captured.hasUtcOffset = input.i32() != 0;
+        photo.captured.utcOffsetMinutes = input.i32();
+        photo.captured.source = timeSourceFrom(input.u32());
+        const std::uint32_t fileCount = input.u32();
+        if (fileCount == 0) {
+            throw std::invalid_argument("照片没有源文件");
+        }
+        for (std::uint32_t fileIndex = 0; fileIndex < fileCount; ++fileIndex) {
+            pickpick::similarity::sourceFile file;
+            file.path = input.text();
+            if (file.path.empty()) {
+                throw std::invalid_argument("源文件路径为空");
+            }
+            file.raw = input.u32() != 0;
+            file.byteSize = input.u64();
+            file.contentVersion = input.u64();
+            file.pixelWidth = input.i32();
+            file.pixelHeight = input.i32();
+            file.exifOrientation = input.i32();
+            photo.files.push_back(std::move(file));
+        }
+        photos.push_back(std::move(photo));
+    }
+    return photos;
+}
+
+void finish(pickpick_analyze_handle* handle, int code, std::string message, std::optional<pickpick::similarity::analysisResult> result) {
+    std::lock_guard<std::mutex> guard(handle->mutex);
+    handle->code = code;
+    handle->message = std::move(message);
+    handle->hasInputChanges = 0;
+    handle->result = std::move(result);
+    handle->finished = true;
+}
+
+void runAnalysis(pickpick_analyze_handle* handle, std::vector<std::uint8_t> list, std::string libraryId) {
+    try {
+        pickpick::similarity::analysisRequest request;
+        request.config = pickpick::win::coreDefaultConfig();
+        request.photos = parsePhotos(list.data(), list.size(), libraryId.c_str());
+        request.source = std::make_shared<pickpick::win::winImageSource>();
+        request.cancel = &handle->cancel;
+        request.progress = [handle](const pickpick::similarity::analysisProgress& state) {
+            std::lock_guard<std::mutex> guard(handle->mutex);
+            handle->progress.days = state.daysDone;
+            handle->progress.photos = state.photosDone;
+            handle->progress.pairs = state.pairsTotal;
+            handle->progress.compared_pairs = state.comparedPairsDone;
+            handle->progress.skipped_pairs = state.skippedPairs;
+            handle->progress.sequence += 1;
+        };
+        pickpick::similarity::analysisResult result = pickpick::similarity::analyze(request);
+        std::size_t failed = 0;
+        for (const pickpick::similarity::dayResult& day : result.days) {
+            failed += day.failures.size();
+        }
+        if (failed > 0) {
+            finish(handle, 5, "相似度计算失败", std::move(result));
+        } else {
+            finish(handle, 0, "", std::move(result));
+        }
+    } catch (const std::invalid_argument& error) {
+        finish(handle, 2, error.what(), std::nullopt);
+    } catch (const std::bad_alloc&) {
+        finish(handle, 4, "内存不足", std::nullopt);
+    } catch (const pickpick::similarity::analysisCancelled&) {
+        finish(handle, 1, "分析已取消", std::nullopt);
+    } catch (const std::exception& error) {
+        finish(handle, 5, error.what(), std::nullopt);
+    } catch (...) {
+        finish(handle, 6, "未知异常", std::nullopt);
+    }
+}
+
+int copyText(const std::string& value, char* buffer, std::size_t capacity) {
+    if (buffer == nullptr || capacity == 0) {
+        return 2;
+    }
+    if (value.size() >= capacity) {
+        std::memcpy(buffer, value.data(), capacity - 1);
+        buffer[capacity - 1] = '\0';
+        return 2;
+    }
+    std::memcpy(buffer, value.data(), value.size());
+    buffer[value.size()] = '\0';
+    return 0;
+}
+
+const pickpick::similarity::analysisResult* readyResult(const pickpick_analyze_handle* handle) {
+    if (handle == nullptr || !handle->finished || !handle->result) {
+        return nullptr;
+    }
+    return &*handle->result;
 }
 
 }  // namespace
@@ -23,51 +220,216 @@ void write_message(char *buffer, size_t size, const char *text) {
 extern "C" {
 
 pickpick_matcher_probe_result pickpick_matcher_probe(void) {
-    pickpick_matcher_probe_result result;
-    std::memset(&result, 0, sizeof(result));
-    result.cuda_selected = 0;
-    result.compute_major = 0;
-    result.compute_minor = 0;
-    write_message(result.failure_reason, sizeof(result.failure_reason), "初版未链接驱动");
+    pickpick_matcher_probe_result result{};
+    std::snprintf(result.failure_reason, sizeof(result.failure_reason), "%s", "未链接 NVIDIA 驱动");
     return result;
 }
 
-pickpick_analyze_handle *pickpick_analyze_start(
-    const uint8_t *photo_list,
-    size_t photo_list_bytes,
-    const char *library_id) {
-    (void)photo_list;
-    (void)photo_list_bytes;
-    (void)library_id;
-    return nullptr;
-}
-
-void pickpick_analyze_cancel(pickpick_analyze_handle *handle) {
-    (void)handle;
-}
-
-int pickpick_analyze_poll(pickpick_analyze_handle *handle, pickpick_progress *out) {
-    (void)handle;
-    if (out != nullptr) {
-        std::memset(out, 0, sizeof(*out));
+pickpick_analyze_handle* pickpick_analyze_start(const std::uint8_t* photo_list, std::size_t photo_list_bytes, const char* library_id) {
+    try {
+        auto* handle = new pickpick_analyze_handle();
+        std::vector<std::uint8_t> list;
+        if (photo_list != nullptr && photo_list_bytes > 0) {
+            list.assign(photo_list, photo_list + photo_list_bytes);
+        }
+        std::string library = library_id == nullptr ? "" : library_id;
+        handle->worker = std::thread(runAnalysis, handle, std::move(list), std::move(library));
+        return handle;
+    } catch (const std::bad_alloc&) {
+        return nullptr;
     }
-    return 6;
 }
 
-int pickpick_analyze_wait(pickpick_analyze_handle *handle, pickpick_analyze_result *out) {
-    (void)handle;
-    if (out == nullptr) {
+void pickpick_analyze_cancel(pickpick_analyze_handle* handle) {
+    if (handle == nullptr) {
+        return;
+    }
+    handle->cancel.cancel();
+}
+
+int pickpick_analyze_poll(pickpick_analyze_handle* handle, pickpick_progress* out) {
+    if (handle == nullptr) {
+        if (out != nullptr) {
+            *out = {};
+        }
         return 6;
     }
-    std::memset(out, 0, sizeof(*out));
-    out->code = 6;
-    out->has_input_changes = 0;
-    write_message(out->message, sizeof(out->message), "初版未链接 similarityCore");
-    return 6;
+    std::lock_guard<std::mutex> guard(handle->mutex);
+    if (out != nullptr) {
+        *out = handle->progress;
+    }
+    return handle->finished ? handle->code : 0;
 }
 
-void pickpick_analyze_release(pickpick_analyze_handle *handle) {
-    (void)handle;
+int pickpick_analyze_wait(pickpick_analyze_handle* handle, pickpick_analyze_result* out) {
+    if (handle == nullptr) {
+        if (out != nullptr) {
+            *out = {};
+            out->code = 6;
+            std::snprintf(out->message, sizeof(out->message), "%s", "请求内容已释放");
+        }
+        return 6;
+    }
+    if (handle->worker.joinable()) {
+        handle->worker.join();
+    }
+    std::lock_guard<std::mutex> guard(handle->mutex);
+    if (out == nullptr) {
+        return handle->code;
+    }
+    *out = {};
+    out->code = handle->code;
+    out->has_input_changes = handle->hasInputChanges;
+    if (handle->code == 3 && handle->hasInputChanges == 0) {
+        out->code = 6;
+        handle->code = 6;
+    }
+    std::snprintf(out->message, sizeof(out->message), "%s", handle->message.c_str());
+    return out->code;
 }
 
-}  // extern "C"
+void pickpick_analyze_release(pickpick_analyze_handle* handle) {
+    if (handle == nullptr) {
+        return;
+    }
+    handle->cancel.cancel();
+    if (handle->worker.joinable()) {
+        handle->worker.join();
+    }
+    delete handle;
+}
+
+int pickpick_result_day_count(const pickpick_analyze_handle* handle) {
+    const auto* result = readyResult(handle);
+    return result == nullptr ? 0 : static_cast<int>(result->days.size());
+}
+
+int pickpick_result_copy_day_key(const pickpick_analyze_handle* handle, int day, char* buffer, std::size_t capacity) {
+    const auto* result = readyResult(handle);
+    if (result == nullptr || day < 0 || static_cast<std::size_t>(day) >= result->days.size()) {
+        return 6;
+    }
+    return copyText(result->days[static_cast<std::size_t>(day)].dayKey, buffer, capacity);
+}
+
+int pickpick_result_similar_count(const pickpick_analyze_handle* handle, int day) {
+    const auto* result = readyResult(handle);
+    if (result == nullptr || day < 0 || static_cast<std::size_t>(day) >= result->days.size()) {
+        return 0;
+    }
+    return static_cast<int>(result->days[static_cast<std::size_t>(day)].similarGroups.size());
+}
+
+int pickpick_result_copy_similar_id(const pickpick_analyze_handle* handle, int day, int group, char* buffer, std::size_t capacity) {
+    const auto* result = readyResult(handle);
+    if (result == nullptr || day < 0 || static_cast<std::size_t>(day) >= result->days.size()) {
+        return 6;
+    }
+    const auto& groups = result->days[static_cast<std::size_t>(day)].similarGroups;
+    if (group < 0 || static_cast<std::size_t>(group) >= groups.size()) {
+        return 6;
+    }
+    return copyText(groups[static_cast<std::size_t>(group)].groupId, buffer, capacity);
+}
+
+int pickpick_result_similar_member_count(const pickpick_analyze_handle* handle, int day, int group) {
+    const auto* result = readyResult(handle);
+    if (result == nullptr || day < 0 || static_cast<std::size_t>(day) >= result->days.size()) {
+        return 0;
+    }
+    const auto& groups = result->days[static_cast<std::size_t>(day)].similarGroups;
+    if (group < 0 || static_cast<std::size_t>(group) >= groups.size()) {
+        return 0;
+    }
+    return static_cast<int>(groups[static_cast<std::size_t>(group)].members.size());
+}
+
+int pickpick_result_copy_similar_member(const pickpick_analyze_handle* handle, int day, int group, int member, char* buffer,
+                                        std::size_t capacity) {
+    const auto* result = readyResult(handle);
+    if (result == nullptr || day < 0 || static_cast<std::size_t>(day) >= result->days.size()) {
+        return 6;
+    }
+    const auto& groups = result->days[static_cast<std::size_t>(day)].similarGroups;
+    if (group < 0 || static_cast<std::size_t>(group) >= groups.size()) {
+        return 6;
+    }
+    const auto& members = groups[static_cast<std::size_t>(group)].members;
+    if (member < 0 || static_cast<std::size_t>(member) >= members.size()) {
+        return 6;
+    }
+    return copyText(members[static_cast<std::size_t>(member)], buffer, capacity);
+}
+
+int pickpick_result_normal_count(const pickpick_analyze_handle* handle, int day) {
+    const auto* result = readyResult(handle);
+    if (result == nullptr || day < 0 || static_cast<std::size_t>(day) >= result->days.size()) {
+        return 0;
+    }
+    return static_cast<int>(result->days[static_cast<std::size_t>(day)].normalMembers.size());
+}
+
+int pickpick_result_copy_normal_member(const pickpick_analyze_handle* handle, int day, int member, char* buffer, std::size_t capacity) {
+    const auto* result = readyResult(handle);
+    if (result == nullptr || day < 0 || static_cast<std::size_t>(day) >= result->days.size()) {
+        return 6;
+    }
+    const auto& members = result->days[static_cast<std::size_t>(day)].normalMembers;
+    if (member < 0 || static_cast<std::size_t>(member) >= members.size()) {
+        return 6;
+    }
+    return copyText(members[static_cast<std::size_t>(member)], buffer, capacity);
+}
+
+int pickpick_result_failure_count(const pickpick_analyze_handle* handle, int day) {
+    const auto* result = readyResult(handle);
+    if (result == nullptr || day < 0 || static_cast<std::size_t>(day) >= result->days.size()) {
+        return 0;
+    }
+    return static_cast<int>(result->days[static_cast<std::size_t>(day)].failures.size());
+}
+
+int pickpick_result_copy_failure(const pickpick_analyze_handle* handle, int day, int index, char* photo_id, std::size_t photo_id_capacity,
+                                 char* reason, std::size_t reason_capacity) {
+    const auto* result = readyResult(handle);
+    if (result == nullptr || day < 0 || static_cast<std::size_t>(day) >= result->days.size()) {
+        return 6;
+    }
+    const auto& failures = result->days[static_cast<std::size_t>(day)].failures;
+    if (index < 0 || static_cast<std::size_t>(index) >= failures.size()) {
+        return 6;
+    }
+    const int idCode = copyText(failures[static_cast<std::size_t>(index)].photoId, photo_id, photo_id_capacity);
+    const int reasonCode = copyText(failures[static_cast<std::size_t>(index)].reason, reason, reason_capacity);
+    return idCode != 0 ? idCode : reasonCode;
+}
+
+int pickpick_result_copy_fingerprint(const pickpick_analyze_handle* handle, int which, char* buffer, std::size_t capacity) {
+    const auto* result = readyResult(handle);
+    if (result == nullptr) {
+        return 6;
+    }
+    const std::string* value = nullptr;
+    switch (which) {
+        case 0:
+            value = &result->algorithmVersion;
+            break;
+        case 1:
+            value = &result->featureFingerprint;
+            break;
+        case 2:
+            value = &result->evidenceFingerprint;
+            break;
+        case 3:
+            value = &result->configFingerprint;
+            break;
+        case 4:
+            value = &result->retrievalFingerprint;
+            break;
+        default:
+            return 6;
+    }
+    return copyText(*value, buffer, capacity);
+}
+
+}

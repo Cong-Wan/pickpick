@@ -68,7 +68,7 @@ ninja -C build/native
 build/native/similarityCore/clusteringCheck.exe
 ```
 
-`clusteringCheck` 已在本机跑过，输出是「全部通过」。`similarityCore.lib` 的默认库是 `MSVCRT`，没有 `LIBCMT`。`clusteringCheck.exe` 依赖 `VCRUNTIME140.dll` 和 UCRT，不包含 Mach-O。
+`clusteringCheck` 与 `abiCheck` 已在本机跑过，输出都是「全部通过」。`abiCheck` 对照 C ABI 和直接调用 `analyze`，并检查取消、坏 JPEG、短边不足、RW2 与 CR2 内嵌预览。`similarityCore.lib` 的默认库是 `MSVCRT`，没有 `LIBCMT`。`clusteringCheck.exe` 依赖 `VCRUNTIME140.dll` 和 UCRT，不包含 Mach-O。
 
 ## 与 Mac 源码有意不同的两处
 

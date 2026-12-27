@@ -46,3 +46,23 @@ add_subdirectory("${CMAKE_CURRENT_SOURCE_DIR}/../similarityCore" "${CMAKE_CURREN
 if(TARGET similarityCore)
     target_compile_definitions(similarityCore PRIVATE "$<$<CONFIG:Debug>:NDEBUG>")
 endif()
+
+set(PICKPICK_LIBJPEG_TURBO "C:/Users/wilbur/Documents/third_party/opencv-4.14.0/3rdparty/libjpeg-turbo" CACHE PATH "libjpeg-turbo 源码目录")
+set(PICKPICK_LIBJPEG_BUILD "C:/Users/wilbur/Documents/third_party/opencv-4.14.0-msvc-final-build/3rdparty/libjpeg-turbo" CACHE PATH "libjpeg-turbo 生成头目录")
+set(PICKPICK_LIBJPEG_LIB "${PICKPICK_OPENCV_WIN}/x64/vc17/staticlib/libjpeg-turbo.lib" CACHE FILEPATH "libjpeg-turbo 静态库")
+
+add_library(pickpickBridge STATIC
+    bridge/c_api.cpp
+    bridge/win_image_source.cpp
+)
+target_include_directories(pickpickBridge
+    PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/bridge"
+    PRIVATE "${PICKPICK_LIBJPEG_BUILD}" "${PICKPICK_LIBJPEG_TURBO}/src"
+)
+target_link_libraries(pickpickBridge PUBLIC similarityCore "${PICKPICK_LIBJPEG_LIB}")
+if(MSVC)
+    target_compile_options(pickpickBridge PRIVATE /W4)
+endif()
+
+add_executable(abiCheck bridge/abi_check.cpp)
+target_link_libraries(abiCheck PRIVATE pickpickBridge)
