@@ -1,0 +1,232 @@
+// version: 1.0
+// author: wilbur
+// decription: 用 libjpeg-turbo 把 JPG 解成方向已校正的 RGB
+
+/*
+ * 与 win_image_source.cpp 的 decodeJpeg、jpegOrientation、orientRgb 同一条路径。
+ * 输出是视觉方向的 RGB8，首行在上。不读取 RAW，也不调用 WIC。
+ * Windows 上 unsigned long 是 32 位，超过这个长度的文件直接失败，避免截断后读错。
+ */
+
+#include <stdio.h>
+#include <setjmp.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include <jpeglib.h>
+
+struct pickpick_jpeg_error {
+    struct jpeg_error_mgr base;
+    jmp_buf jump;
+};
+
+static void pickpick_jpeg_exit(j_common_ptr info) {
+    struct pickpick_jpeg_error* error = (struct pickpick_jpeg_error*)info->err;
+    longjmp(error->jump, 1);
+}
+
+static int read16(const uint8_t* data, int little) {
+    if (little) {
+        return (int)data[0] | ((int)data[1] << 8);
+    }
+    return ((int)data[0] << 8) | (int)data[1];
+}
+
+static unsigned int read32(const uint8_t* data, int little) {
+    if (little) {
+        return (unsigned int)data[0] | ((unsigned int)data[1] << 8) | ((unsigned int)data[2] << 16) |
+               ((unsigned int)data[3] << 24);
+    }
+    return ((unsigned int)data[0] << 24) | ((unsigned int)data[1] << 16) | ((unsigned int)data[2] << 8) |
+           (unsigned int)data[3];
+}
+
+static int jpeg_orientation(const uint8_t* data, size_t size) {
+    size_t cursor = 2;
+    if (size < 4 || data[0] != 0xFF || data[1] != 0xD8) {
+        return 1;
+    }
+    while (cursor + 4 < size) {
+        uint8_t marker;
+        size_t segment;
+        if (data[cursor] != 0xFF) {
+            break;
+        }
+        while (cursor < size && data[cursor] == 0xFF) {
+            cursor += 1;
+        }
+        if (cursor >= size) {
+            return 1;
+        }
+        marker = data[cursor++];
+        if (marker == 0xD8 || marker == 0xD9) {
+            continue;
+        }
+        if (cursor + 1 >= size) {
+            return 1;
+        }
+        segment = ((size_t)data[cursor] << 8) | (size_t)data[cursor + 1];
+        if (segment < 2 || cursor + segment > size) {
+            return 1;
+        }
+        if (marker == 0xE1 && segment > 14 && memcmp(data + cursor + 2, "Exif\0\0", 6) == 0) {
+            const uint8_t* tiff = data + cursor + 8;
+            size_t tiff_size = segment - 8;
+            int little = tiff_size >= 8 && tiff[0] == 0x49 && tiff[1] == 0x49;
+            int big = tiff_size >= 8 && tiff[0] == 0x4D && tiff[1] == 0x4D;
+            unsigned int offset;
+            int count;
+            int index;
+            if (!little && !big) {
+                return 1;
+            }
+            offset = read32(tiff + 4, little);
+            if ((size_t)offset + 2 > tiff_size) {
+                return 1;
+            }
+            count = read16(tiff + offset, little);
+            if (count <= 0 || (size_t)offset + 2 + (size_t)count * 12 > tiff_size) {
+                return 1;
+            }
+            for (index = 0; index < count; index += 1) {
+                const uint8_t* entry = tiff + offset + 2 + (size_t)index * 12;
+                if (read16(entry, little) == 0x0112 && read16(entry + 2, little) == 3 && read32(entry + 4, little) == 1) {
+                    int orientation = read16(entry + 8, little);
+                    return orientation >= 1 && orientation <= 8 ? orientation : 1;
+                }
+            }
+            return 1;
+        }
+        if (marker == 0xDA) {
+            return 1;
+        }
+        cursor += segment;
+    }
+    return 1;
+}
+
+static void transpose_rgb(const uint8_t* source, int width, int height, uint8_t* destination) {
+    int y;
+    for (y = 0; y < height; y += 1) {
+        int x;
+        for (x = 0; x < width; x += 1) {
+            size_t from = ((size_t)y * (size_t)width + (size_t)x) * 3;
+            size_t to = ((size_t)x * (size_t)height + (size_t)y) * 3;
+            destination[to] = source[from];
+            destination[to + 1] = source[from + 1];
+            destination[to + 2] = source[from + 2];
+        }
+    }
+}
+
+static uint8_t* orient_rgb(uint8_t* rgb, int* width, int* height, int orientation) {
+    int w = *width;
+    int h = *height;
+    size_t bytes = (size_t)w * (size_t)h * 3;
+    int flip_x;
+    int flip_y;
+    uint8_t* next;
+    int y;
+    if (orientation <= 1 || orientation > 8) {
+        return rgb;
+    }
+    if (orientation >= 5) {
+        next = (uint8_t*)malloc(bytes);
+        if (next == NULL) {
+            free(rgb);
+            return NULL;
+        }
+        transpose_rgb(rgb, w, h, next);
+        free(rgb);
+        rgb = next;
+        *width = h;
+        *height = w;
+        w = *width;
+        h = *height;
+    }
+    flip_x = orientation == 2 || orientation == 4 || orientation == 5 || orientation == 7;
+    flip_y = orientation == 3 || orientation == 4 || orientation == 6 || orientation == 7;
+    if (!flip_x && !flip_y) {
+        return rgb;
+    }
+    next = (uint8_t*)malloc(bytes);
+    if (next == NULL) {
+        free(rgb);
+        return NULL;
+    }
+    for (y = 0; y < h; y += 1) {
+        int x;
+        for (x = 0; x < w; x += 1) {
+            int from_x = flip_x ? w - 1 - x : x;
+            int from_y = flip_y ? h - 1 - y : y;
+            size_t from = ((size_t)from_y * (size_t)w + (size_t)from_x) * 3;
+            size_t to = ((size_t)y * (size_t)w + (size_t)x) * 3;
+            next[to] = rgb[from];
+            next[to + 1] = rgb[from + 1];
+            next[to + 2] = rgb[from + 2];
+        }
+    }
+    free(rgb);
+    return next;
+}
+
+int pickpick_jpeg_decode(const uint8_t* data, size_t size, uint8_t** out_rgb, int* out_width, int* out_height) {
+    struct jpeg_decompress_struct info;
+    struct pickpick_jpeg_error error;
+    uint8_t* rgb = NULL;
+    int width;
+    int height;
+    int orientation;
+    if (out_rgb == NULL || out_width == NULL || out_height == NULL) {
+        return 1;
+    }
+    *out_rgb = NULL;
+    *out_width = 0;
+    *out_height = 0;
+    if (data == NULL || size < 4 || data[0] != 0xFF || data[1] != 0xD8 || size > 0xFFFFFFFFUL) {
+        return 1;
+    }
+    info.err = jpeg_std_error(&error.base);
+    error.base.error_exit = pickpick_jpeg_exit;
+    if (setjmp(error.jump) != 0) {
+        jpeg_destroy_decompress(&info);
+        free(rgb);
+        return 1;
+    }
+    jpeg_create_decompress(&info);
+    jpeg_mem_src(&info, (unsigned char*)data, (unsigned long)size);
+    jpeg_read_header(&info, TRUE);
+    info.out_color_space = JCS_RGB;
+    jpeg_start_decompress(&info);
+    width = (int)info.output_width;
+    height = (int)info.output_height;
+    if (width <= 0 || height <= 0 || info.output_components != 3) {
+        jpeg_destroy_decompress(&info);
+        return 1;
+    }
+    rgb = (uint8_t*)malloc((size_t)width * (size_t)height * 3);
+    if (rgb == NULL) {
+        jpeg_destroy_decompress(&info);
+        return 1;
+    }
+    while (info.output_scanline < info.output_height) {
+        uint8_t* row = rgb + (size_t)info.output_scanline * (size_t)width * 3;
+        jpeg_read_scanlines(&info, &row, 1);
+    }
+    jpeg_finish_decompress(&info);
+    jpeg_destroy_decompress(&info);
+    orientation = jpeg_orientation(data, size);
+    rgb = orient_rgb(rgb, &width, &height, orientation);
+    if (rgb == NULL) {
+        return 1;
+    }
+    *out_rgb = rgb;
+    *out_width = width;
+    *out_height = height;
+    return 0;
+}
+
+void pickpick_jpeg_free(uint8_t* ptr) {
+    free(ptr);
+}

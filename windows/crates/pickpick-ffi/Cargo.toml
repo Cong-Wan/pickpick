@@ -1,0 +1,17 @@
+# version: 1.0
+# author: wilbur
+# decription: pickpick-ffi 包清单
+
+[package]
+name = "pickpick-ffi"
+version = "0.1.0"
+edition = "2021"
+description = "C ABI 安全封装与 libjpeg JPG 像素"
+publish = false
+build = "build.rs"
+
+[dependencies]
+pickpick-rules = { path = "../pickpick-rules" }
+
+[build-dependencies]
+cc = "1.2"

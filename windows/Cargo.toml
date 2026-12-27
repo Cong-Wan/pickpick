@@ -8,4 +8,7 @@ members = [
     "crates/pickpick-core",
     "crates/pickpick-rules",
     "crates/pickpick-platform",
+    "crates/pickpick-ffi",
+    "crates/pickpick-ui",
+    "crates/pickpick-app",
 ]

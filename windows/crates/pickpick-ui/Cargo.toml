@@ -1,0 +1,20 @@
+# version: 1.0
+# author: wilbur
+# decription: pickpick-ui 包清单
+
+[package]
+name = "pickpick-ui"
+version = "0.1.0"
+edition = "2021"
+description = "pickpick Windows 自绘界面"
+publish = false
+
+[dependencies]
+pickpick-core = { path = "../pickpick-core" }
+pickpick-ffi = { path = "../pickpick-ffi" }
+pickpick-platform = { path = "../pickpick-platform" }
+pickpick-rules = { path = "../pickpick-rules" }
+cosmic-text = "0.12"
+pollster = "0.4"
+wgpu = "23"
+winit = "0.30"

@@ -8,7 +8,7 @@ decription: Windows 初版构建说明
 
 代码在仓库的 `windows/`。C ABI 空桩在仓库根的 `native/bridge/`，与后续的 `similarityCore` 构建目录并列。
 
-这是方案 1.2 的 P2，加上可以单测的纯规则（配对、输入映射、布局数字、错误码、`coreDefault`、预算常数、回收站预检），以及 W4 的纯 Rust 契约。不是可安装的 `pickpick.exe`，没有窗口。
+这是方案 1.2 的 P2 到 P4：纯规则、W4 契约、W5 扫描，以及 W6 的 winit / wgpu 窗口。还不是安装包。真实图库的相似度分析还没有链进 `pickpick.exe`。
 
 ## W4 纯 Rust 契约
 
@@ -46,13 +46,32 @@ decription: Windows 初版构建说明
 
 `cargo test` 需要先运行 `vcvars64.bat`，因为时间桥要链接这份 exiv2。
 
+## W6 界面
+
+`pickpick-ffi`、`pickpick-ui`、`pickpick-app` 在同一个 workspace 里。窗口内容区初始 1360×860 DIP，最小 960×640。颜色用方案 5.5 的 sRGB 令牌，不读系统深色主题。英文和数字是 `Segoe UI Variable Text`，中文是 `Microsoft YaHei UI`。线框图标线宽 1.5 DIP。
+
+页面不合并导航：首页、打开方式、分析、预览、日期分组、挑选（单图、双图、模板、缓冲、快捷键）、待删除清单。文案用 Mac 界面里的中文。快捷键只调用已有的 `map_key`、`PressCommit` 和选片事务，界面自己不解释 A、D 或方向键。
+
+主画布的原图请求键不含窗口大小和缩放。换照片、换源会先清掉纹理。适应是 1 倍，步长 0.5，上限 5。直方图小框锚在画布显示区域左上角，边距 12 DIP。指定 JPG 失败就停在 JPG，不改显 RAW。指定 RAW 目前显示“无法显影此 RAW 原图”，不用内嵌 JPEG 或配对 JPG。
+
+JPG 像素走仓库外已经编好的 libjpeg-turbo，和 `win_image_source.cpp` 一样解成 RGB 并校正 EXIF 方向。`build.rs` 在找不到头文件或没有 `vcvars64` 的 `INCLUDE` 时不失败，解码函数会返回缺口说明。
+
+分析 C ABI 这一段没有链进界面进程。`pickpick_analyze_start` 还在 `native/bridge` 的静态库里，那份库要带上 similarityCore 和 OpenCV。链不过时窗口和状态机仍然能编译。真实图库选择“挑选照片”会进入失败页，错误码 6，不把空结果当成分析成功。示例图库三套走预置分组，不跑真实分析。示例图库的待删除按钮只提示“不会移动文件”，不调用 `IFileOperation`，也不跑假移动。非示例清单可以打开待删除清单，确认后结果页写明没有文件被移动。
+
+在已经调用过 `vcvars64.bat` 的终端：
+
+```text
+cargo build --manifest-path windows/Cargo.toml
+cargo run --manifest-path windows/Cargo.toml -p pickpick-app
+```
+
 ## 未做
 
-- wgpu / winit 界面
-- CUDA 近邻
-- RAW 显影
+- 把 `native/bridge` 的分析 C ABI 链进 `pickpick.exe`
+- CUDA 近邻作为界面默认后端
+- RAW 显影显示
 - `IFileOperation` 回收站
-- OpenCV / similarityCore 链接
+- 安装包
 
 仓库根的 `native/bridge/c_api.cpp` 只是 C ABI 空桩。`pickpick_analyze_start` 返回空句柄，`pickpick_analyze_wait` 得到错误码 6，消息说明初版未链接 similarityCore。`pickpick_matcher_probe` 报告 CUDA 不可用，原因是初版未链接驱动。
 
@@ -64,7 +83,7 @@ decription: Windows 初版构建说明
 cargo test
 ```
 
-三个 crate 都要过：`crates/pickpick-core`、`crates/pickpick-rules`、`crates/pickpick-platform`。前两个没有 `unsafe`。平台 crate 调用 Win32 和 exiv2。先运行 `vcvars64.bat`，再在 `windows/` 执行 `cargo test`。
+六个 crate 都要过：`pickpick-core`、`pickpick-rules`、`pickpick-platform`、`pickpick-ffi`、`pickpick-ui`、`pickpick-app`。core、rules、ui 没有 `unsafe`。平台 crate 调用 Win32 和 exiv2。ffi 在链上 libjpeg 时才有解码用的 `unsafe`。先运行 `vcvars64.bat`，再在 `windows/` 执行 `cargo test`。
 
 单独编译空桩（不要把目标文件留在仓库里）：
 

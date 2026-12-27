@@ -1,0 +1,798 @@
+// version: 1.0
+// author: wilbur
+// decription: winit 窗口与 wgpu 绘制
+
+//! 内容区初始 1360×860 DIP，最小 960×640。标题栏固定浅色，画布颜色仍用 sRGB 令牌。
+//! 照片是单独的 GPU 纹理。缩放只改四边形，不重新上传。界面文字叠在上面。
+
+use std::sync::Arc;
+use std::time::Instant;
+
+use cosmic_text::{Attrs, Buffer, Color, Family, FontSystem, Metrics, Shaping, SwashCache};
+use wgpu::util::DeviceExt;
+use winit::application::ApplicationHandler;
+use winit::dpi::{LogicalSize, PhysicalPosition};
+use winit::event::{ElementState, MouseButton, WindowEvent};
+use winit::event_loop::{ActiveEventLoop, EventLoop};
+use winit::keyboard::{Key, ModifiersState, NamedKey};
+use winit::window::{Theme, Window, WindowId};
+
+use crate::present::{present, DisplayList, IconKind};
+use crate::session::{Shell, ShellEffect};
+use crate::theme::{is_cjk, Srgb, FONT_CJK, FONT_LATIN, INITIAL_HEIGHT, INITIAL_WIDTH, MIN_HEIGHT, MIN_WIDTH};
+use pickpick_rules::{LogicalKey, Modifiers};
+
+struct Gpu {
+    window: Arc<Window>,
+    surface: wgpu::Surface<'static>,
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    config: wgpu::SurfaceConfiguration,
+    pipeline: wgpu::RenderPipeline,
+    sampler: wgpu::Sampler,
+    bind_layout: wgpu::BindGroupLayout,
+}
+
+struct App {
+    shell: Shell,
+    gpu: Option<Gpu>,
+    font_system: FontSystem,
+    swash: SwashCache,
+    modifiers: ModifiersState,
+    cursor: PhysicalPosition<f64>,
+    press: Option<PhysicalPosition<f64>>,
+    dragging: bool,
+    last_click: Option<(Instant, PhysicalPosition<f64>)>,
+    photo_textures: [Option<wgpu::Texture>; 2],
+    photo_generations: [u32; 2],
+}
+
+pub fn run() -> Result<(), String> {
+    let event_loop = EventLoop::new().map_err(|error| error.to_string())?;
+    let mut app = App {
+        shell: Shell::new(),
+        gpu: None,
+        font_system: FontSystem::new(),
+        swash: SwashCache::new(),
+        modifiers: ModifiersState::empty(),
+        cursor: PhysicalPosition::new(0.0, 0.0),
+        press: None,
+        dragging: false,
+        last_click: None,
+        photo_textures: [None, None],
+        photo_generations: [0, 0],
+    };
+    event_loop.run_app(&mut app).map_err(|error| error.to_string())
+}
+
+impl ApplicationHandler for App {
+    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        if self.gpu.is_some() {
+            return;
+        }
+        match Gpu::new(event_loop) {
+            Ok(gpu) => self.gpu = Some(gpu),
+            Err(message) => {
+                eprintln!("{message}");
+                event_loop.exit();
+            }
+        }
+    }
+
+    fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
+        match event {
+            WindowEvent::CloseRequested => {
+                self.shell.close_window();
+                event_loop.exit();
+            }
+            WindowEvent::ModifiersChanged(modifiers) => {
+                self.modifiers = modifiers.state();
+            }
+            WindowEvent::KeyboardInput { event, .. } => {
+                let logical = logical_key(&event.logical_key);
+                let modifiers = Modifiers {
+                    ctrl: self.modifiers.control_key(),
+                    alt: self.modifiers.alt_key(),
+                    shift: self.modifiers.shift_key(),
+                };
+                let pressed = event.state == ElementState::Pressed;
+                self.shell.on_key(logical, modifiers, event.repeat, pressed);
+            }
+            WindowEvent::CursorMoved { position, .. } => {
+                if self.press.is_some() && self.shell.canvas.zoom > 1.0 {
+                    let previous = self.cursor;
+                    let scale = self.scale();
+                    let dx = (position.x - previous.x) / scale;
+                    let dy = (position.y - previous.y) / scale;
+                    if self.dragging || dx.hypot(dy) >= 3.0 {
+                        self.dragging = true;
+                        self.shell.canvas.pan_x += dx;
+                        self.shell.canvas.pan_y += dy;
+                    }
+                }
+                self.cursor = position;
+            }
+            WindowEvent::MouseInput { state, button, .. } => {
+                if button == MouseButton::Left && state == ElementState::Pressed {
+                    self.press = Some(self.cursor);
+                    self.dragging = false;
+                }
+                if button == MouseButton::Left && state == ElementState::Released {
+                    let cursor = self.cursor;
+                    let dragged = self.dragging;
+                    self.press = None;
+                    self.dragging = false;
+                    if !dragged {
+                        self.click(cursor);
+                    }
+                }
+            }
+            WindowEvent::DroppedFile(path) => self.shell.accept_drop(&[path]),
+            WindowEvent::RedrawRequested => self.redraw(),
+            WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => {
+                if let Some(gpu) = &mut self.gpu {
+                    let size = gpu.window.inner_size();
+                    if size.width > 0 && size.height > 0 {
+                        gpu.config.width = size.width;
+                        gpu.config.height = size.height;
+                        gpu.surface.configure(&gpu.device, &gpu.config);
+                    }
+                }
+            }
+            _ => {}
+        }
+        if matches!(self.shell.take_effect(), ShellEffect::PickFolder) {
+            self.shell.complete_folder_pick();
+        }
+        self.shell.pump();
+    }
+
+    fn about_to_wait(&mut self, _event_loop: &ActiveEventLoop) {
+        if let Some(gpu) = &self.gpu {
+            gpu.window.request_redraw();
+        }
+    }
+}
+
+impl App {
+    fn scale(&self) -> f64 {
+        self.gpu.as_ref().map(|gpu| gpu.window.scale_factor()).unwrap_or(1.0)
+    }
+
+    fn click(&mut self, position: PhysicalPosition<f64>) {
+        let scale = self.scale();
+        let x = position.x / scale;
+        let y = position.y / scale;
+        let size = self
+            .gpu
+            .as_ref()
+            .map(|gpu| gpu.window.inner_size())
+            .unwrap_or(winit::dpi::PhysicalSize::new(INITIAL_WIDTH as u32, INITIAL_HEIGHT as u32));
+        let list = present(&self.shell, size.width as f64 / scale, size.height as f64 / scale);
+        let now = Instant::now();
+        if let Some((when, where_at)) = self.last_click {
+            let near = (position.x - where_at.x).hypot(position.y - where_at.y) < 6.0 * scale;
+            if near && now.duration_since(when).as_millis() < 400 {
+                if let Some(photo) = photo_at(&self.shell, &list, x, y) {
+                    self.shell.on_canvas_double_click(&photo);
+                    self.last_click = None;
+                    return;
+                }
+            }
+        }
+        self.last_click = Some((now, position));
+        if let Some(hit) = list.hits.iter().rev().find(|hit| contains(hit.x, hit.y, hit.width, hit.height, x, y)) {
+            let stamp = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_millis())
+                .unwrap_or(0);
+            self.shell.on_control(hit.id.clone(), stamp);
+            return;
+        }
+        self.shell.on_blank();
+    }
+
+    fn redraw(&mut self) {
+        let Some(gpu) = self.gpu.as_ref() else {
+            return;
+        };
+        let size = gpu.window.inner_size();
+        if size.width == 0 || size.height == 0 {
+            return;
+        }
+        let scale = gpu.window.scale_factor();
+        let dip_w = size.width as f64 / scale;
+        let dip_h = size.height as f64 / scale;
+        let list = present(&self.shell, dip_w, dip_h);
+        let overlay = raster(&list, size.width, size.height, scale, &mut self.font_system, &mut self.swash);
+        let mut uploads = [None, None];
+        for slot in 0..2 {
+            let decodes = self.shell.slots[slot].decodes;
+            if self.shell.slots[slot].rgba.is_none() {
+                self.photo_textures[slot] = None;
+                self.photo_generations[slot] = decodes;
+                continue;
+            }
+            if self.photo_generations[slot] != decodes || self.photo_textures[slot].is_none() {
+                if let Some(rgba) = &self.shell.slots[slot].rgba {
+                    uploads[slot] = Some((rgba.clone(), self.shell.slots[slot].width, self.shell.slots[slot].height, decodes));
+                }
+            }
+        }
+        for slot in 0..2 {
+            if let Some((_, _, _, decodes)) = uploads[slot] {
+                self.photo_generations[slot] = decodes;
+            }
+        }
+        let mut photos = std::mem::take(&mut self.photo_textures);
+        let gpu = self.gpu.as_mut().expect("gpu");
+        for slot in 0..2 {
+            if let Some((rgba, width, height, _)) = uploads[slot].take() {
+                photos[slot] = Some(upload_texture(gpu, &rgba, width, height));
+            }
+        }
+        let frame = match gpu.surface.get_current_texture() {
+            Ok(frame) => frame,
+            Err(_) => {
+                gpu.surface.configure(&gpu.device, &gpu.config);
+                self.photo_textures = photos;
+                return;
+            }
+        };
+        let target = frame.texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let photo_views = [
+            photos[0].as_ref().map(|texture| texture.create_view(&wgpu::TextureViewDescriptor::default())),
+            photos[1].as_ref().map(|texture| texture.create_view(&wgpu::TextureViewDescriptor::default())),
+        ];
+        let mut encoder = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("pickpick") });
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("pickpick"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &target,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(color_to_wgpu(crate::theme::BACKGROUND)),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                occlusion_query_set: None,
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&gpu.pipeline);
+            for (slot, view) in photo_views.iter().enumerate() {
+                let Some(view) = view else { continue };
+                let Some(photo) = list.photos.iter().find(|photo| photo.slot == slot) else { continue };
+                let Some(hole) = list.holes.get(slot).or(list.holes.first()) else { continue };
+                let scissor = clip_rect(hole, size.width, size.height, scale);
+                if scissor.2 == 0 || scissor.3 == 0 {
+                    continue;
+                }
+                pass.set_scissor_rect(scissor.0, scissor.1, scissor.2, scissor.3);
+                let bind = texture_bind(gpu, view);
+                pass.set_bind_group(0, &bind, &[]);
+                let buffer = quad_buffer(gpu, photo.x, photo.y, photo.width, photo.height, photo.rotation, dip_w, dip_h, scale);
+                pass.set_vertex_buffer(0, buffer.slice(..));
+                pass.draw(0..6, 0..1);
+            }
+            pass.set_scissor_rect(0, 0, size.width, size.height);
+            let overlay_texture = rgba_texture(gpu, &overlay, size.width, size.height);
+            let overlay_view = overlay_texture.create_view(&wgpu::TextureViewDescriptor::default());
+            let bind = texture_bind(gpu, &overlay_view);
+            pass.set_bind_group(0, &bind, &[]);
+            let buffer = quad_buffer(gpu, 0.0, 0.0, dip_w, dip_h, 0, dip_w, dip_h, scale);
+            pass.set_vertex_buffer(0, buffer.slice(..));
+            pass.draw(0..6, 0..1);
+        }
+        gpu.queue.submit(Some(encoder.finish()));
+        frame.present();
+        self.photo_textures = photos;
+    }
+}
+
+impl Gpu {
+    fn new(event_loop: &ActiveEventLoop) -> Result<Self, String> {
+        let attributes = Window::default_attributes()
+            .with_title("pickpick")
+            .with_inner_size(LogicalSize::new(INITIAL_WIDTH, INITIAL_HEIGHT))
+            .with_min_inner_size(LogicalSize::new(MIN_WIDTH, MIN_HEIGHT))
+            .with_theme(Some(Theme::Light));
+        let window = Arc::new(event_loop.create_window(attributes).map_err(|error| error.to_string())?);
+        let instance = wgpu::Instance::default();
+        let surface = instance.create_surface(window.clone()).map_err(|error| error.to_string())?;
+        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::LowPower,
+            compatible_surface: Some(&surface),
+            force_fallback_adapter: false,
+        }))
+        .ok_or_else(|| "没有可用的图形适配器".to_string())?;
+        let (device, queue) = pollster::block_on(adapter.request_device(
+            &wgpu::DeviceDescriptor {
+                label: Some("pickpick"),
+                required_features: wgpu::Features::empty(),
+                required_limits: wgpu::Limits::default(),
+                memory_hints: wgpu::MemoryHints::default(),
+            },
+            None,
+        ))
+        .map_err(|error| error.to_string())?;
+        let caps = surface.get_capabilities(&adapter);
+        let format = caps
+            .formats
+            .iter()
+            .copied()
+            .find(|format| !format.is_srgb())
+            .unwrap_or(caps.formats[0]);
+        let size = window.inner_size();
+        let config = wgpu::SurfaceConfiguration {
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            format,
+            width: size.width.max(1),
+            height: size.height.max(1),
+            present_mode: caps.present_modes[0],
+            alpha_mode: caps.alpha_modes[0],
+            view_formats: Vec::new(),
+            desired_maximum_frame_latency: 2,
+        };
+        surface.configure(&device, &config);
+        let bind_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("tex"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("tex"),
+            source: wgpu::ShaderSource::Wgsl(SHADER.into()),
+        });
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("tex"),
+            bind_group_layouts: &[&bind_layout],
+            push_constant_ranges: &[],
+        });
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("tex"),
+            layout: Some(&pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs"),
+                buffers: &[wgpu::VertexBufferLayout {
+                    array_stride: 16,
+                    step_mode: wgpu::VertexStepMode::Vertex,
+                    attributes: &wgpu::vertex_attr_array![0 => Float32x2, 1 => Float32x2],
+                }],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format,
+                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview: None,
+            cache: None,
+        });
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+        Ok(Self {
+            window,
+            surface,
+            device,
+            queue,
+            config,
+            pipeline,
+            sampler,
+            bind_layout,
+        })
+    }
+}
+
+fn texture_bind(gpu: &Gpu, view: &wgpu::TextureView) -> wgpu::BindGroup {
+    gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: None,
+        layout: &gpu.bind_layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::Sampler(&gpu.sampler),
+            },
+        ],
+    })
+}
+
+fn quad_buffer(
+    gpu: &Gpu,
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+    rotation: i32,
+    dip_w: f64,
+    dip_h: f64,
+    scale: f64,
+) -> wgpu::Buffer {
+    let left = (x * scale / (dip_w * scale) * 2.0 - 1.0) as f32;
+    let right = ((x + width) * scale / (dip_w * scale) * 2.0 - 1.0) as f32;
+    let top = (1.0 - y * scale / (dip_h * scale) * 2.0) as f32;
+    let bottom = (1.0 - (y + height) * scale / (dip_h * scale) * 2.0) as f32;
+    let (u0, v0, u1, v1, u2, v2, u3, v3) = rotated_uv(rotation);
+    let data: [f32; 24] = [
+        left, top, u0, v0, right, top, u1, v1, right, bottom, u2, v2, left, top, u0, v0, right, bottom, u2, v2, left,
+        bottom, u3, v3,
+    ];
+    gpu.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: None,
+        contents: &f32_bytes(&data),
+        usage: wgpu::BufferUsages::VERTEX,
+    })
+}
+
+fn rotated_uv(rotation: i32) -> (f32, f32, f32, f32, f32, f32, f32, f32) {
+    match rotation.rem_euclid(360) {
+        90 => (0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 1.0, 1.0),
+        180 => (1.0, 1.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0),
+        270 => (1.0, 0.0, 1.0, 1.0, 0.0, 1.0, 0.0, 0.0),
+        _ => (0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0, 1.0),
+    }
+}
+
+fn f32_bytes(data: &[f32; 24]) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(data.len() * 4);
+    for value in data {
+        bytes.extend_from_slice(&value.to_le_bytes());
+    }
+    bytes
+}
+
+fn upload_texture(gpu: &Gpu, rgba: &[u8], width: u32, height: u32) -> wgpu::Texture {
+    let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("photo"),
+        size: wgpu::Extent3d { width: width.max(1), height: height.max(1), depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    gpu.queue.write_texture(
+        wgpu::ImageCopyTexture {
+            texture: &texture,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        rgba,
+        wgpu::ImageDataLayout {
+            offset: 0,
+            bytes_per_row: Some(width.max(1) * 4),
+            rows_per_image: Some(height.max(1)),
+        },
+        wgpu::Extent3d { width: width.max(1), height: height.max(1), depth_or_array_layers: 1 },
+    );
+    texture
+}
+
+fn rgba_texture(gpu: &Gpu, rgba: &[u8], width: u32, height: u32) -> wgpu::Texture {
+    upload_texture(gpu, rgba, width, height)
+}
+
+fn clip_rect(hole: &crate::present::RectCmd, width: u32, height: u32, scale: f64) -> (u32, u32, u32, u32) {
+    let x = (hole.x * scale).round().max(0.0) as u32;
+    let y = (hole.y * scale).round().max(0.0) as u32;
+    let w = (hole.width * scale).round().max(0.0) as u32;
+    let h = (hole.height * scale).round().max(0.0) as u32;
+    let x = x.min(width);
+    let y = y.min(height);
+    let w = w.min(width.saturating_sub(x));
+    let h = h.min(height.saturating_sub(y));
+    (x, y, w, h)
+}
+
+fn color_to_wgpu(color: Srgb) -> wgpu::Color {
+    wgpu::Color {
+        r: f64::from(color.red) / 255.0,
+        g: f64::from(color.green) / 255.0,
+        b: f64::from(color.blue) / 255.0,
+        a: f64::from(color.alpha) / 255.0,
+    }
+}
+
+fn raster(
+    list: &DisplayList,
+    width: u32,
+    height: u32,
+    scale: f64,
+    font_system: &mut FontSystem,
+    swash: &mut SwashCache,
+) -> Vec<u8> {
+    let mut pixels = vec![0u8; width as usize * height as usize * 4];
+    for rect in &list.rects {
+        fill_rect(&mut pixels, width, height, scale, rect.x, rect.y, rect.width, rect.height, rect.color);
+    }
+    for hole in &list.holes {
+        fill_rect(&mut pixels, width, height, scale, hole.x, hole.y, hole.width, hole.height, Srgb { red: 0, green: 0, blue: 0, alpha: 0 });
+    }
+    for histogram in &list.histograms {
+        let (box_w, box_h) = crate::canvas::histogram_box();
+        fill_rect(&mut pixels, width, height, scale, histogram.x, histogram.y, box_w, box_h, Srgb::rgb(0x101820).with_alpha(200));
+        draw_curve(&mut pixels, width, height, scale, histogram.x, histogram.y, box_w, box_h, &histogram.red, Srgb::rgb(0xE23867));
+        draw_curve(&mut pixels, width, height, scale, histogram.x, histogram.y, box_w, box_h, &histogram.green, Srgb::rgb(0x168058));
+        draw_curve(&mut pixels, width, height, scale, histogram.x, histogram.y, box_w, box_h, &histogram.blue, Srgb::rgb(0x1769ED));
+    }
+    for icon in &list.icons {
+        draw_icon(&mut pixels, width, height, scale, icon.kind, icon.x, icon.y, icon.size, icon.color);
+    }
+    for text in &list.texts {
+        draw_text(&mut pixels, width, height, scale, font_system, swash, text.x, text.y, &text.text, text.size, text.color);
+    }
+    pixels
+}
+
+fn fill_rect(pixels: &mut [u8], width: u32, height: u32, scale: f64, x: f64, y: f64, w: f64, h: f64, color: Srgb) {
+    let x0 = (x * scale).floor() as i32;
+    let y0 = (y * scale).floor() as i32;
+    let x1 = ((x + w) * scale).ceil() as i32;
+    let y1 = ((y + h) * scale).ceil() as i32;
+    for py in y0..y1 {
+        if py < 0 || py as u32 >= height {
+            continue;
+        }
+        for px in x0..x1 {
+            if px < 0 || px as u32 >= width {
+                continue;
+            }
+            blend(pixels, width, px as u32, py as u32, color);
+        }
+    }
+}
+
+fn blend(pixels: &mut [u8], width: u32, x: u32, y: u32, color: Srgb) {
+    let index = ((y as usize * width as usize) + x as usize) * 4;
+    if index + 3 >= pixels.len() {
+        return;
+    }
+    if color.alpha == 0 {
+        pixels[index + 3] = 0;
+        return;
+    }
+    if color.alpha == 255 {
+        pixels[index] = color.red;
+        pixels[index + 1] = color.green;
+        pixels[index + 2] = color.blue;
+        pixels[index + 3] = 255;
+        return;
+    }
+    let alpha = f32::from(color.alpha) / 255.0;
+    for channel in 0..3 {
+        let src = f32::from([color.red, color.green, color.blue][channel]);
+        let dst = f32::from(pixels[index + channel]);
+        pixels[index + channel] = (src * alpha + dst * (1.0 - alpha)).round() as u8;
+    }
+    pixels[index + 3] = 255;
+}
+
+fn draw_curve(
+    pixels: &mut [u8],
+    width: u32,
+    height: u32,
+    scale: f64,
+    x: f64,
+    y: f64,
+    box_w: f64,
+    box_h: f64,
+    samples: &[f32; 64],
+    color: Srgb,
+) {
+    let stroke = (crate::theme::ICON_STROKE * scale).max(1.0);
+    for index in 1..64 {
+        let previous = samples[index - 1].clamp(0.0, 1.0) as f64;
+        let current = samples[index].clamp(0.0, 1.0) as f64;
+        let x0 = x + box_w * (index - 1) as f64 / 63.0;
+        let x1 = x + box_w * index as f64 / 63.0;
+        let y0 = y + box_h - 6.0 - previous * (box_h - 12.0);
+        let y1 = y + box_h - 6.0 - current * (box_h - 12.0);
+        line(pixels, width, height, x0 * scale, y0 * scale, x1 * scale, y1 * scale, stroke, color);
+    }
+}
+
+fn draw_icon(pixels: &mut [u8], width: u32, height: u32, scale: f64, kind: IconKind, x: f64, y: f64, size: f64, color: Srgb) {
+    let stroke = (crate::theme::ICON_STROKE * scale).max(1.0);
+    let x0 = x * scale;
+    let y0 = y * scale;
+    let s = size * scale;
+    match kind {
+        IconKind::Folder => {
+            line(pixels, width, height, x0 + s * 0.1, y0 + s * 0.35, x0 + s * 0.4, y0 + s * 0.35, stroke, color);
+            line(pixels, width, height, x0 + s * 0.1, y0 + s * 0.35, x0 + s * 0.1, y0 + s * 0.8, stroke, color);
+            line(pixels, width, height, x0 + s * 0.1, y0 + s * 0.8, x0 + s * 0.9, y0 + s * 0.8, stroke, color);
+            line(pixels, width, height, x0 + s * 0.9, y0 + s * 0.8, x0 + s * 0.9, y0 + s * 0.45, stroke, color);
+            line(pixels, width, height, x0 + s * 0.9, y0 + s * 0.45, x0 + s * 0.4, y0 + s * 0.45, stroke, color);
+        }
+        IconKind::Heart => {
+            line(pixels, width, height, x0 + s * 0.5, y0 + s * 0.82, x0 + s * 0.15, y0 + s * 0.4, stroke, color);
+            line(pixels, width, height, x0 + s * 0.15, y0 + s * 0.4, x0 + s * 0.28, y0 + s * 0.18, stroke, color);
+            line(pixels, width, height, x0 + s * 0.28, y0 + s * 0.18, x0 + s * 0.5, y0 + s * 0.36, stroke, color);
+            line(pixels, width, height, x0 + s * 0.5, y0 + s * 0.36, x0 + s * 0.72, y0 + s * 0.18, stroke, color);
+            line(pixels, width, height, x0 + s * 0.72, y0 + s * 0.18, x0 + s * 0.85, y0 + s * 0.4, stroke, color);
+            line(pixels, width, height, x0 + s * 0.85, y0 + s * 0.4, x0 + s * 0.5, y0 + s * 0.82, stroke, color);
+        }
+        IconKind::Rotate => {
+            line(pixels, width, height, x0 + s * 0.2, y0 + s * 0.35, x0 + s * 0.55, y0 + s * 0.2, stroke, color);
+            line(pixels, width, height, x0 + s * 0.55, y0 + s * 0.2, x0 + s * 0.75, y0 + s * 0.45, stroke, color);
+            line(pixels, width, height, x0 + s * 0.75, y0 + s * 0.45, x0 + s * 0.4, y0 + s * 0.75, stroke, color);
+            line(pixels, width, height, x0 + s * 0.4, y0 + s * 0.75, x0 + s * 0.2, y0 + s * 0.55, stroke, color);
+        }
+        IconKind::Trash => {
+            line(pixels, width, height, x0 + s * 0.25, y0 + s * 0.3, x0 + s * 0.75, y0 + s * 0.3, stroke, color);
+            line(pixels, width, height, x0 + s * 0.32, y0 + s * 0.3, x0 + s * 0.36, y0 + s * 0.8, stroke, color);
+            line(pixels, width, height, x0 + s * 0.68, y0 + s * 0.3, x0 + s * 0.64, y0 + s * 0.8, stroke, color);
+            line(pixels, width, height, x0 + s * 0.36, y0 + s * 0.8, x0 + s * 0.64, y0 + s * 0.8, stroke, color);
+            line(pixels, width, height, x0 + s * 0.4, y0 + s * 0.18, x0 + s * 0.6, y0 + s * 0.18, stroke, color);
+        }
+    }
+}
+
+fn line(pixels: &mut [u8], width: u32, height: u32, x0: f64, y0: f64, x1: f64, y1: f64, stroke: f64, color: Srgb) {
+    let steps = (x1 - x0).hypot(y1 - y0).ceil().max(1.0) as i32;
+    for step in 0..=steps {
+        let t = f64::from(step) / f64::from(steps);
+        let x = x0 + (x1 - x0) * t;
+        let y = y0 + (y1 - y0) * t;
+        let radius = stroke * 0.5;
+        let min_x = (x - radius).floor() as i32;
+        let max_x = (x + radius).ceil() as i32;
+        let min_y = (y - radius).floor() as i32;
+        let max_y = (y + radius).ceil() as i32;
+        for py in min_y..=max_y {
+            for px in min_x..=max_x {
+                if px >= 0 && py >= 0 && (px as u32) < width && (py as u32) < height {
+                    blend(pixels, width, px as u32, py as u32, color);
+                }
+            }
+        }
+    }
+}
+
+fn draw_text(
+    pixels: &mut [u8],
+    width: u32,
+    height: u32,
+    scale: f64,
+    font_system: &mut FontSystem,
+    swash: &mut SwashCache,
+    x: f64,
+    y: f64,
+    text: &str,
+    size: f32,
+    color: Srgb,
+) {
+    let metrics = Metrics::new(size * scale as f32, size * scale as f32 * 1.25);
+    let mut buffer = Buffer::new(font_system, metrics);
+    buffer.set_size(font_system, Some(width as f32), Some(height as f32));
+    let mut cursor = 0.0f32;
+    for (chunk, cjk) in split_runs(text) {
+        let family = if cjk { Family::Name(FONT_CJK) } else { Family::Name(FONT_LATIN) };
+        let attrs = Attrs::new().family(family);
+        buffer.set_text(font_system, chunk, attrs, Shaping::Advanced);
+        buffer.draw(font_system, swash, Color::rgba(color.red, color.green, color.blue, color.alpha), |glyph_x, glyph_y, w, h, glyph| {
+            let origin_x = (x * scale) as i32 + glyph_x + cursor as i32;
+            let origin_y = (y * scale) as i32 + glyph_y;
+            for row in 0..h {
+                for col in 0..w {
+                    let px = origin_x + col as i32;
+                    let py = origin_y + row as i32;
+                    if px >= 0 && py >= 0 && (px as u32) < width && (py as u32) < height {
+                        blend(pixels, width, px as u32, py as u32, Srgb {
+                            red: glyph.r(),
+                            green: glyph.g(),
+                            blue: glyph.b(),
+                            alpha: glyph.a(),
+                        });
+                    }
+                }
+            }
+        });
+        cursor += chunk.chars().count() as f32 * size * scale as f32 * 0.55;
+    }
+}
+
+fn split_runs(text: &str) -> Vec<(&str, bool)> {
+    let mut runs = Vec::new();
+    let mut start = 0;
+    let mut chars = text.char_indices();
+    let Some((_, first)) = chars.next() else {
+        return runs;
+    };
+    let mut cjk = is_cjk(first);
+    for (index, ch) in text.char_indices().skip(1) {
+        let next = is_cjk(ch);
+        if next != cjk {
+            runs.push((&text[start..index], cjk));
+            start = index;
+            cjk = next;
+        }
+    }
+    runs.push((&text[start..], cjk));
+    runs
+}
+
+fn logical_key(key: &Key) -> LogicalKey {
+    match key {
+        Key::Named(NamedKey::Escape) => LogicalKey::Escape,
+        Key::Named(NamedKey::Tab) => LogicalKey::Tab,
+        Key::Named(NamedKey::Enter) => LogicalKey::Enter,
+        Key::Named(NamedKey::Space) => LogicalKey::Space,
+        Key::Named(NamedKey::Backspace) => LogicalKey::Backspace,
+        Key::Named(NamedKey::Delete) => LogicalKey::Delete,
+        Key::Named(NamedKey::ArrowLeft) => LogicalKey::Left,
+        Key::Named(NamedKey::ArrowRight) => LogicalKey::Right,
+        Key::Named(NamedKey::ArrowUp) => LogicalKey::Up,
+        Key::Named(NamedKey::ArrowDown) => LogicalKey::Down,
+        Key::Character(text) => text.chars().next().map(LogicalKey::Char).unwrap_or(LogicalKey::Other),
+        _ => LogicalKey::Other,
+    }
+}
+
+fn contains(x: f64, y: f64, width: f64, height: f64, px: f64, py: f64) -> bool {
+    px >= x && py >= y && px < x + width && py < y + height
+}
+
+fn photo_at(shell: &Shell, list: &DisplayList, x: f64, y: f64) -> Option<String> {
+    let photo = list.photos.iter().rev().find(|photo| contains(photo.x, photo.y, photo.width, photo.height, x, y))?;
+    shell.slots[photo.slot].key.as_ref().map(|key| key.photo_id.clone())
+}
+
+const SHADER: &str = r#"
+struct VsOut {
+    @builtin(position) pos: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+};
+
+@vertex
+fn vs(@location(0) pos: vec2<f32>, @location(1) uv: vec2<f32>) -> VsOut {
+    var out: VsOut;
+    out.pos = vec4<f32>(pos, 0.0, 1.0);
+    out.uv = uv;
+    return out;
+}
+
+@group(0) @binding(0) var tex: texture_2d<f32>;
+@group(0) @binding(1) var samp: sampler;
+
+@fragment
+fn fs(in: VsOut) -> @location(0) vec4<f32> {
+    return textureSample(tex, samp, in.uv);
+}
+"#;
+

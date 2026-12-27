@@ -1,0 +1,17 @@
+# version: 1.0
+# author: wilbur
+# decription: pickpick-app 包清单
+
+[package]
+name = "pickpick-app"
+version = "0.1.0"
+edition = "2021"
+description = "pickpick Windows 窗口入口"
+publish = false
+
+[[bin]]
+name = "pickpick"
+path = "src/main.rs"
+
+[dependencies]
+pickpick-ui = { path = "../pickpick-ui" }
