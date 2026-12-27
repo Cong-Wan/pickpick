@@ -32,6 +32,20 @@ decription: Windows 初版构建说明
 
 这些仍然不访问磁盘，也不创建窗口。
 
+## W5 扫描、时间、假回收站
+
+`pickpick-platform` 做顶层扫描、7 级拍摄时间和回收站预检：
+
+- `FindFirstFileEx` 只扫顶层。跳过 `.`、`..`、点开头、隐藏、系统、重解析点
+- 文件夹对话框是可替换的函数。正式路径用 `IFileOpenDialog` 单选文件夹，单测不弹窗
+- 文件身份是卷序列号加 128 位文件 ID。图库 ID 用卷 GUID 最终路径
+- 配对调用已有的 `pair_file_names`
+- 拍摄时间按 RAW、JPG、其他的 DateTimeOriginal，再 DateTimeDigitized、TIFF DateTime、文件修改时间、未知。RAW 不读预览 JPEG 的时间。`dayKey` 用拍摄地墙上的日期
+- exiv2 0.28.5 用 MSVC `/MD` 编在仓库外的 `third_party/exiv2-0.28.5-md`。RW2 走 `Rw2Parser::decode`，不调用会并入预览 JPEG 的 `readMetadata`
+- 回收站只做预检和可替换的假移动，不调用 `IFileOperation`。`NumberOfLinks > 1` 整批拒绝
+
+`cargo test` 需要先运行 `vcvars64.bat`，因为时间桥要链接这份 exiv2。
+
 ## 未做
 
 - wgpu / winit 界面
@@ -50,7 +64,7 @@ decription: Windows 初版构建说明
 cargo test
 ```
 
-两个 crate 都要过：`crates/pickpick-core`、`crates/pickpick-rules`。库代码没有 `unsafe`。
+三个 crate 都要过：`crates/pickpick-core`、`crates/pickpick-rules`、`crates/pickpick-platform`。前两个没有 `unsafe`。平台 crate 调用 Win32 和 exiv2。先运行 `vcvars64.bat`，再在 `windows/` 执行 `cargo test`。
 
 单独编译空桩（不要把目标文件留在仓库里）：
 

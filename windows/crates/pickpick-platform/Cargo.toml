@@ -1,0 +1,30 @@
+# version: 1.0
+# author: wilbur
+# decription: pickpick-platform 包清单
+
+[package]
+name = "pickpick-platform"
+version = "0.1.0"
+edition = "2021"
+description = "pickpick Windows 顶层扫描、拍摄时间与回收站预检"
+publish = false
+build = "build.rs"
+
+[dependencies]
+pickpick-core = { path = "../pickpick-core" }
+pickpick-rules = { path = "../pickpick-rules" }
+sha2 = "0.10"
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Storage_FileSystem",
+    "Win32_Security",
+    "Win32_System_Com",
+    "Win32_System_IO",
+    "Win32_System_Time",
+    "Win32_System_SystemInformation",
+    "Win32_System_SystemServices",
+    "Win32_UI_Shell",
+] }
+
+[build-dependencies]
+cc = "1.2"

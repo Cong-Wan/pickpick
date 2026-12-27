@@ -7,4 +7,5 @@ resolver = "2"
 members = [
     "crates/pickpick-core",
     "crates/pickpick-rules",
+    "crates/pickpick-platform",
 ]
