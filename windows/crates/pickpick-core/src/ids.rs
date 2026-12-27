@@ -10,6 +10,12 @@
 
 use sha2::{Digest, Sha256};
 
+use crate::review::GroupKind;
+
+/// 调用方提供的会话标识。不在这里随机生成，测试才能对上同一个值。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
+pub struct SessionId(pub u128);
+
 pub fn library_id(final_path: &str) -> String {
     let folded = final_path.to_ascii_lowercase();
     hash_fields(&[folded.as_str()])
@@ -30,6 +36,34 @@ pub fn photo_id<S: AsRef<str>>(library_id: &str, relative_paths: &[S]) -> String
 
 pub fn normalize_relative_path(path: &str) -> String {
     path.replace('/', "\\").to_ascii_lowercase()
+}
+
+/// 正常组用 `normal`。相似组用 `sampleSimilar`，和 `stableGroupId` 一样。
+/// 成员先排序再进标识，组内顺序不改变 ID。
+pub fn stable_group_id(kind: GroupKind, library_id: &str, day_key: &str, member_ids: &[String]) -> String {
+    let namespace = match kind {
+        GroupKind::Normal => "normal",
+        GroupKind::Similar => "sampleSimilar",
+    };
+    hash_with_sorted_members(&[namespace, library_id, day_key], member_ids)
+}
+
+/// 移入废纸篓后重建的当前选片组。不参与发布校验。
+pub fn selection_group_id(kind: GroupKind, library_id: &str, day_key: &str, member_ids: &[String]) -> String {
+    let kind_name = match kind {
+        GroupKind::Normal => "normal",
+        GroupKind::Similar => "similar",
+    };
+    hash_with_sorted_members(&["selection", kind_name, library_id, day_key], member_ids)
+}
+
+fn hash_with_sorted_members(prefix: &[&str], member_ids: &[String]) -> String {
+    let mut members: Vec<&str> = member_ids.iter().map(String::as_str).collect();
+    members.sort_unstable();
+    let mut fields = Vec::with_capacity(prefix.len() + members.len());
+    fields.extend_from_slice(prefix);
+    fields.extend(members);
+    hash_fields(&fields)
 }
 
 fn hash_fields(fields: &[&str]) -> String {
@@ -75,5 +109,22 @@ mod tests {
         assert_ne!(first, only_jpeg);
         let other_library = photo_id("other-library", &["Trip/IMG.JPG", "Trip/IMG.RW2"]);
         assert_ne!(first, other_library);
+    }
+
+    #[test]
+    fn group_id_sorts_members_and_selection_id_is_different() {
+        let members = vec!["4139".to_string(), "4138".to_string()];
+        let forward = stable_group_id(GroupKind::Similar, "lib", "2024-06-18", &members);
+        let backward = vec!["4138".to_string(), "4139".to_string()];
+        assert_eq!(forward, stable_group_id(GroupKind::Similar, "lib", "2024-06-18", &backward));
+        assert_ne!(
+            forward,
+            stable_group_id(GroupKind::Normal, "lib", "2024-06-18", &backward)
+        );
+        assert_ne!(
+            forward,
+            selection_group_id(GroupKind::Similar, "lib", "2024-06-18", &backward)
+        );
+        assert_eq!(forward.len(), 64);
     }
 }
