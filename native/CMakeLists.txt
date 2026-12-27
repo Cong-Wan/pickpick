@@ -1,6 +1,6 @@
 # version: 1.0
 # author: wilbur
-# decription: Windows 上构建 similarityCore 与 clusteringCheck
+# decription: Windows 上构建 similarityCore、clusteringCheck，并在文件存在时链入 CUDA 近邻与 RAW 显影
 
 cmake_minimum_required(VERSION 3.20)
 
@@ -16,7 +16,7 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
 if(MSVC)
-    add_compile_options(/utf-8)
+    add_compile_options($<$<COMPILE_LANGUAGE:CXX>:/utf-8>)
 endif()
 
 if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
@@ -61,8 +61,32 @@ target_include_directories(pickpickBridge
 )
 target_link_libraries(pickpickBridge PUBLIC similarityCore "${PICKPICK_LIBJPEG_LIB}")
 if(MSVC)
-    target_compile_options(pickpickBridge PRIVATE /W4)
+    target_compile_options(pickpickBridge PRIVATE $<$<COMPILE_LANGUAGE:CXX>:/W4>)
 endif()
 
 add_executable(abiCheck bridge/abi_check.cpp)
 target_link_libraries(abiCheck PRIVATE pickpickBridge)
+
+# pickpickBridge 已经定义。文件不在就跳过，不要求每台机器都带上这两份脚本。
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/cuda.cmake")
+    include("${CMAKE_CURRENT_SOURCE_DIR}/cuda.cmake")
+endif()
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/raw.cmake")
+    include("${CMAKE_CURRENT_SOURCE_DIR}/raw.cmake")
+endif()
+# enable_language(CUDA) 会把已有目标的架构留成缓存里的 75。近邻目标上才是探测后的完整列表。
+set(_pickpickCudaArch "")
+if(TARGET pickpickCudaNeighbor)
+    get_target_property(_pickpickCudaArch pickpickCudaNeighbor CUDA_ARCHITECTURES)
+endif()
+if(NOT _pickpickCudaArch OR _pickpickCudaArch MATCHES "NOTFOUND")
+    set(_pickpickCudaArch "${CMAKE_CUDA_ARCHITECTURES}")
+endif()
+if(_pickpickCudaArch AND NOT _pickpickCudaArch MATCHES "NOTFOUND")
+    if(TARGET pickpickBridge)
+        set_property(TARGET pickpickBridge PROPERTY CUDA_ARCHITECTURES "${_pickpickCudaArch}")
+    endif()
+    if(TARGET rawDevelopCheck)
+        set_property(TARGET rawDevelopCheck PROPERTY CUDA_ARCHITECTURES "${_pickpickCudaArch}")
+    endif()
+endif()

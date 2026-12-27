@@ -12,6 +12,8 @@
 //!   撤回只在修订号仍等于该步记录值时恢复喜欢。
 //! - `keep` / `keep_both` 的喜欢参数是“不改”，原有喜欢留下来。
 //! - 待选多于两张时，`keep_both` 没有合法模板就不写历史。模板弹窗本身不进 `ReviewBook`。
+//! - `clear_delete_mark` 只把 `deleted` 改回 `pending`，不改喜欢，也不增加 `like_revision`。
+//! - 撤回时若喜欢修订号已经变过，不把喜欢打回去。
 
 use std::collections::BTreeMap;
 
@@ -400,6 +402,156 @@ impl ReviewBook {
         self.groups.insert(group.id.clone(), group_state);
         Some(outcome)
     }
+
+    /// 只取消删除标记。不是 `deleted` 时返回 false，本子不变。
+    pub fn clear_delete_mark(&mut self, photo_id: &str) -> bool {
+        let mut state = self.photo(photo_id);
+        if state.disposition != Disposition::Deleted {
+            return false;
+        }
+        state.disposition = Disposition::Pending;
+        self.photos.insert(photo_id.to_string(), state);
+        true
+    }
+
+    /// 按给出的顺序取消删除标记。喜欢和喜欢修订号保持原样。
+    pub fn clear_selected_delete_marks(&mut self, photo_ids: &[String]) -> usize {
+        let mut cleared = 0;
+        for id in photo_ids {
+            if self.clear_delete_mark(id) {
+                cleared += 1;
+            }
+        }
+        cleared
+    }
+
+    pub fn preview_ids(&self, order: &[String], favorites_only: bool) -> Vec<String> {
+        if !favorites_only {
+            return order.to_vec();
+        }
+        order.iter().filter(|id| self.photo(id).liked).cloned().collect()
+    }
+
+    /// 新快照里还在、并且种类和成员都没变的组，保留模板和历史。
+    /// 组没了就丢掉组状态。照片上的喜欢和删除标记不在这里清。
+    pub fn reconcile(&mut self, old_groups: &[ReviewGroup], new_groups: &[ReviewGroup]) {
+        let mut previous = BTreeMap::new();
+        for group in old_groups {
+            previous.insert(group.id.as_str(), group);
+        }
+        let mut groups = BTreeMap::new();
+        for group in new_groups {
+            let Some(mut state) = self.groups.get(&group.id).cloned() else {
+                continue;
+            };
+            let same = previous.get(group.id.as_str()).is_some_and(|old| {
+                old.kind == group.kind && old.member_ids == group.member_ids
+            });
+            if !same {
+                state.template_photo_id = None;
+                state.history.clear();
+            }
+            groups.insert(group.id.clone(), state);
+        }
+        self.groups = groups;
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct ViewerState {
+    pub photo_id: Option<String>,
+    pub index: Option<usize>,
+    pub favorites_only: bool,
+}
+
+pub fn viewer_position(order: &[String], viewer: &ViewerState, book: &ReviewBook) -> Option<usize> {
+    let ids = book.preview_ids(order, viewer.favorites_only);
+    if let Some(id) = &viewer.photo_id {
+        if let Some(index) = ids.iter().position(|item| item == id) {
+            return Some(index);
+        }
+    }
+    viewer.index
+}
+
+pub fn correct_viewer(
+    order: &[String],
+    viewer: &mut ViewerState,
+    book: &ReviewBook,
+    previous_index: Option<usize>,
+) {
+    let ids = book.preview_ids(order, viewer.favorites_only);
+    if let Some(id) = viewer.photo_id.clone() {
+        if let Some(index) = ids.iter().position(|item| item == &id) {
+            viewer.photo_id = Some(id);
+            viewer.index = Some(index);
+            return;
+        }
+    }
+    if ids.is_empty() {
+        viewer.photo_id = None;
+        viewer.index = None;
+        return;
+    }
+    let index = previous_index.map(|value| value.min(ids.len() - 1)).unwrap_or(0);
+    viewer.photo_id = Some(ids[index].clone());
+    viewer.index = Some(index);
+}
+
+pub fn sync_viewer(order: &[String], viewer: &mut ViewerState, book: &ReviewBook) {
+    let previous = viewer.index;
+    correct_viewer(order, viewer, book, previous);
+}
+
+pub fn set_favorites_only(favorites_only: bool, order: &[String], viewer: &mut ViewerState, book: &ReviewBook) {
+    viewer.favorites_only = favorites_only;
+    let ids = book.preview_ids(order, favorites_only);
+    if let Some(id) = viewer.photo_id.clone() {
+        if let Some(index) = ids.iter().position(|item| item == &id) {
+            viewer.index = Some(index);
+            return;
+        }
+    }
+    viewer.photo_id = ids.first().cloned();
+    viewer.index = if ids.is_empty() { None } else { Some(0) };
+}
+
+pub fn toggle_like_with_viewer(photo_id: &str, order: &[String], viewer: &mut ViewerState, book: &mut ReviewBook) {
+    let previous = viewer_position(order, viewer, book);
+    book.toggle_like(photo_id);
+    correct_viewer(order, viewer, book, previous);
+}
+
+pub fn apply_with_viewer(
+    book: &mut ReviewBook,
+    decision: Decision,
+    group: &ReviewGroup,
+    template_id: Option<&str>,
+    order: &[String],
+    viewer: &mut ViewerState,
+) -> Option<ApplyOutcome> {
+    let previous = viewer_position(order, viewer, book);
+    let outcome = if decision == Decision::KeepBoth && template_id.is_some() {
+        book.apply_inner(decision, group, template_id)?
+    } else {
+        book.apply(decision, group)?
+    };
+    correct_viewer(order, viewer, book, previous);
+    Some(outcome)
+}
+
+pub fn undo_with_viewer(
+    book: &mut ReviewBook,
+    group: &ReviewGroup,
+    order: &[String],
+    viewer: &mut ViewerState,
+) -> bool {
+    let previous = viewer_position(order, viewer, book);
+    if !book.undo(group) {
+        return false;
+    }
+    correct_viewer(order, viewer, book, previous);
+    true
 }
 
 #[cfg(test)]
@@ -730,5 +882,96 @@ mod tests {
         let before = book.clone();
         assert!(!book.undo(&similar));
         assert_eq!(book, before);
+    }
+
+    #[test]
+    fn clear_delete_mark_does_not_touch_like_or_revision() {
+        let g = normal();
+        let mut book = ReviewBook::default();
+        book.toggle_like("4142");
+        book.apply(Decision::Delete, &g).unwrap();
+        assert!(!book.photo("4142").liked);
+        assert_eq!(book.photo("4142").like_revision, 1);
+        let before = book.clone();
+        assert!(!book.clear_delete_mark("4145"));
+        assert_eq!(book, before);
+        assert!(book.clear_delete_mark("4142"));
+        assert_eq!(book.photo("4142").disposition, Disposition::Pending);
+        assert!(!book.photo("4142").liked);
+        assert_eq!(book.photo("4142").like_revision, 1);
+        assert!(book.group_review(&g.id).history.len() == 1);
+
+        let ids = names(&["4142", "missing", "4145"]);
+        book.apply(Decision::Delete, &g).unwrap();
+        book.apply(Decision::Delete, &g).unwrap();
+        assert_eq!(book.clear_selected_delete_marks(&ids), 2);
+        assert_eq!(book.photo("4142").disposition, Disposition::Pending);
+        assert_eq!(book.photo("4145").disposition, Disposition::Pending);
+        assert_eq!(book.photo("4142").like_revision, 1);
+        assert!(!book.photo("4145").liked);
+    }
+
+    #[test]
+    fn reconcile_keeps_history_only_when_the_group_is_unchanged() {
+        let g = normal();
+        let mut book = ReviewBook::default();
+        book.toggle_like("4142");
+        book.apply(Decision::Keep, &g).unwrap();
+        let mut rotated = book.group_review(&g.id);
+        rotated.rotation = 90;
+        book.groups.insert(g.id.clone(), rotated);
+
+        let mut changed = g.clone();
+        changed.member_ids.pop();
+        book.reconcile(&[g.clone()], &[changed]);
+        assert!(book.group_review(&g.id).history.is_empty());
+        assert!(book.group_review(&g.id).template_photo_id.is_none());
+        assert_eq!(book.group_review(&g.id).rotation, 90);
+        assert!(book.photo("4142").liked);
+
+        book.apply(Decision::Keep, &g).unwrap();
+        let other = group("gone", GroupKind::Normal, &["1"]);
+        book.groups.insert(other.id.clone(), GroupReviewState::default());
+        book.reconcile(&[g.clone(), other.clone()], &[g.clone()]);
+        assert_eq!(book.group_review(&g.id).history.len(), 1);
+        assert!(book.group_review(&other.id).history.is_empty());
+        assert!(book.groups.get(&other.id).is_none());
+    }
+
+    #[test]
+    fn favorites_only_corrects_position_without_restoring_like() {
+        let order = names(&["4142", "4145", "4146"]);
+        let mut book = ReviewBook::default();
+        book.toggle_like("4142");
+        book.toggle_like("4145");
+        book.toggle_like("4146");
+        let mut viewer = ViewerState {
+            photo_id: Some(s("4145")),
+            index: Some(1),
+            favorites_only: true,
+        };
+        assert_eq!(book.preview_ids(&order, true), order);
+        toggle_like_with_viewer("4145", &order, &mut viewer, &mut book);
+        assert!(!book.photo("4145").liked);
+        assert_eq!(book.photo("4145").like_revision, 2);
+        assert_eq!(viewer.photo_id.as_deref(), Some("4146"));
+        assert_eq!(viewer.index, Some(1));
+
+        set_favorites_only(false, &order, &mut viewer, &book);
+        assert!(!viewer.favorites_only);
+        assert_eq!(viewer.photo_id.as_deref(), Some("4146"));
+        assert_eq!(viewer.index, Some(2));
+
+        viewer.photo_id = Some(s("4145"));
+        viewer.index = Some(1);
+        set_favorites_only(true, &order, &mut viewer, &book);
+        assert_eq!(viewer.photo_id.as_deref(), Some("4142"));
+        assert_eq!(viewer.index, Some(0));
+
+        book.toggle_like("4142");
+        book.toggle_like("4146");
+        sync_viewer(&order, &mut viewer, &book);
+        assert!(viewer.photo_id.is_none());
+        assert!(viewer.index.is_none());
     }
 }

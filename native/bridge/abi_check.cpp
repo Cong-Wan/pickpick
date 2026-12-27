@@ -3,6 +3,7 @@
 // decription: C ABI 分组与直接 analyze 的对照检查
 
 #include "c_api.h"
+#include "cuda_neighbor_matcher.h"
 #include "win_image_source.h"
 
 #include "similarityCore/similarityAnalyzer.h"
@@ -11,13 +12,18 @@
 #define NOMINMAX
 #include <windows.h>
 
+#include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <limits>
+#include <mutex>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -25,6 +31,8 @@ namespace {
 int gFailures = 0;
 
 void fail(const std::string& message) {
+    static std::mutex mutex;
+    std::lock_guard<std::mutex> lock(mutex);
     std::cerr << message << '\n';
     gFailures += 1;
 }
@@ -358,14 +366,231 @@ void checkPreview(const std::filesystem::path& path) {
     }
 }
 
+constexpr int kColumns = 128;
+constexpr int kKept = 8;
+constexpr int kRanked = 9;
+
+float squaredL2(const float* left, const float* right) {
+    float s0 = 0.0f;
+    float s1 = 0.0f;
+    float s2 = 0.0f;
+    float s3 = 0.0f;
+    float s4 = 0.0f;
+    float s5 = 0.0f;
+    float s6 = 0.0f;
+    float s7 = 0.0f;
+    for (int offset = 0; offset < kColumns; offset += 8) {
+        const float d0 = left[offset + 0] - right[offset + 0];
+        const float d1 = left[offset + 1] - right[offset + 1];
+        const float d2 = left[offset + 2] - right[offset + 2];
+        const float d3 = left[offset + 3] - right[offset + 3];
+        const float d4 = left[offset + 4] - right[offset + 4];
+        const float d5 = left[offset + 5] - right[offset + 5];
+        const float d6 = left[offset + 6] - right[offset + 6];
+        const float d7 = left[offset + 7] - right[offset + 7];
+        s0 += d0 * d0;
+        s1 += d1 * d1;
+        s2 += d2 * d2;
+        s3 += d3 * d3;
+        s4 += d4 * d4;
+        s5 += d5 * d5;
+        s6 += d6 * d6;
+        s7 += d7 * d7;
+    }
+    return ((s0 + s1) + (s2 + s3)) + ((s4 + s5) + (s6 + s7));
+}
+
+std::vector<int> cpuTopIndices(const float* query, int queryRows, std::size_t queryStride, const float* train, int trainRows,
+                               std::size_t trainStride) {
+    std::vector<int> indices(static_cast<std::size_t>(queryRows) * kKept, -1);
+    for (int row = 0; row < queryRows; ++row) {
+        float bestDistance[kRanked];
+        int bestIndex[kRanked];
+        for (int slot = 0; slot < kRanked; ++slot) {
+            bestDistance[slot] = std::numeric_limits<float>::infinity();
+            bestIndex[slot] = -1;
+        }
+        const float* queryRow = query + static_cast<std::size_t>(row) * queryStride;
+        for (int trainRow = 0; trainRow < trainRows; ++trainRow) {
+            const float distance = squaredL2(queryRow, train + static_cast<std::size_t>(trainRow) * trainStride);
+            if (!std::isfinite(distance)) {
+                continue;
+            }
+            int position = kRanked;
+            for (int slot = 0; slot < kRanked; ++slot) {
+                if (bestIndex[slot] < 0 || distance < bestDistance[slot] ||
+                    (distance == bestDistance[slot] && trainRow < bestIndex[slot])) {
+                    position = slot;
+                    break;
+                }
+            }
+            if (position < kRanked) {
+                for (int slot = kRanked - 1; slot > position; --slot) {
+                    bestDistance[slot] = bestDistance[slot - 1];
+                    bestIndex[slot] = bestIndex[slot - 1];
+                }
+                bestDistance[position] = distance;
+                bestIndex[position] = trainRow;
+            }
+        }
+        const int keep = std::min(kKept, trainRows);
+        for (int slot = 0; slot < keep; ++slot) {
+            indices[static_cast<std::size_t>(row) * kKept + static_cast<std::size_t>(slot)] = bestIndex[slot];
+        }
+    }
+    return indices;
+}
+
+std::vector<float> makeDescriptors(int rows, std::size_t stride, int seed) {
+    std::vector<float> data(static_cast<std::size_t>(rows) * stride, 0.0f);
+    for (int row = 0; row < rows; ++row) {
+        for (int column = 0; column < kColumns; ++column) {
+            data[static_cast<std::size_t>(row) * stride + static_cast<std::size_t>(column)] =
+                static_cast<float>((row * 17 + column * 3 + seed * 13) % 23);
+        }
+    }
+    return data;
+}
+
+void expectIndices(const pickpick::similarity::neighborDirectionResult& direction, const std::vector<int>& cpu, int rows, int trainRows,
+                   const std::string& label) {
+    const int keep = std::min(kKept, trainRows);
+    if (direction.rows != rows || direction.trainRows != trainRows || direction.candidateCount != keep) {
+        fail(label + " 的候选元数据不一致");
+        return;
+    }
+    for (int row = 0; row < rows; ++row) {
+        for (int slot = 0; slot < kKept; ++slot) {
+            const int actual =
+                direction.candidates[static_cast<std::size_t>(row) * kKept + static_cast<std::size_t>(slot)].index;
+            const int expected = slot < keep ? cpu[static_cast<std::size_t>(row) * kKept + static_cast<std::size_t>(slot)] : -1;
+            if (actual != expected) {
+                fail(label + " 行 " + std::to_string(row) + " 槽 " + std::to_string(slot) + " 下标 " + std::to_string(actual) +
+                     "，CPU 为 " + std::to_string(expected));
+                return;
+            }
+        }
+    }
+}
+
+void checkNeighborIndices(bool cudaSelected) {
+    constexpr int kQueryRows = 18;
+    constexpr int kTrainRows = 21;
+    constexpr std::size_t kQueryStride = 136;
+    constexpr std::size_t kTrainStride = 128;
+    std::vector<float> query = makeDescriptors(kQueryRows, kQueryStride, 2);
+    std::vector<float> train = makeDescriptors(kTrainRows, kTrainStride, 5);
+    std::memcpy(train.data() + 3 * kTrainStride, train.data(), kColumns * sizeof(float));
+    std::memcpy(query.data(), train.data(), kColumns * sizeof(float));
+    const std::vector<int> forwardCpu =
+        cpuTopIndices(query.data(), kQueryRows, kQueryStride, train.data(), kTrainRows, kTrainStride);
+    const std::vector<int> backwardCpu =
+        cpuTopIndices(train.data(), kTrainRows, kTrainStride, query.data(), kQueryRows, kQueryStride);
+    const std::vector<int> forwardAgain =
+        cpuTopIndices(query.data(), kQueryRows, kQueryStride, train.data(), kTrainRows, kTrainStride);
+    if (forwardCpu != forwardAgain) {
+        fail("CPU 前 8 名下标不稳定");
+        return;
+    }
+    if (forwardCpu[0] != 0 || forwardCpu[1] != 3) {
+        fail("距离并列时应先保留较小下标");
+        return;
+    }
+
+    const pickpick::similarity::neighborMatcherSelection selection = pickpick::bridge::selectCudaNeighborMatcherFromEnvironment();
+    if (!selection.matcher) {
+        if (cudaSelected) {
+            fail("探针选中 CUDA 但匹配器不可用");
+            return;
+        }
+        std::cout << "近邻检查走 CPU\n";
+        std::vector<float> smallQuery = makeDescriptors(4, kColumns, 1);
+        std::vector<float> smallTrain = makeDescriptors(6, kColumns, 4);
+        const std::vector<int> small =
+            cpuTopIndices(smallQuery.data(), 4, kColumns, smallTrain.data(), 6, kColumns);
+        if (small.size() != 4u * kKept || small[0] < 0) {
+            fail("没有 CUDA 时 CPU 前 8 名应仍可计算");
+        }
+        return;
+    }
+    std::cout << "近邻检查走 CUDA " << selection.matcher->deviceName() << '\n';
+    if (selection.matcher->backendName() != "cuda") {
+        fail("backendName 应为 cuda，实际 " + selection.matcher->backendName());
+        return;
+    }
+
+    pickpick::similarity::descriptorView queryView;
+    queryView.data = query.data();
+    queryView.rows = kQueryRows;
+    queryView.columns = kColumns;
+    queryView.rowStride = kQueryStride;
+    pickpick::similarity::descriptorView trainView;
+    trainView.data = train.data();
+    trainView.rows = kTrainRows;
+    trainView.columns = kColumns;
+    trainView.rowStride = kTrainStride;
+    const auto compareOnce = [&]() {
+        pickpick::similarity::neighborPairResult result;
+        if (!selection.matcher->searchPair(queryView, trainView, nullptr, result) || !result.succeeded) {
+            fail("CUDA searchPair 失败: " + result.error);
+            return;
+        }
+        expectIndices(result.forward, forwardCpu, kQueryRows, kTrainRows, "正向");
+        expectIndices(result.backward, backwardCpu, kTrainRows, kQueryRows, "反向");
+    };
+    compareOnce();
+    std::vector<std::thread> workers;
+    for (int index = 0; index < 4; ++index) {
+        workers.emplace_back(compareOnce);
+    }
+    for (std::thread& worker : workers) {
+        worker.join();
+    }
+
+    std::vector<float> shortRow(kColumns, 1.0f);
+    pickpick::similarity::descriptorView shortView;
+    shortView.data = shortRow.data();
+    shortView.rows = 1;
+    shortView.columns = kColumns;
+    shortView.rowStride = kColumns;
+    pickpick::similarity::neighborPairResult shortResult;
+    if (!selection.matcher->searchPair(shortView, trainView, nullptr, shortResult) || !shortResult.succeeded ||
+        shortResult.dispatches != 0) {
+        fail("任一侧少于 2 行时不应启动内核");
+    }
+
+    pickpick::similarity::cancelToken cancel;
+    cancel.cancel();
+    pickpick::similarity::neighborPairResult cancelled;
+    if (selection.matcher->searchPair(queryView, trainView, &cancel, cancelled) || !cancelled.cancelled) {
+        fail("发射前取消应返回 cancelled");
+    }
+    compareOnce();
+
+    char saved[128];
+    const DWORD savedLength = GetEnvironmentVariableA("PICKPICK_MATCHER", saved, static_cast<DWORD>(sizeof(saved)));
+    const bool hadMatcher = savedLength > 0 && savedLength < sizeof(saved);
+    SetEnvironmentVariableA("PICKPICK_MATCHER", "cpu");
+    const pickpick::similarity::neighborMatcherSelection cpuSelection = pickpick::bridge::selectCudaNeighborMatcherFromEnvironment();
+    if (cpuSelection.matcher) {
+        fail("PICKPICK_MATCHER=cpu 时不应创建 CUDA 匹配器");
+    }
+    if (hadMatcher) {
+        SetEnvironmentVariableA("PICKPICK_MATCHER", saved);
+    } else {
+        SetEnvironmentVariableA("PICKPICK_MATCHER", nullptr);
+    }
+}
+
 }  // namespace
 
 int main() {
     SetEnvironmentVariableA("PICKPICK_CANDIDATE", "hybrid");
     const pickpick_matcher_probe_result probe = pickpick_matcher_probe();
-    if (probe.cuda_selected != 0) {
-        fail("未链接 CUDA 时探针不应选中 CUDA");
+    if (probe.cuda_selected != 0 && (probe.device_name[0] == '\0' || probe.compute_major < 6)) {
+        fail("选中 CUDA 时设备信息不完整");
     }
+    checkNeighborIndices(probe.cuda_selected != 0);
     pickpick_analyze_result empty{};
     if (pickpick_analyze_wait(nullptr, &empty) != 6) {
         fail("空句柄等待应返回 6");
