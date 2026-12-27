@@ -56,6 +56,20 @@ g++ -std=c++20 -Wall -Wextra -c native/bridge/c_api.cpp -o /tmp/pickpick_c_api.o
 - `PICKPICK_RAW`：`auto` / `cpu` / `cuda`
 - `PICKPICK_CANDIDATE`：`full` / `timeLayout` / `hybrid`，缺省 `hybrid`
 
+## 本机工具链
+
+Rust 1.101.0，宿主 `x86_64-pc-windows-msvc`。OpenCV 4.14.0 用 VS 2022 Build Tools 的 `cl.exe` 静态编出，运行库 `/MD`，安装在仓库外的 `C:/Users/wilbur/Documents/third_party/opencv-4.14.0-msvc`。组件是 `core imgproc imgcodecs features2d calib3d`，`features2d` 带上了它依赖的 `flann`。libjpeg-turbo 的 NASM SIMD 在这份 CMake 4.4 上会把 `MSVC_RUNTIME_LIBRARY` 套到汇编目标，所以关闭了 `ENABLE_LIBJPEG_TURBO_SIMD`。SIFT 仍在 `features2d` 里。
+
+在已经调用过 `vcvars64.bat` 的终端，于仓库根目录：
+
+```text
+cmake -G Ninja -S native -B build/native -DCMAKE_BUILD_TYPE=Release
+ninja -C build/native
+build/native/similarityCore/clusteringCheck.exe
+```
+
+`clusteringCheck` 已在本机跑过，输出是「全部通过」。`similarityCore.lib` 的默认库是 `MSVCRT`，没有 `LIBCMT`。`clusteringCheck.exe` 依赖 `VCRUNTIME140.dll` 和 UCRT，不包含 Mach-O。
+
 ## 与 Mac 源码有意不同的两处
 
 - 配对键按 ASCII 小写折叠主文件名。`Rose.JPG` 与 `rose.RW2` 是一张。Mac 扫描器的配对键区分大小写。

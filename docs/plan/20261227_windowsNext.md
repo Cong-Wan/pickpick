@@ -70,18 +70,11 @@ SSH 公钥已登录为 `Cong-Wan`。初版已放入本分支：纯规则在 `win
 
 ### W1 工具链
 
-1. 安装 Rust stable，目标 `x86_64-pc-windows-msvc`，不启用 `crt-static`。
-2. 用 VS 2022 Build Tools 的 x64 开发者环境跑 CMake，生成器 Ninja 或 Visual Studio 2022。
-3. 另编 OpenCV 4.14.0，运行库 `/MD`（Debug `/MDd`），组件 `core imgproc imgcodecs features2d calib3d`，打开主库 SIFT。安装到仓库外或 `windows/third_party/opencv`，不替换 `3rdPart/opencv`。
-4. 在 `windows/` 执行 `cargo test`，确认初版测试在本机通过。
+已完成。Rust 1.101.0，`x86_64-pc-windows-msvc`。`windows/` 下 `cargo test` 为 25 项通过。OpenCV 4.14.0 安装在 `C:/Users/wilbur/Documents/third_party/opencv-4.14.0-msvc`，静态库，`/MD`，没有替换 `3rdPart/opencv`。
 
 ### W2 编过核心（方案 P0）
 
-1. 新增 `native/CMakeLists.txt`：`add_subdirectory(similarityCore)`。
-2. MSVC 上给核心 `/W4`，不把现有 `-Wall -Wextra` 传给 MSVC。Apple 分支保持原样。
-3. 只在 Debug 给 `similarityCore` 这个目标私有定义 `NDEBUG`。
-4. 编出 `clusteringCheck` 并跑通。
-5. `dumpbin /directives` 确认没有 Mach-O，没有 `/MT` 与 `/MD` 混链。
+已完成。`native/CMakeLists.txt` 编过 `similarityCore` 和 `clusteringCheck`，检查程序输出「全部通过」。MSVC 使用 `/W4` 与 `/utf-8`，Apple 仍是 `-Wall -Wextra`。Debug 给核心私有 `NDEBUG`。`clusteringCheck.exe` 依赖动态 CRT。`candidatePlanner.cpp` 的位数统计改为 `std::popcount`，因为 MSVC 没有 `__builtin_popcountll`，计数值相同。下一步从 W3 开始。
 
 ### W3 真实 C ABI 与 JPG 分析（方案 P1）
 

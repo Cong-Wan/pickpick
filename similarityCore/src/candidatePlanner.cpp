@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
@@ -238,7 +239,8 @@ candidatePlan buildCandidatePlan(const dayBatch& batch, const std::vector<const 
 
     // 感知哈希通道（可选）
     if (retrieval.pHashEnabled && retrieval.pHashTopK > 0) {
-        auto bits = [](std::uint64_t value) { return static_cast<int>(__builtin_popcountll(value)); };
+        // MSVC 没有 __builtin_popcountll。C++20 std::popcount 对同一无符号值给出相同的 1 的个数。
+        auto bits = [](std::uint64_t value) { return std::popcount(value); };
         for (std::size_t left = 0; left < count; ++left) {
             if (failed[left] != 0 || signatures[left] == nullptr) {
                 continue;

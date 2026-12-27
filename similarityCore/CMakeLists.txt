@@ -44,7 +44,11 @@ target_link_libraries(similarityCore PUBLIC ${OpenCV_LIBS})
 if(APPLE)
     target_link_libraries(similarityCore PUBLIC "-framework Accelerate")
 endif()
-target_compile_options(similarityCore PRIVATE -Wall -Wextra)
+if(MSVC)
+    target_compile_options(similarityCore PRIVATE /W4)
+else()
+    target_compile_options(similarityCore PRIVATE -Wall -Wextra)
+endif()
 
 # 分区、聚类与分组的集成检查
 add_executable(clusteringCheck checks/clusteringCheck.cpp)
