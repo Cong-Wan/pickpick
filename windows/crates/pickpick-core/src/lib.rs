@@ -16,6 +16,7 @@ mod models;
 mod partition;
 mod review;
 mod route;
+mod trash_map;
 mod validate;
 
 pub use grouping_validate::{publish_if_valid, validate_request, validate_snapshot};
@@ -32,4 +33,8 @@ pub use review::{
     ReviewCounts, ReviewGroup, ReviewStep, ViewerState,
 };
 pub use route::*;
+pub use trash_map::{
+    build_trash_publish, build_trash_restore, TrashPublishInput, TrashPublishPlan, TrashPublished, TrashRestoreInput,
+    TrashRestorePlan, TrashRestorePublished, TrashSourceChange,
+};
 pub use validate::{validate_grouping, DraftDay, DraftGroup};

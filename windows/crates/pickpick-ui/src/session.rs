@@ -5,18 +5,25 @@
 //! 按键先交给 `map_key` 和 `PressCommit`，再调用选片事务。
 //! 这里不自己判断 A、D、方向键代表哪一个决定。
 //! 示例图库发布预置分组，不调用分析 C ABI，也不调用回收站移动。
+//! 已经导入的真实图库在确认清单后才调用 `IFileOperation`。
 
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::PathBuf;
 
 use pickpick_core::{
-    publish_if_valid, apply_with_viewer, set_favorites_only, toggle_like_with_viewer, undo_with_viewer, AppDialog,
-    AppRoute, Decision, Disposition, GroupKind, GroupingSnapshot, GroupingSource, LibraryManifest, LibraryMode,
-    ModeContext, PhotoAsset, ReviewBook, ReviewGroup, SessionId, SessionTokens, ViewerState,
+    apply_with_viewer, build_trash_publish, build_trash_restore, publish_if_valid, set_favorites_only,
+    toggle_like_with_viewer, undo_with_viewer, AcceptedLibrary, AppDialog, AppRoute, Decision, Disposition, GroupKind,
+    GroupingSnapshot, GroupingSource, LibraryManifest, LibraryMode, ModeContext, PhotoAsset, ReviewBook, ReviewGroup,
+    SessionId, SessionTokens, TrashFileStatus, TrashPublishInput, TrashPublishPlan, TrashRestoreFileStatus,
+    TrashRestoreInput, TrashRestorePlan, ViewerState,
 };
 use pickpick_ffi::native_analyze_status;
-use pickpick_platform::{scan_directory, system_folder_dialog, ImportZone, ScanOptions};
+use pickpick_platform::{
+    execute_recycle, probe_trash_child, refresh_directory, scan_directory, shell_recycle_move, shell_restore_recorded,
+    system_folder_dialog, DirectoryIdentity, FileIdentity, ImportZone, ScanOptions, TrackedSource, TrashFileOutcome,
+    TrashRoot, TrashTarget,
+};
 use pickpick_rules::{
     map_blank_click, map_key, DialogKind, InputAction, InputContext, LogicalKey, Modifiers, PressCommit, PressContext,
     ReviewKeyDecision, Route, TemplateSide,
@@ -106,6 +113,33 @@ pub struct TrashUi {
     pub selected: BTreeSet<String>,
     pub phase: TrashPhase,
     pub moved_files: usize,
+    pub result_lines: Vec<String>,
+    pub restore_lines: Vec<String>,
+    pub recorded: Vec<RecordedTrashItem>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RecordedTrashItem {
+    pub photo_id: String,
+    pub display_name: String,
+    pub relative_name: String,
+    pub original_path: String,
+    pub recycle_path: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+struct ImportedFolder {
+    folder: PathBuf,
+    root: DirectoryIdentity,
+    sources: Vec<TrackedSource>,
+}
+
+#[derive(Clone, Debug)]
+struct PreDeleteState {
+    manifest: LibraryManifest,
+    snapshot: Option<GroupingSnapshot>,
+    reviews: ReviewBook,
+    revision: SessionId,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -148,6 +182,9 @@ pub struct Shell {
     last_control: Option<(ControlId, u128)>,
     rotations: Vec<(String, i32)>,
     group_rotations: Vec<(String, i32)>,
+    imported: Option<ImportedFolder>,
+    pending_import: Option<ImportedFolder>,
+    pre_delete: Option<PreDeleteState>,
 }
 
 impl Default for Shell {
@@ -191,7 +228,14 @@ impl Shell {
             last_control: None,
             rotations: Vec::new(),
             group_rotations: Vec::new(),
+            imported: None,
+            pending_import: None,
+            pre_delete: None,
         }
+    }
+
+    pub fn can_recycle(&self) -> bool {
+        self.imported.is_some() && !self.is_sample()
     }
 
     pub fn tokens(&self) -> SessionTokens {
@@ -397,7 +441,14 @@ impl Shell {
             Ok(library) if library.manifest.photos.is_empty() => {
                 self.notice = Some(DROP_EMPTY.to_string());
             }
-            Ok(library) => self.present_candidate(library.manifest),
+            Ok(library) => {
+                self.pending_import = Some(ImportedFolder {
+                    folder: path.to_path_buf(),
+                    root: library.root.clone(),
+                    sources: library.sources,
+                });
+                self.present_candidate(library.manifest);
+            }
             Err(error) => {
                 self.notice = Some(if error.code == 2 {
                     error.message
@@ -535,6 +586,7 @@ impl Shell {
             self.open_current_mode();
             return;
         }
+        self.pending_import = None;
         match samples::load_sample(id) {
             Ok(manifest) => self.present_candidate(manifest),
             Err(message) => self.notice = Some(message),
@@ -578,7 +630,12 @@ impl Shell {
         self.auto_kept_name = None;
         self.show_auto_kept = false;
         self.dialog = None;
+        self.pre_delete = None;
+        self.imported = self.pending_import.take();
         self.manifest = Some(manifest);
+        if self.is_sample() {
+            self.imported = None;
+        }
         true
     }
 
@@ -1031,8 +1088,8 @@ impl Shell {
                     .collect()
             })
             .unwrap_or_default();
-        let (manifest_id, operation_id, phase) = self
-            .trash
+        let previous = self.trash.clone();
+        let (manifest_id, operation_id, phase) = previous
             .as_ref()
             .map(|trash| (trash.manifest_id, trash.operation_id, trash.phase))
             .unwrap_or_else(|| (self.next_id(), self.next_id(), TrashPhase::Manifest));
@@ -1043,7 +1100,10 @@ impl Shell {
             rows,
             selected,
             phase,
-            moved_files: 0,
+            moved_files: previous.as_ref().map(|trash| trash.moved_files).unwrap_or(0),
+            result_lines: previous.as_ref().map(|trash| trash.result_lines.clone()).unwrap_or_default(),
+            restore_lines: previous.as_ref().map(|trash| trash.restore_lines.clone()).unwrap_or_default(),
+            recorded: previous.as_ref().map(|trash| trash.recorded.clone()).unwrap_or_default(),
         });
     }
 
@@ -1079,24 +1139,246 @@ impl Shell {
     }
 
     fn trash_execute(&mut self) {
-        let Some(trash) = &mut self.trash else {
+        let Some(trash) = self.trash.clone() else {
             return;
         };
         if trash.phase != TrashPhase::Confirm {
             return;
         }
-        trash.phase = TrashPhase::Result;
-        trash.moved_files = 0;
         let manifest_id = trash.manifest_id;
         let operation_id = trash.operation_id;
-        self.dialog = Some(AppDialog::TrashResult { manifest_id, operation_id });
+        if self.is_sample() || self.imported.is_none() {
+            self.finish_trash_result(manifest_id, operation_id, 0, Vec::new(), Vec::new());
+            return;
+        }
+        let imported = self.imported.clone().expect("imported");
+        let Some(manifest) = self.manifest.clone() else {
+            self.finish_trash_result(manifest_id, operation_id, 0, Vec::new(), Vec::new());
+            return;
+        };
+        let targets = trash_targets(&manifest, &imported, &trash.selected, &self.reviews);
+        let current = match refresh_directory(&imported.root.open_path) {
+            Ok(directory) => directory,
+            Err(error) => {
+                self.finish_trash_result(manifest_id, operation_id, 0, vec![error.message], Vec::new());
+                return;
+            }
+        };
+        let mut observed = Vec::new();
+        for target in &targets {
+            match probe_trash_child(&imported.root, &target.relative_name) {
+                Ok(item) => observed.push(item),
+                Err(error) => {
+                    self.finish_trash_result(manifest_id, operation_id, 0, vec![error.message], Vec::new());
+                    return;
+                }
+            }
+        }
+        let execution = execute_recycle(
+            &TrashRoot {
+                identity: imported.root.identity(),
+            },
+            &targets,
+            &current.identity(),
+            &observed,
+            shell_recycle_move,
+        );
+        let mut lines = Vec::new();
+        if let Some(message) = &execution.preflight_failure {
+            lines.push(message.clone());
+        }
+        let mut recorded = Vec::new();
+        for file in &execution.files {
+            lines.push(trash_line(file));
+            if let TrashFileStatus::Moved { result_path, .. } = &file.status {
+                recorded.push(RecordedTrashItem {
+                    photo_id: file.photo_id.clone(),
+                    display_name: file.display_name.clone(),
+                    relative_name: file.relative_name.clone(),
+                    original_path: file.original_path.clone(),
+                    recycle_path: result_path.clone(),
+                });
+            }
+        }
+        if !execution.moved_relative_names.is_empty() {
+            self.pre_delete = Some(PreDeleteState {
+                manifest: manifest.clone(),
+                snapshot: self.snapshot.clone(),
+                reviews: self.reviews.clone(),
+                revision: self.revision,
+            });
+            self.publish_after_delete(&imported, &manifest, &execution.moved_relative_names);
+        }
+        self.finish_trash_result(manifest_id, operation_id, execution.moved_relative_names.len(), lines, recorded);
     }
 
     fn trash_restore(&mut self) {
-        if let Some(trash) = &mut self.trash {
-            if trash.phase == TrashPhase::Result {
+        let Some(trash) = self.trash.clone() else {
+            return;
+        };
+        if trash.phase != TrashPhase::Result {
+            return;
+        }
+        if trash.recorded.is_empty() {
+            if let Some(trash) = &mut self.trash {
+                trash.restore_lines = vec!["没有可放回的回收站记录".to_string()];
                 trash.moved_files = 0;
             }
+            return;
+        }
+        let mut lines = Vec::new();
+        let mut restored = BTreeSet::new();
+        for item in &trash.recorded {
+            match shell_restore_recorded(&item.relative_name, &item.original_path, item.recycle_path.as_deref()) {
+                TrashRestoreFileStatus::Restored => {
+                    restored.insert(item.relative_name.clone());
+                    lines.push(format!("已放回 {}", item.relative_name));
+                }
+                TrashRestoreFileStatus::Skipped { reason } => lines.push(format!("{}：{reason}", item.relative_name)),
+                TrashRestoreFileStatus::Failed { message } => lines.push(message),
+            }
+        }
+        if !restored.is_empty() {
+            self.publish_after_restore(&restored);
+        }
+        if let Some(trash) = &mut self.trash {
+            trash.restore_lines = lines;
+            if restored.is_empty() {
+                trash.moved_files = 0;
+            }
+        }
+    }
+
+    fn finish_trash_result(
+        &mut self,
+        manifest_id: SessionId,
+        operation_id: SessionId,
+        moved: usize,
+        lines: Vec<String>,
+        recorded: Vec<RecordedTrashItem>,
+    ) {
+        if let Some(trash) = &mut self.trash {
+            trash.phase = TrashPhase::Result;
+            trash.moved_files = moved;
+            trash.result_lines = lines;
+            trash.recorded = recorded;
+        }
+        self.dialog = Some(AppDialog::TrashResult { manifest_id, operation_id });
+    }
+
+    fn publish_after_delete(&mut self, imported: &ImportedFolder, old: &LibraryManifest, moved: &[String]) {
+        let scanned = match scan_directory(&imported.folder, &ScanOptions::with_zone(ImportZone::capture())) {
+            Ok(library) => library,
+            Err(error) => {
+                self.notice = Some(error.message);
+                return;
+            }
+        };
+        let new_revision = self.next_id();
+        let operation_id = self.trash.as_ref().map(|trash| trash.operation_id).unwrap_or(new_revision);
+        let pre = self.pre_delete.clone();
+        let plan = build_trash_publish(&TrashPublishInput {
+            operation_id,
+            library_id: old.library_id.clone(),
+            old_revision: pre.as_ref().map(|item| item.revision).unwrap_or(self.revision),
+            old_root: old.root.clone(),
+            old_manifest: old.clone(),
+            old_photos: old.photos.clone(),
+            old_snapshot: pre.as_ref().and_then(|item| item.snapshot.clone()),
+            old_reviews: pre.as_ref().map(|item| item.reviews.clone()).unwrap_or_default(),
+            scanned: scanned.manifest,
+            moved_relative_names: moved.iter().cloned().collect(),
+            new_revision,
+        });
+        match plan {
+            TrashPublishPlan::Ready(published) => {
+                self.notice = Some(published.note);
+                self.manifest = Some(published.manifest);
+                self.snapshot = Some(published.snapshot);
+                self.reviews = published.reviews;
+                self.revision = new_revision;
+                if let Some(folder) = &mut self.imported {
+                    folder.root = scanned.root;
+                    folder.sources = scanned.sources;
+                }
+                self.keep_selected_day();
+                self.slots = [TextureSlot::default(), TextureSlot::default()];
+                self.sync_slots();
+            }
+            TrashPublishPlan::RootChanged { message } | TrashPublishPlan::Invalid { message, .. } => {
+                self.notice = Some(message);
+            }
+        }
+    }
+
+    fn publish_after_restore(&mut self, restored: &BTreeSet<String>) {
+        let Some(imported) = self.imported.clone() else {
+            return;
+        };
+        let Some(pre) = self.pre_delete.clone() else {
+            self.notice = Some("没有删除前的照片属性，未沿用显示名、拍摄时间和原图尺寸".to_string());
+            return;
+        };
+        let scanned = match scan_directory(&imported.folder, &ScanOptions::with_zone(ImportZone::capture())) {
+            Ok(library) => library,
+            Err(error) => {
+                self.notice = Some(error.message);
+                return;
+            }
+        };
+        let new_revision = self.next_id();
+        let operation_id = self.trash.as_ref().map(|trash| trash.operation_id).unwrap_or(new_revision);
+        let plan = build_trash_restore(&TrashRestoreInput {
+            operation_id,
+            library_id: pre.manifest.library_id.clone(),
+            old_revision: pre.revision,
+            old_root: pre.manifest.root.clone(),
+            scanned: scanned.manifest,
+            pre_delete_library: Some(AcceptedLibrary {
+                manifest: pre.manifest.clone(),
+                revision: pre.revision,
+            }),
+            pre_delete_snapshot: pre.snapshot.clone(),
+            pre_delete_reviews: pre.reviews.clone(),
+            pre_delete_photos: pre.manifest.photos.clone(),
+            pre_delete_residual_photo_ids: BTreeSet::new(),
+            pre_delete_note: None,
+            restored_relative_names: restored.clone(),
+            new_revision,
+        });
+        match plan {
+            TrashRestorePlan::Ready(published) => {
+                if !published.note.is_empty() {
+                    self.notice = Some(published.note);
+                }
+                self.manifest = Some(published.manifest);
+                self.snapshot = Some(published.snapshot);
+                self.reviews = published.reviews;
+                self.revision = new_revision;
+                if let Some(folder) = &mut self.imported {
+                    folder.root = scanned.root;
+                    folder.sources = scanned.sources;
+                }
+                self.keep_selected_day();
+                self.slots = [TextureSlot::default(), TextureSlot::default()];
+                self.sync_slots();
+            }
+            TrashRestorePlan::Invalid { message } => self.notice = Some(message),
+        }
+    }
+
+    fn keep_selected_day(&mut self) {
+        let still = self.snapshot.as_ref().is_some_and(|snapshot| {
+            self.selected_day
+                .as_ref()
+                .is_some_and(|day| snapshot.days.iter().any(|item| &item.day_key == day))
+        });
+        if !still {
+            self.selected_day = self
+                .snapshot
+                .as_ref()
+                .and_then(|snapshot| snapshot.days.first().map(|day| day.day_key.clone()));
+            self.selected_group = None;
         }
     }
 
@@ -1217,6 +1499,65 @@ impl Shell {
             });
         }
         plan
+    }
+}
+
+fn trash_targets(
+    manifest: &LibraryManifest,
+    imported: &ImportedFolder,
+    selected: &BTreeSet<String>,
+    reviews: &ReviewBook,
+) -> Vec<TrashTarget> {
+    let mut targets = Vec::new();
+    for photo in &manifest.photos {
+        if !selected.contains(&photo.id) {
+            continue;
+        }
+        let state = reviews.photo(&photo.id);
+        for file in &photo.files {
+            let tracked = imported.sources.iter().find(|source| source.relative_name == file.relative_name);
+            let (identity, byte_size, modified, changed) = if let Some(source) = tracked {
+                (source.identity, source.byte_size, source.modified, source.changed)
+            } else {
+                (
+                    FileIdentity {
+                        volume_serial: file.version.device,
+                        file_id: u128::from(file.version.inode),
+                    },
+                    file.version.byte_size,
+                    file.version.modified,
+                    file.version.changed,
+                )
+            };
+            targets.push(TrashTarget {
+                photo_id: photo.id.clone(),
+                display_name: photo.display_name.clone(),
+                relative_name: file.relative_name.clone(),
+                path: file.path.clone(),
+                identity,
+                byte_size,
+                modified,
+                changed,
+                checked: true,
+                still_deleted: state.disposition == Disposition::Deleted,
+                liked: state.liked,
+            });
+        }
+    }
+    targets
+}
+
+fn trash_line(file: &TrashFileOutcome) -> String {
+    match &file.status {
+        TrashFileStatus::Moved { result_path, .. } => {
+            if result_path.is_some() {
+                format!("已移入 {}", file.relative_name)
+            } else {
+                format!("{}：已移入，但没有匹配到回收站项，请打开系统回收站核对", file.relative_name)
+            }
+        }
+        TrashFileStatus::Failed { message } | TrashFileStatus::NeedsVerification { message } => message.clone(),
+        TrashFileStatus::Unprocessed { reason } => format!("{}：{reason}", file.relative_name),
     }
 }
 

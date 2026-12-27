@@ -310,6 +310,48 @@ fn assemble(
     })
 }
 
+pub fn refresh_directory(open_path: &str) -> Result<DirectoryIdentity, PlatformError> {
+    read_directory_identity(open_path).map_err(|code| failure(6, format!("无法读取文件夹身份（{code}）")))
+}
+
+pub fn probe_trash_child(root: &DirectoryIdentity, relative_name: &str) -> Result<crate::trash::TrashObservation, PlatformError> {
+    let parent = refresh_directory(&root.open_path)?;
+    if !crate::trash::is_direct_child(relative_name) {
+        return Ok(missing_trash_child(relative_name, parent.identity()));
+    }
+    let observed = read_observed(&root.open_path, relative_name)?;
+    Ok(crate::trash::TrashObservation {
+        relative_name: relative_name.to_string(),
+        identity: observed.identity,
+        parent: parent.identity(),
+        byte_size: observed.byte_size,
+        modified: observed.modified,
+        changed: observed.changed,
+        number_of_links: observed.number_of_links,
+        is_reparse: observed.is_reparse,
+        is_regular_file: observed.is_regular_file,
+        exists: observed.exists,
+    })
+}
+
+fn missing_trash_child(relative_name: &str, parent: FileIdentity) -> crate::trash::TrashObservation {
+    crate::trash::TrashObservation {
+        relative_name: relative_name.to_string(),
+        identity: FileIdentity {
+            volume_serial: 0,
+            file_id: 0,
+        },
+        parent,
+        byte_size: 0,
+        modified: None,
+        changed: None,
+        number_of_links: 0,
+        is_reparse: false,
+        is_regular_file: false,
+        exists: false,
+    }
+}
+
 fn build_photo(library: &str, photo: &LogicalPhoto, files: &[OpenedFile], zone: ImportZone) -> PhotoAsset {
     let mut source_files = Vec::new();
     let mut clocks = Vec::new();

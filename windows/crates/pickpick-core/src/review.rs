@@ -425,6 +425,25 @@ impl ReviewBook {
         cleared
     }
 
+    /// 没有写过的照片不算已有审核状态。缺省值不能拿来当旧状态。
+    pub fn stored_photo(&self, photo_id: &str) -> Option<PhotoReviewState> {
+        self.photos.get(photo_id).copied()
+    }
+
+    pub fn stored_group(&self, group_id: &str) -> Option<GroupReviewState> {
+        self.groups.get(group_id).cloned()
+    }
+
+    /// 替换移入废纸篓或放回后的当前选片状态。不读磁盘。
+    pub fn install_selection(
+        &mut self,
+        photos: Vec<(String, PhotoReviewState)>,
+        groups: Vec<(String, GroupReviewState)>,
+    ) {
+        self.photos = photos.into_iter().collect();
+        self.groups = groups.into_iter().collect();
+    }
+
     pub fn preview_ids(&self, order: &[String], favorites_only: bool) -> Vec<String> {
         if !favorites_only {
             return order.to_vec();

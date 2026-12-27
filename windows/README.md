@@ -8,7 +8,7 @@ decription: Windows 初版构建说明
 
 代码在仓库的 `windows/`。C ABI 空桩在仓库根的 `native/bridge/`，与后续的 `similarityCore` 构建目录并列。
 
-这是方案 1.2 的 P2 到 P4：纯规则、W4 契约、W5 扫描，以及 W6 的 winit / wgpu 窗口。还不是安装包。真实图库的相似度分析还没有链进 `pickpick.exe`。
+这是方案 1.2 的 P2 到 P4，加上 W9 的系统回收站和安装包清单。真实图库的相似度分析还没有链进 `pickpick.exe`。
 
 ## W4 纯 Rust 契约
 
@@ -42,7 +42,7 @@ decription: Windows 初版构建说明
 - 配对调用已有的 `pair_file_names`
 - 拍摄时间按 RAW、JPG、其他的 DateTimeOriginal，再 DateTimeDigitized、TIFF DateTime、文件修改时间、未知。RAW 不读预览 JPEG 的时间。`dayKey` 用拍摄地墙上的日期
 - exiv2 0.28.5 用 MSVC `/MD` 编在仓库外的 `third_party/exiv2-0.28.5-md`。RW2 走 `Rw2Parser::decode`，不调用会并入预览 JPEG 的 `readMetadata`
-- 回收站只做预检和可替换的假移动，不调用 `IFileOperation`。`NumberOfLinks > 1` 整批拒绝
+- 回收站预检仍由调用方传入移动函数。`NumberOfLinks > 1` 整批拒绝。正式移动见下面的 W9
 
 `cargo test` 需要先运行 `vcvars64.bat`，因为时间桥要链接这份 exiv2。
 
@@ -65,13 +65,26 @@ cargo build --manifest-path windows/Cargo.toml
 cargo run --manifest-path windows/Cargo.toml -p pickpick-app
 ```
 
+## W9 真回收站与安装包
+
+`IFileOperation::DeleteItem` 的标志是 `FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT`，不多加别的位。移入后用回收站 `IShellFolder` 按原始路径匹配刚刚进去的项，记下解析路径。匹配不到就记待核实，不猜 `$R` 文件。放回只用这条记录做 `MoveItem`。原路径已经有文件时这一份失败，不覆盖。放回后的清单沿用删除前的显示名、拍摄时间和原图像素尺寸。相似组只剩一张时并入当日普通列表。示例图库仍然不移动文件。
+
+检查程序只在 `C:\Users\wilbur\Documents\third_party\trash-drill` 里新建副本，不碰别的目录：
+
+```text
+cargo build --manifest-path windows/Cargo.toml -p pickpick-platform --bin trash_drill
+windows\target\debug\trash_drill.exe
+```
+
+通过时打印「全部通过」。
+
+安装包脚本在 `windows/pack/stage-package.ps1`。它列出并收集 `pickpick.exe`、`vcruntime140.dll`、`vcruntime140_1.dll`、`msvcp140.dll`、延迟加载的 `cudart64_13.dll`，以及三套示例的构建说明 `samples.txt`。不包含 CUDA Toolkit，不包含 Mac 版 OpenCV，并用 `dumpbin /dependents` 确认依赖 `VCRUNTIME140.dll`。产物在 `windows/pack/dist/`，不入库。
+
 ## 未做
 
 - 把 `native/bridge` 的分析 C ABI 链进 `pickpick.exe`
 - CUDA 近邻作为界面默认后端
 - RAW 显影显示
-- `IFileOperation` 回收站
-- 安装包
 
 仓库根的 `native/bridge/c_api.cpp` 只是 C ABI 空桩。`pickpick_analyze_start` 返回空句柄，`pickpick_analyze_wait` 得到错误码 6，消息说明初版未链接 similarityCore。`pickpick_matcher_probe` 报告 CUDA 不可用，原因是初版未链接驱动。
 

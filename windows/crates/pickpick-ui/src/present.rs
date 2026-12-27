@@ -521,7 +521,9 @@ impl Pen<'_> {
                 let (photos, files) = trash_counts(self.shell);
                 self.text(148.0, 140.0, copy::selected_trash(photos, files), 16.0, TEXT);
                 self.text(148.0, 176.0, copy::TRASH_CONFIRM_NOTE, 13.0, SECONDARY);
-                self.text(148.0, 230.0, copy::TRASH_DISABLED_MOVE, 13.0, DELETE);
+                if !self.shell.can_recycle() {
+                    self.text(148.0, 230.0, copy::TRASH_DISABLED_MOVE, 13.0, DELETE);
+                }
                 self.button(148.0, 280.0, 88.0, copy::CANCEL, ControlId::Back, false);
                 self.button(248.0, 280.0, 240.0, &copy::move_files(files), ControlId::TrashExecute, true);
             }
@@ -529,11 +531,35 @@ impl Pen<'_> {
                 self.text(148.0, 150.0, "正在后台串行处理", 14.0, SECONDARY);
             }
             TrashPhase::Result => {
-                self.text(148.0, 130.0, copy::TRASH_MOVED_SECTION, 16.0, TEXT);
-                self.text(148.0, 160.0, copy::TRASH_NONE_MOVED, 14.0, SECONDARY);
-                self.text(148.0, 196.0, copy::TRASH_NOTHING_MOVED, 14.0, TEXT);
-                self.button(148.0, 250.0, 120.0, copy::TRASH_RESTORE, ControlId::TrashRestore, false);
-                self.button(280.0, 250.0, 96.0, copy::TRASH_DONE, ControlId::TrashDismiss, true);
+                let lines = self
+                    .shell
+                    .trash
+                    .as_ref()
+                    .map(|trash| trash.result_lines.clone())
+                    .unwrap_or_default();
+                let restore_lines = self
+                    .shell
+                    .trash
+                    .as_ref()
+                    .map(|trash| trash.restore_lines.clone())
+                    .unwrap_or_default();
+                if lines.is_empty() {
+                    self.text(148.0, 130.0, copy::TRASH_MOVED_SECTION, 16.0, TEXT);
+                    self.text(148.0, 160.0, copy::TRASH_NONE_MOVED, 14.0, SECONDARY);
+                    self.text(148.0, 196.0, copy::TRASH_NOTHING_MOVED, 14.0, TEXT);
+                } else {
+                    let mut y = 120.0;
+                    for line in lines.iter().take(6) {
+                        self.text(148.0, y, line, 13.0, TEXT);
+                        y += 20.0;
+                    }
+                    for line in restore_lines.iter().take(4) {
+                        self.text(148.0, y, line, 13.0, SECONDARY);
+                        y += 20.0;
+                    }
+                }
+                self.button(148.0, self.metrics.height - 160.0, 120.0, copy::TRASH_RESTORE, ControlId::TrashRestore, false);
+                self.button(280.0, self.metrics.height - 160.0, 96.0, copy::TRASH_DONE, ControlId::TrashDismiss, true);
             }
         }
     }

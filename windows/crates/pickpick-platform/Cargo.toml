@@ -6,9 +6,13 @@
 name = "pickpick-platform"
 version = "0.1.0"
 edition = "2021"
-description = "pickpick Windows 顶层扫描、拍摄时间与回收站预检"
+description = "pickpick Windows 顶层扫描、拍摄时间与回收站"
 publish = false
 build = "build.rs"
+
+[[bin]]
+name = "trash_drill"
+path = "src/bin/trash_drill.rs"
 
 [dependencies]
 pickpick-core = { path = "../pickpick-core" }
@@ -19,11 +23,13 @@ windows-sys = { version = "0.59", features = [
     "Win32_Storage_FileSystem",
     "Win32_Security",
     "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
     "Win32_System_IO",
     "Win32_System_Time",
     "Win32_System_SystemInformation",
     "Win32_System_SystemServices",
     "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
 ] }
 
 [build-dependencies]

@@ -1,0 +1,22 @@
+version: 1.0
+author: wilbur
+decription: 三套示例图库的构建说明
+
+三套示例编进 pickpick.exe，不单独再带一份图片，也不使用 Mac 版 OpenCV。
+
+来源是 windows/crates/pickpick-ui/src/samples.rs，场景定义对齐 pickpickApp 的 sampleLibraryLoader。
+画面文件仍在 pickpickApp/resources/samples/*.webp，示例分组是预置的，不跑真实分析，也不调用回收站。
+
+1. 山野之行 alpineTrip
+   19 张。日期 2026-06-18、2026-06-17、2026-06-16。
+   6 月 18 日的 alpineLake 四张是一组相似照片，从 DSC_4138 起。
+2. 东京街头 tokyoStreet
+   11 张。日期 2026-04-26、2026-04-25。
+3. 海岸漫游 coastWalk
+   11 张。日期 2026-05-02、2026-05-01。
+
+在已经调用 vcvars64.bat 的终端，于仓库根目录：
+
+cargo build --manifest-path windows/Cargo.toml -p pickpick-app --release
+
+示例随 pickpick.exe 一起编进去。安装包不要另放 CUDA Toolkit，也不要放 3rdPart/opencv 里的 Mac 静态库。

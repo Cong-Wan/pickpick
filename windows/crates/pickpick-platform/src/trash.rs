@@ -280,7 +280,7 @@ fn preflight(
     None
 }
 
-fn is_direct_child(name: &str) -> bool {
+pub(crate) fn is_direct_child(name: &str) -> bool {
     !name.is_empty() && name != "." && name != ".." && !name.contains('\\') && !name.contains('/') && !name.contains(':')
 }
 
