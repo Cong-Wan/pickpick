@@ -1,6 +1,6 @@
 // version: 1.0
 // author: wilbur
-// decription: Windows JPEG 与 RAW 内嵌预览图像来源
+// decription: Windows JPEG、RAW 内嵌预览与 rawDecode 图像来源
 
 #pragma once
 

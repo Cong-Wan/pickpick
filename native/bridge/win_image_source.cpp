@@ -1,8 +1,10 @@
 // version: 1.0
 // author: wilbur
-// decription: Windows JPEG 解码、RAW 内嵌预览定位与 coreDefault
+// decription: Windows JPEG 解码、RAW 内嵌预览与 pickpick-raw-cuda-v1
 
 #include "win_image_source.h"
+
+#include "raw_develop.h"
 
 #include <stdio.h>
 #include <jpeglib.h>
@@ -519,6 +521,9 @@ bool winImageSource::supports(const similarity::photoAsset& asset, similarity::s
             return false;
         }
     }
+    if (kind == similarity::sourceKind::rawDecode) {
+        return rawFile(asset) != nullptr;
+    }
     return false;
 }
 
@@ -555,6 +560,27 @@ similarity::pixelBuffer winImageSource::fetch(const similarity::photoAsset& asse
         const int orientation = exifOrientation.value_or(segment->orientation == 0 ? 1 : segment->orientation);
         rgb = orientRgb(std::move(rgb), width, height, orientation);
         return deliverRgb(std::move(rgb), width, height, maxLongEdge, sourceWidth, sourceHeight);
+    }
+    if (kind == similarity::sourceKind::rawDecode) {
+        const similarity::sourceFile* file = rawFile(asset);
+        if (file == nullptr) {
+            throw similarity::sourceError("来源不存在");
+        }
+        developedImage developed = developRawFile(file->path, maxLongEdge);
+        if (developed.rgba.empty() || developed.width <= 0 || developed.height <= 0) {
+            throw similarity::sourceError("无法显影此 RAW 原图");
+        }
+        sourceWidth = developed.sourceWidth;
+        sourceHeight = developed.sourceHeight;
+        auto storage = std::make_shared<std::vector<std::uint8_t>>(std::move(developed.rgba));
+        similarity::pixelBuffer buffer;
+        buffer.storage = std::shared_ptr<const void>(storage, storage->data());
+        buffer.data = storage->data();
+        buffer.width = developed.width;
+        buffer.height = developed.height;
+        buffer.rowBytes = developed.width * 4;
+        buffer.format = similarity::pixelFormat::rgbx8;
+        return buffer;
     }
     throw similarity::sourceError("来源不存在");
 }
