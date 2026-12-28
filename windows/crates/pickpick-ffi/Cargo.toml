@@ -11,6 +11,7 @@ publish = false
 build = "build.rs"
 
 [dependencies]
+pickpick-core = { path = "../pickpick-core" }
 pickpick-rules = { path = "../pickpick-rules" }
 
 [build-dependencies]

@@ -248,10 +248,10 @@ impl Pen<'_> {
             self.text(48.0, 300.0, "已比较 —", 13.0, SECONDARY);
             return;
         }
-        self.text(48.0, 140.0, "日期 —", 14.0, TEXT);
-        self.text(48.0, 168.0, "已提取特征 —", 14.0, TEXT);
-        self.text(48.0, 196.0, "照片对 —", 14.0, TEXT);
-        self.text(48.0, 224.0, "已比较 —", 14.0, TEXT);
+        self.text(48.0, 140.0, format!("日期 {}", self.shell.analysis_days), 14.0, TEXT);
+        self.text(48.0, 168.0, format!("已提取特征 {}", self.shell.analysis_photos), 14.0, TEXT);
+        self.text(48.0, 196.0, format!("照片对 {}", self.shell.analysis_pairs), 14.0, TEXT);
+        self.text(48.0, 224.0, format!("已比较 {}", self.shell.analysis_compared), 14.0, TEXT);
         self.button(48.0, 280.0, 120.0, copy::CANCEL_ANALYSIS, ControlId::CancelAnalysis, false);
     }
 

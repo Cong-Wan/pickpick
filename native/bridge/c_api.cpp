@@ -31,7 +31,7 @@
 #include <vector>
 
 struct pickpick_analyze_handle {
-    std::mutex mutex;
+    mutable std::mutex mutex;
     std::thread worker;
     pickpick::similarity::cancelToken cancel;
     bool finished = false;
@@ -538,6 +538,104 @@ int pickpick_result_copy_fingerprint(const pickpick_analyze_handle* handle, int 
             return 6;
     }
     return copyText(*value, buffer, capacity);
+}
+
+int pickpick_analyze_finished(const pickpick_analyze_handle* handle) {
+    if (handle == nullptr) {
+        return 0;
+    }
+    std::lock_guard<std::mutex> guard(handle->mutex);
+    return handle->finished ? 1 : 0;
+}
+
+int pickpick_result_time_fallback(const pickpick_analyze_handle* handle, int day) {
+    const auto* result = readyResult(handle);
+    if (result == nullptr || day < 0 || static_cast<std::size_t>(day) >= result->days.size()) {
+        return -1;
+    }
+    return static_cast<int>(result->days[static_cast<std::size_t>(day)].timeFallbackCount);
+}
+
+int pickpick_result_photo_count(const pickpick_analyze_handle* handle, int day) {
+    const auto* result = readyResult(handle);
+    if (result == nullptr || day < 0 || static_cast<std::size_t>(day) >= result->days.size()) {
+        return -1;
+    }
+    return static_cast<int>(result->days[static_cast<std::size_t>(day)].photos.size());
+}
+
+int pickpick_result_copy_photo_id(const pickpick_analyze_handle* handle, int day, int index, char* buffer, std::size_t capacity) {
+    const auto* result = readyResult(handle);
+    if (result == nullptr || day < 0 || static_cast<std::size_t>(day) >= result->days.size()) {
+        return 6;
+    }
+    const auto& photos = result->days[static_cast<std::size_t>(day)].photos;
+    if (index < 0 || static_cast<std::size_t>(index) >= photos.size()) {
+        return 6;
+    }
+    return copyText(photos[static_cast<std::size_t>(index)].photoId, buffer, capacity);
+}
+
+int pickpick_result_copy_photo(const pickpick_analyze_handle* handle, int day, int index, pickpick_photo_summary* out) {
+    const auto* result = readyResult(handle);
+    if (result == nullptr || out == nullptr || day < 0 || static_cast<std::size_t>(day) >= result->days.size()) {
+        return 6;
+    }
+    const auto& photos = result->days[static_cast<std::size_t>(day)].photos;
+    if (index < 0 || static_cast<std::size_t>(index) >= photos.size()) {
+        return 6;
+    }
+    const auto& photo = photos[static_cast<std::size_t>(index)];
+    *out = {};
+    out->analyzed = photo.analyzed ? 1 : 0;
+    out->used_source = photo.analyzed ? static_cast<int>(photo.usedSource) : -1;
+    out->source_width = photo.sourceWidth;
+    out->source_height = photo.sourceHeight;
+    out->keypoints = photo.keypoints;
+    out->weak_keypoints = photo.weakKeypoints;
+    out->exposure_good = photo.quality.exposureGood;
+    out->median_luma = photo.quality.medianLuma;
+    out->active_cells = photo.quality.activeCells;
+    out->sharpness = photo.quality.sharpness;
+    return 0;
+}
+
+int pickpick_result_pair_counts(const pickpick_analyze_handle* handle, int day, std::uint64_t* total, std::uint64_t* compared,
+                                std::uint64_t* skipped) {
+    const auto* result = readyResult(handle);
+    if (result == nullptr || day < 0 || static_cast<std::size_t>(day) >= result->days.size()) {
+        return 6;
+    }
+    const auto& retrieval = result->days[static_cast<std::size_t>(day)].retrieval;
+    if (total != nullptr) {
+        *total = retrieval.totalPairs;
+    }
+    if (compared != nullptr) {
+        *compared = retrieval.comparedPairs;
+    }
+    if (skipped != nullptr) {
+        *skipped = retrieval.skippedPairs;
+    }
+    return 0;
+}
+
+int pickpick_result_copy_similar_pair(const pickpick_analyze_handle* handle, int day, int group, double* score, char* first,
+                                      std::size_t firstCapacity, char* second, std::size_t secondCapacity) {
+    const auto* result = readyResult(handle);
+    if (result == nullptr || day < 0 || static_cast<std::size_t>(day) >= result->days.size()) {
+        return 6;
+    }
+    const auto& groups = result->days[static_cast<std::size_t>(day)].similarGroups;
+    if (group < 0 || static_cast<std::size_t>(group) >= groups.size()) {
+        return 6;
+    }
+    const auto& item = groups[static_cast<std::size_t>(group)];
+    if (score != nullptr) {
+        *score = item.minPairScore;
+    }
+    const int firstCode = copyText(item.minPairFirst, first, firstCapacity);
+    const int secondCode = copyText(item.minPairSecond, second, secondCapacity);
+    return firstCode != 0 ? firstCode : secondCode;
 }
 
 }

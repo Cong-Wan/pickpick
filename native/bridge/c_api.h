@@ -40,6 +40,12 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#if defined(_WIN32) && defined(PICKPICK_BRIDGE_BUILD)
+#define PICKPICK_API __declspec(dllexport)
+#else
+#define PICKPICK_API
+#endif
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -69,31 +75,54 @@ typedef struct pickpick_analyze_result {
     char message[512];
 } pickpick_analyze_result;
 
-pickpick_matcher_probe_result pickpick_matcher_probe(void);
+typedef struct pickpick_photo_summary {
+    int analyzed;
+    int used_source;
+    int source_width;
+    int source_height;
+    int keypoints;
+    int weak_keypoints;
+    double exposure_good;
+    double median_luma;
+    int active_cells;
+    double sharpness;
+} pickpick_photo_summary;
 
-pickpick_analyze_handle* pickpick_analyze_start(const uint8_t* photo_list, size_t photo_list_bytes, const char* library_id);
+PICKPICK_API pickpick_matcher_probe_result pickpick_matcher_probe(void);
 
-void pickpick_analyze_cancel(pickpick_analyze_handle* handle);
+PICKPICK_API pickpick_analyze_handle* pickpick_analyze_start(const uint8_t* photo_list, size_t photo_list_bytes, const char* library_id);
 
-int pickpick_analyze_poll(pickpick_analyze_handle* handle, pickpick_progress* out);
+PICKPICK_API void pickpick_analyze_cancel(pickpick_analyze_handle* handle);
 
-int pickpick_analyze_wait(pickpick_analyze_handle* handle, pickpick_analyze_result* out);
+PICKPICK_API int pickpick_analyze_poll(pickpick_analyze_handle* handle, pickpick_progress* out);
 
-void pickpick_analyze_release(pickpick_analyze_handle* handle);
+PICKPICK_API int pickpick_analyze_finished(const pickpick_analyze_handle* handle);
 
-int pickpick_result_day_count(const pickpick_analyze_handle* handle);
-int pickpick_result_copy_day_key(const pickpick_analyze_handle* handle, int day, char* buffer, size_t capacity);
-int pickpick_result_similar_count(const pickpick_analyze_handle* handle, int day);
-int pickpick_result_copy_similar_id(const pickpick_analyze_handle* handle, int day, int group, char* buffer, size_t capacity);
-int pickpick_result_similar_member_count(const pickpick_analyze_handle* handle, int day, int group);
-int pickpick_result_copy_similar_member(const pickpick_analyze_handle* handle, int day, int group, int member, char* buffer,
-                                        size_t capacity);
-int pickpick_result_normal_count(const pickpick_analyze_handle* handle, int day);
-int pickpick_result_copy_normal_member(const pickpick_analyze_handle* handle, int day, int member, char* buffer, size_t capacity);
-int pickpick_result_failure_count(const pickpick_analyze_handle* handle, int day);
-int pickpick_result_copy_failure(const pickpick_analyze_handle* handle, int day, int index, char* photo_id, size_t photo_id_capacity,
-                                 char* reason, size_t reason_capacity);
-int pickpick_result_copy_fingerprint(const pickpick_analyze_handle* handle, int which, char* buffer, size_t capacity);
+PICKPICK_API int pickpick_analyze_wait(pickpick_analyze_handle* handle, pickpick_analyze_result* out);
+
+PICKPICK_API void pickpick_analyze_release(pickpick_analyze_handle* handle);
+
+PICKPICK_API int pickpick_result_day_count(const pickpick_analyze_handle* handle);
+PICKPICK_API int pickpick_result_copy_day_key(const pickpick_analyze_handle* handle, int day, char* buffer, size_t capacity);
+PICKPICK_API int pickpick_result_time_fallback(const pickpick_analyze_handle* handle, int day);
+PICKPICK_API int pickpick_result_photo_count(const pickpick_analyze_handle* handle, int day);
+PICKPICK_API int pickpick_result_copy_photo_id(const pickpick_analyze_handle* handle, int day, int index, char* buffer, size_t capacity);
+PICKPICK_API int pickpick_result_copy_photo(const pickpick_analyze_handle* handle, int day, int index, pickpick_photo_summary* out);
+PICKPICK_API int pickpick_result_pair_counts(const pickpick_analyze_handle* handle, int day, uint64_t* total, uint64_t* compared,
+                                             uint64_t* skipped);
+PICKPICK_API int pickpick_result_similar_count(const pickpick_analyze_handle* handle, int day);
+PICKPICK_API int pickpick_result_copy_similar_id(const pickpick_analyze_handle* handle, int day, int group, char* buffer, size_t capacity);
+PICKPICK_API int pickpick_result_copy_similar_pair(const pickpick_analyze_handle* handle, int day, int group, double* score, char* first,
+                                                   size_t first_capacity, char* second, size_t second_capacity);
+PICKPICK_API int pickpick_result_similar_member_count(const pickpick_analyze_handle* handle, int day, int group);
+PICKPICK_API int pickpick_result_copy_similar_member(const pickpick_analyze_handle* handle, int day, int group, int member, char* buffer,
+                                                     size_t capacity);
+PICKPICK_API int pickpick_result_normal_count(const pickpick_analyze_handle* handle, int day);
+PICKPICK_API int pickpick_result_copy_normal_member(const pickpick_analyze_handle* handle, int day, int member, char* buffer, size_t capacity);
+PICKPICK_API int pickpick_result_failure_count(const pickpick_analyze_handle* handle, int day);
+PICKPICK_API int pickpick_result_copy_failure(const pickpick_analyze_handle* handle, int day, int index, char* photo_id,
+                                              size_t photo_id_capacity, char* reason, size_t reason_capacity);
+PICKPICK_API int pickpick_result_copy_fingerprint(const pickpick_analyze_handle* handle, int which, char* buffer, size_t capacity);
 
 #ifdef __cplusplus
 }

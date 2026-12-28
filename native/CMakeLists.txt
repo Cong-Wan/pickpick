@@ -51,18 +51,29 @@ set(PICKPICK_LIBJPEG_TURBO "C:/Users/wilbur/Documents/third_party/opencv-4.14.0/
 set(PICKPICK_LIBJPEG_BUILD "C:/Users/wilbur/Documents/third_party/opencv-4.14.0-msvc-final-build/3rdparty/libjpeg-turbo" CACHE PATH "libjpeg-turbo 生成头目录")
 set(PICKPICK_LIBJPEG_LIB "${PICKPICK_OPENCV_WIN}/x64/vc17/staticlib/libjpeg-turbo.lib" CACHE FILEPATH "libjpeg-turbo 静态库")
 
-add_library(pickpickBridge STATIC
+set(PICKPICK_BRIDGE_SOURCES
     bridge/c_api.cpp
     bridge/win_image_source.cpp
 )
-target_include_directories(pickpickBridge
-    PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/bridge"
-    PRIVATE "${PICKPICK_LIBJPEG_BUILD}" "${PICKPICK_LIBJPEG_TURBO}/src"
-)
-target_link_libraries(pickpickBridge PUBLIC similarityCore "${PICKPICK_LIBJPEG_LIB}")
-if(MSVC)
-    target_compile_options(pickpickBridge PRIVATE $<$<COMPILE_LANGUAGE:CXX>:/W4>)
-endif()
+
+function(pickpick_configure_bridge target)
+    target_include_directories(${target}
+        PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/bridge"
+        PRIVATE "${PICKPICK_LIBJPEG_BUILD}" "${PICKPICK_LIBJPEG_TURBO}/src"
+    )
+    target_link_libraries(${target} PUBLIC similarityCore "${PICKPICK_LIBJPEG_LIB}")
+    if(MSVC)
+        target_compile_options(${target} PRIVATE $<$<COMPILE_LANGUAGE:CXX>:/W4>)
+    endif()
+endfunction()
+
+add_library(pickpickBridge STATIC ${PICKPICK_BRIDGE_SOURCES})
+pickpick_configure_bridge(pickpickBridge)
+
+add_library(pickpickBridgeShared SHARED ${PICKPICK_BRIDGE_SOURCES})
+pickpick_configure_bridge(pickpickBridgeShared)
+target_compile_definitions(pickpickBridgeShared PRIVATE PICKPICK_BRIDGE_BUILD)
+set_target_properties(pickpickBridgeShared PROPERTIES OUTPUT_NAME pickpick_bridge)
 
 add_executable(abiCheck bridge/abi_check.cpp)
 target_link_libraries(abiCheck PRIVATE pickpickBridge)
@@ -76,6 +87,16 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/cuda.cmake")
 endif()
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/raw.cmake")
     include("${CMAKE_CURRENT_SOURCE_DIR}/raw.cmake")
+endif()
+if(TARGET pickpickBridgeShared AND TARGET pickpickCudaNeighbor)
+    target_link_libraries(pickpickBridgeShared PUBLIC pickpickCudaNeighbor)
+    if(MSVC)
+        target_link_options(pickpickBridgeShared PRIVATE "/WHOLEARCHIVE:$<TARGET_FILE:pickpickCudaNeighbor>")
+        target_link_options(pickpickBridgeShared PRIVATE "/DELAYLOAD:cudart64_13.dll")
+    endif()
+endif()
+if(TARGET pickpickBridgeShared AND COMMAND _pickpick_raw_attach)
+    _pickpick_raw_attach(pickpickBridgeShared)
 endif()
 # enable_language(CUDA) 会把已有目标的架构留成缓存里的 75。近邻目标上才是探测后的完整列表。
 set(_pickpickCudaArch "")

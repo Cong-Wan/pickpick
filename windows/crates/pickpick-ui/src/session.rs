@@ -18,7 +18,7 @@ use pickpick_core::{
     SessionId, SessionTokens, TrashFileStatus, TrashPublishInput, TrashPublishPlan, TrashRestoreFileStatus,
     TrashRestoreInput, TrashRestorePlan, ViewerState,
 };
-use pickpick_ffi::native_analyze_status;
+use pickpick_ffi::{start_analysis, NativeAnalysis};
 use pickpick_platform::{
     execute_recycle, probe_trash_child, refresh_directory, scan_directory, shell_recycle_move, shell_restore_recorded,
     system_folder_dialog, DirectoryIdentity, FileIdentity, ImportZone, ScanOptions, TrackedSource, TrashFileOutcome,
@@ -176,6 +176,10 @@ pub struct Shell {
     pub busy: bool,
     pub restore_pick: bool,
     pub analysis_calls: u32,
+    pub analysis_days: u64,
+    pub analysis_photos: u64,
+    pub analysis_pairs: u64,
+    pub analysis_compared: u64,
     press: PressCommit,
     effect: ShellEffect,
     id_clock: u128,
@@ -185,6 +189,7 @@ pub struct Shell {
     imported: Option<ImportedFolder>,
     pending_import: Option<ImportedFolder>,
     pre_delete: Option<PreDeleteState>,
+    analysis: Option<NativeAnalysis>,
 }
 
 impl Default for Shell {
@@ -222,6 +227,10 @@ impl Shell {
             busy: false,
             restore_pick: false,
             analysis_calls: 0,
+            analysis_days: 0,
+            analysis_photos: 0,
+            analysis_pairs: 0,
+            analysis_compared: 0,
             press: PressCommit::default(),
             effect: ShellEffect::None,
             id_clock: 0,
@@ -231,6 +240,7 @@ impl Shell {
             imported: None,
             pending_import: None,
             pre_delete: None,
+            analysis: None,
         }
     }
 
@@ -347,19 +357,31 @@ impl Shell {
 
     pub fn pump(&mut self) {
         if self.route != AppRoute::Analysis {
+            self.stop_analysis();
             return;
         }
         self.analysis_calls += 1;
-        let status = native_analyze_status();
-        if !status.linked {
-            self.route = AppRoute::Failure;
-            self.failure = Some(FailureState {
-                message: status.message.to_string(),
-                input_changed: false,
-            });
-            self.request_id = None;
+        if self.analysis.is_none() {
+            let Some(manifest) = self.manifest.clone() else {
+                self.fail_analysis("没有可分析的图库".to_string());
+                return;
+            };
+            match start_analysis(&manifest) {
+                Ok(job) => self.analysis = Some(job),
+                Err(message) => self.fail_analysis(message),
+            }
+            return;
         }
-        self.sync_slots();
+        let progress = self.analysis.as_ref().map(NativeAnalysis::poll);
+        if let Some(progress) = progress {
+            self.analysis_days = progress.days;
+            self.analysis_photos = progress.photos;
+            self.analysis_pairs = progress.pairs;
+            self.analysis_compared = progress.compared;
+            if progress.done {
+                self.finish_analysis();
+            }
+        }
     }
 
     pub fn photo(&self, id: &str) -> Option<&PhotoAsset> {
@@ -659,10 +681,61 @@ impl Shell {
             self.publish_sample();
             return;
         }
+        self.stop_analysis();
+        self.analysis_days = 0;
+        self.analysis_photos = 0;
+        self.analysis_pairs = 0;
+        self.analysis_compared = 0;
         self.request_id = Some(self.next_id());
         self.route = AppRoute::Analysis;
         self.failure = None;
         self.dialog = None;
+    }
+
+    fn stop_analysis(&mut self) {
+        if let Some(job) = self.analysis.take() {
+            job.cancel();
+        }
+    }
+
+    fn fail_analysis(&mut self, message: String) {
+        self.stop_analysis();
+        self.route = AppRoute::Failure;
+        self.failure = Some(FailureState {
+            message,
+            input_changed: false,
+        });
+    }
+
+    fn finish_analysis(&mut self) {
+        let Some(job) = self.analysis.take() else {
+            return;
+        };
+        let Some(manifest) = self.manifest.clone() else {
+            self.fail_analysis("没有可分析的图库".to_string());
+            return;
+        };
+        let request_id = self.request_id.unwrap_or_else(|| self.next_id());
+        self.request_id = Some(request_id);
+        let snapshot = match job.snapshot(&manifest, request_id, self.revision) {
+            Ok(snapshot) => snapshot,
+            Err(message) => {
+                self.fail_analysis(message);
+                return;
+            }
+        };
+        let request = request_for(&manifest, request_id, self.revision);
+        let library = accepted(&manifest, self.revision);
+        let mut current = self.snapshot.clone().unwrap_or_else(|| snapshot.clone());
+        if let Err(message) = publish_if_valid(&mut current, snapshot, &request, &library, GroupingSource::Similarity) {
+            self.fail_analysis(message);
+            return;
+        }
+        self.snapshot = Some(current);
+        self.route = AppRoute::Groups;
+        if self.selected_day.is_none() {
+            self.selected_day = self.snapshot.as_ref().and_then(|item| item.days.first().map(|day| day.day_key.clone()));
+        }
     }
 
     fn publish_sample(&mut self) {
@@ -962,6 +1035,7 @@ impl Shell {
             return;
         }
         if self.route == AppRoute::Analysis || self.busy {
+            self.stop_analysis();
             self.busy = false;
             self.request_id = None;
             self.route = AppRoute::Home;
@@ -1716,6 +1790,31 @@ mod tests {
     }
 
     #[test]
+    fn optional_real_folder_reaches_groups() {
+        let Ok(dir) = std::env::var("PICKPICK_ANALYZE_DIR") else {
+            return;
+        };
+        if !pickpick_ffi::native_analyze_status().linked {
+            return;
+        }
+        let path = std::path::Path::new(&dir);
+        let library = scan_directory(path, &ScanOptions::with_zone(ImportZone::capture()))
+            .unwrap_or_else(|error| panic!("scan {dir} exists={} {error:?}", path.exists()));
+        let mut shell = Shell::new();
+        shell.present_candidate(library.manifest);
+        shell.on_control(ControlId::ChoosePick, 1);
+        let started = std::time::Instant::now();
+        while shell.route == AppRoute::Analysis && started.elapsed().as_secs() < 180 {
+            shell.pump();
+            if shell.route == AppRoute::Analysis {
+                std::thread::sleep(std::time::Duration::from_millis(200));
+            }
+        }
+        assert_eq!(shell.route, AppRoute::Groups, "{:?}", shell.failure);
+        assert!(shell.snapshot.is_some());
+    }
+
+    #[test]
     fn real_library_analysis_stops_on_the_unlinked_abi() {
         let mut shell = Shell::new();
         let manifest = LibraryManifest {
@@ -1730,6 +1829,9 @@ mod tests {
         shell.present_candidate(manifest);
         shell.on_control(ControlId::ChoosePick, 1000);
         assert_eq!(shell.route, AppRoute::Analysis);
+        if pickpick_ffi::native_analyze_status().linked {
+            return;
+        }
         shell.pump();
         assert_eq!(shell.route, AppRoute::Failure);
         assert!(shell.failure.as_ref().unwrap().message.contains("C ABI"));

@@ -8,7 +8,7 @@ decription: Windows 初版构建说明
 
 代码在仓库的 `windows/`。C ABI 空桩在仓库根的 `native/bridge/`，与后续的 `similarityCore` 构建目录并列。
 
-这是方案 1.2 的 P2 到 P4，加上 W9 的系统回收站和安装包清单。真实图库的相似度分析还没有链进 `pickpick.exe`。
+这是方案 1.2 的 P2 到 P4，加上 W9 的系统回收站和安装包清单。`pickpick.exe` 和同目录的 `pickpick_bridge.dll`、`cudart64_13.dll` 放在一起才能分析真实相册。打开的是某一个相册文件夹，不是相册的上层目录。
 
 ## W4 纯 Rust 契约
 

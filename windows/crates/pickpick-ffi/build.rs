@@ -11,10 +11,13 @@ use std::path::PathBuf;
 
 fn main() {
     println!("cargo::rustc-check-cfg=cfg(pickpick_jpeg)");
+    println!("cargo::rustc-check-cfg=cfg(pickpick_native)");
     println!("cargo:rerun-if-changed=native/jpeg_decode.c");
+    link_analyze_bridge();
     println!("cargo:rerun-if-env-changed=PICKPICK_LIBJPEG_LIB");
     println!("cargo:rerun-if-env-changed=PICKPICK_LIBJPEG_INCLUDE");
     println!("cargo:rerun-if-env-changed=PICKPICK_LIBJPEG_SRC");
+    println!("cargo:rerun-if-env-changed=INCLUDE");
 
     let lib = env::var("PICKPICK_LIBJPEG_LIB").map(PathBuf::from).unwrap_or_else(|_| {
         PathBuf::from(r"C:\Users\wilbur\Documents\third_party\opencv-4.14.0-msvc\x64\vc17\staticlib\libjpeg-turbo.lib")
@@ -54,4 +57,31 @@ fn main() {
     println!("cargo:rustc-link-search=native={}", dir.display());
     println!("cargo:rustc-link-lib=static=libjpeg-turbo");
     println!("cargo:rustc-cfg=pickpick_jpeg");
+}
+
+fn link_analyze_bridge() {
+    println!("cargo:rerun-if-env-changed=PICKPICK_BRIDGE_DIR");
+    let dir = env::var("PICKPICK_BRIDGE_DIR").map(PathBuf::from).unwrap_or_else(|_| {
+        PathBuf::from(r"C:\Users\wilbur\Documents\third_party\pickpick-native-build")
+    });
+    let dll = dir.join("pickpick_bridge.dll");
+    let import = dir.join("pickpick_bridge.lib");
+    if !dll.is_file() || !import.is_file() {
+        println!("cargo:warning=未找到 pickpick_bridge.dll，真实图库分析保持未链接");
+        return;
+    }
+    println!("cargo:rustc-link-search=native={}", dir.display());
+    println!("cargo:rustc-link-lib=dylib=pickpick_bridge");
+    println!("cargo:rustc-cfg=pickpick_native");
+    let profile = env::var("PROFILE").unwrap_or_else(|_| "debug".to_string());
+    let exe_dir = env::var("CARGO_TARGET_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target"))
+        .join(profile);
+    let _ = std::fs::create_dir_all(&exe_dir);
+    let _ = std::fs::copy(&dll, exe_dir.join("pickpick_bridge.dll"));
+    let cudart = PathBuf::from(r"C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.5\bin\x64\cudart64_13.dll");
+    if cudart.is_file() {
+        let _ = std::fs::copy(&cudart, exe_dir.join("cudart64_13.dll"));
+    }
 }

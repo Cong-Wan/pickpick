@@ -127,7 +127,7 @@ UI 不自行解释快捷键，只调用 W4 的输入映射和选片事务。
 
 ## 7. 2026-12-28 已落到 win、尚未推送
 
-W4 到 W9 已在本地 `win`。`pickpick.exe` 仍不链接 `pickpick_analyze_start`，打开真实图库会停在失败页。分析要用 `folderCheck`。
+W4 到 W9 已在 `win`。`pickpick.exe` 会加载同目录的 `pickpick_bridge.dll`。打开某个相册文件夹并选择挑选后，会跑相似度分析。`D:\LUMIX_Backup` 本身是相册的上层目录，要选里面的具体相册。
 
 `D:\LUMIX_Backup\260717changsha` 只读跑过：92 张配对照片，92 条 EXIF 日期，匹配器为 CUDA RTX 4060 Ti，错误码 0，用时 19 秒，4 个日期，12 个相似组，失败 0。文件没有移动。
 

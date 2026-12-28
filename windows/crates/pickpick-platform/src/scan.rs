@@ -537,7 +537,7 @@ fn open_root(open_path: &str) -> Result<OwnedHandle, PlatformError> {
         Ok(handle) => Ok(handle),
         Err(code) if is_resource(code) => Err(failure(4, format!("无法打开文件夹：系统资源不足（{code}）"))),
         Err(code) if code == ERROR_FILE_NOT_FOUND || code == ERROR_PATH_NOT_FOUND => {
-            Err(failure(2, "所选位置不是文件夹"))
+            Err(failure(2, format!("所选位置不是文件夹：{open_path}（{code}）")))
         }
         Err(code) => Err(failure(6, format!("无法打开文件夹（{code}）"))),
     }
