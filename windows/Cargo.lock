@@ -1249,6 +1249,7 @@ name = "pickpick-ffi"
 version = "0.1.0"
 dependencies = [
  "cc",
+ "pickpick-core",
  "pickpick-rules",
 ]
 
