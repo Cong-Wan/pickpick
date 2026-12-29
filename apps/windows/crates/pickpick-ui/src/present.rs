@@ -479,6 +479,22 @@ impl Pen<'_> {
                     &day.day_key,
                 );
                 self.text(content_x, self.metrics.header_height() + 68.0, note, 13.0, ACCENT);
+                if !day.failures.is_empty() {
+                    let shown = day
+                        .failures
+                        .iter()
+                        .take(3)
+                        .map(|item| format!("{} {}", item.photo_id, item.reason))
+                        .collect::<Vec<_>>()
+                        .join("；");
+                    self.text(
+                        content_x,
+                        self.metrics.header_height() + 92.0,
+                        format!("{} 张分析失败：{shown}", day.failures.len()),
+                        12.0,
+                        DELETE,
+                    );
+                }
                 let trash_label = if self.shell.is_sample() {
                     format!("待删除 {} · 示例仅演示标记", counts.deleted)
                 } else {

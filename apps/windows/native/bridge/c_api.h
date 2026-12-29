@@ -110,6 +110,7 @@ PICKPICK_API int pickpick_result_copy_photo_id(const pickpick_analyze_handle* ha
 PICKPICK_API int pickpick_result_copy_photo(const pickpick_analyze_handle* handle, int day, int index, pickpick_photo_summary* out);
 PICKPICK_API int pickpick_result_pair_counts(const pickpick_analyze_handle* handle, int day, uint64_t* total, uint64_t* compared,
                                              uint64_t* skipped);
+PICKPICK_API int pickpick_result_compute_failed_count(const pickpick_analyze_handle* handle, int day);
 PICKPICK_API int pickpick_result_similar_count(const pickpick_analyze_handle* handle, int day);
 PICKPICK_API int pickpick_result_copy_similar_id(const pickpick_analyze_handle* handle, int day, int group, char* buffer, size_t capacity);
 PICKPICK_API int pickpick_result_copy_similar_pair(const pickpick_analyze_handle* handle, int day, int group, double* score, char* first,

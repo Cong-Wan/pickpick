@@ -148,6 +148,10 @@ mod linked {
         let batches = partition_batches(&manifest.photos).map_err(|message| message)?;
         let mut produced = BTreeMap::new();
         let day_count = unsafe { pickpick_result_day_count(analysis.handle) };
+        if code == 5 && day_count <= 0 {
+            let message = c_text(&result.message);
+            return Err(if message.is_empty() { "分析失败，没有分组结果".to_string() } else { message });
+        }
         for day in 0..day_count {
             let key = copy_required(analysis.handle, |buffer, capacity| unsafe {
                 pickpick_result_copy_day_key(analysis.handle, day, buffer, capacity)
@@ -315,10 +319,26 @@ mod linked {
         let mut compared = 0u64;
         let mut skipped = 0u64;
         let mut reported_total = 0u64;
-        unsafe { pickpick_result_pair_counts(handle, day, &mut reported_total, &mut compared, &mut skipped) };
-        if compared.saturating_add(skipped) != total_pairs {
-            compared = compared.min(total_pairs);
-            skipped = total_pairs - compared;
+        let count_code = unsafe { pickpick_result_pair_counts(handle, day, &mut reported_total, &mut compared, &mut skipped) };
+        if count_code != 0 {
+            return Err(format!("无法读取日期 {} 的照片对计数", batch.day_key));
+        }
+        if reported_total != total_pairs || compared.saturating_add(skipped) != reported_total {
+            return Err(format!(
+                "日期 {} 的照片对计数不一致：清单 {total_pairs}，返回 {reported_total}，已比较 {compared}，跳过 {skipped}",
+                batch.day_key
+            ));
+        }
+        let compute_failed = unsafe { pickpick_result_compute_failed_count(handle, day) };
+        if compute_failed < 0 {
+            return Err(format!("无法读取日期 {} 的计算失败对数", batch.day_key));
+        }
+        let fallback = unsafe { pickpick_result_time_fallback(handle, day) };
+        if fallback < 0 || fallback != batch.time_fallback_count {
+            return Err(format!(
+                "日期 {} 的时间回退计数不一致：清单 {}，返回 {fallback}",
+                batch.day_key, batch.time_fallback_count
+            ));
         }
         let failed = photo_summaries.iter().filter(|item| !item.analyzed).count() as u64;
         let analyzed = photo_count - failed;
@@ -334,7 +354,7 @@ mod linked {
             pair_summary: Some(PairSummary {
                 total_pairs,
                 source_unavailable_count: total_pairs - comparable,
-                compute_failed_count: 0,
+                compute_failed_count: compute_failed as u64,
                 diagnostics: Vec::new(),
                 compared_pairs: Some(compared),
                 skipped_pairs: Some(skipped),
@@ -548,6 +568,8 @@ extern "C" {
     fn pickpick_result_copy_photo_id(handle: *const PickpickAnalyzeHandle, day: i32, index: i32, buffer: *mut i8, capacity: usize) -> i32;
     fn pickpick_result_copy_photo(handle: *const PickpickAnalyzeHandle, day: i32, index: i32, out: *mut PickpickPhotoSummary) -> i32;
     fn pickpick_result_pair_counts(handle: *const PickpickAnalyzeHandle, day: i32, total: *mut u64, compared: *mut u64, skipped: *mut u64) -> i32;
+    fn pickpick_result_compute_failed_count(handle: *const PickpickAnalyzeHandle, day: i32) -> i32;
+    fn pickpick_result_time_fallback(handle: *const PickpickAnalyzeHandle, day: i32) -> i32;
     fn pickpick_result_similar_count(handle: *const PickpickAnalyzeHandle, day: i32) -> i32;
     fn pickpick_result_copy_similar_id(handle: *const PickpickAnalyzeHandle, day: i32, group: i32, buffer: *mut i8, capacity: usize) -> i32;
     fn pickpick_result_copy_similar_pair(

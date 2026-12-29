@@ -1,6 +1,6 @@
 # Windows P1 修复验收
 
-版本 1.0。分支 `fix/windows-p1`，基线 `434ed7d`。对应 [修复计划](../plan/windowsP1Repair.md) 与 [审查报告](../codeReview/windowsPortAudit.md) 06–26。样本和验收入口只在本轮新建的隔离目录，未加入提交：`.tmp/p1-06-orient/`、`.tmp/p1-16-session/`、`.tmp/p1-11-scan/`、`.tmp/p1-10-identity/`、`.tmp/p1-26-start/`。没有使用真实图库、既有保护索引、测试框架或 Mock。
+版本 1.0。分支 `fix/windows-p1`，基线 `434ed7d`。对应 [修复计划](../plan/windowsP1Repair.md) 与 [审查报告](../codeReview/windowsPortAudit.md) 06–26。样本和验收入口只在本轮新建的隔离目录，未加入提交：`.tmp/p1-06-orient/`、`.tmp/p1-16-session/`、`.tmp/p1-11-scan/`、`.tmp/p1-10-identity/`、`.tmp/p1-26-start/`、`.tmp/p1-25-counts/`。没有使用真实图库、既有保护索引、测试框架或 Mock。
 
 ## 06　JPEG 方向
 
@@ -60,4 +60,18 @@ Release `scripts/windows/build.ps1 -Configuration Release` 通过，`c_api.cpp` 
 
 状态：通过。`pickpick_analyze_start` 用 `unique_ptr` 持有句柄。线程构造成功后才 `release`。`bad_alloc` 和 `system_error` 返回空指针，其它异常在线程已启动时先取消并汇合。空指针在 Rust 里是「分析没有启动」，与结果里的取消不是同一句。
 
-隔离目录 `.tmp/p1-26-start/`。空清单结果是「照片清单为空」，不是取消，也不是启动失败。取消后可以再次启动。预热后连续 8 次启动再释放，工作集保持 121 MiB，增加 0 MiB。未测真实线程资源耗尽。Release `build.ps1` 通过。
+隔离目录 `.tmp/p1-26-start/`。空清单结果是「照片清单为空」，不是取消，也不是启动失败。取消后可以再次启动。预热后连续 8 次启动再释放，工作集保持 121 MiB，增加 0 MiB。未测真实线程资源耗尽。Release `build.ps1` 通过。提交 `52019d7`。
+
+## 25、09　计数原样传递，失败按日可见
+
+状态：通过。照片对计数读取失败，或返回总数、已比较与跳过对不上清单时，不再改写计数，分组不发布。计算失败对数来自配对记录里的 `computeFailed`。没有分组结果的错误码 5 保留原始原因。全部照片失败时停在失败页，不把它们画成普通组。部分失败仍进入分组，并列出最多三条原因。
+
+隔离目录 `.tmp/p1-25-counts/`。1600×1067 的放大 JPEG 与损坏字节：
+
+| 样本 | 结果 |
+|---|---|
+| 两张可分析 JPEG | 进入分组，失败 0，已比较 1，跳过 0，计算失败 0 |
+| 一张可分析、一张损坏 | 进入分组，失败 1，计数仍自洽 |
+| 两张损坏 | 不发布分组，文案为「全部照片分析失败」，失败页有重试 |
+
+未测：核心返回互相矛盾的计数时的拒绝路径只存在于代码，没有人为改坏 DLL。低分辨率 48×32 会整组失败，已用放大图避开。

@@ -676,6 +676,20 @@ int pickpick_result_pair_counts(const pickpick_analyze_handle* handle, int day, 
     return 0;
 }
 
+int pickpick_result_compute_failed_count(const pickpick_analyze_handle* handle, int day) {
+    const auto* result = readyResult(handle);
+    if (result == nullptr || day < 0 || static_cast<std::size_t>(day) >= result->days.size()) {
+        return -1;
+    }
+    int count = 0;
+    for (const pickpick::similarity::pairRecord& pair : result->days[static_cast<std::size_t>(day)].pairs) {
+        if (pair.decision.reason == pickpick::similarity::pairReason::computeFailed) {
+            count += 1;
+        }
+    }
+    return count;
+}
+
 int pickpick_result_copy_similar_pair(const pickpick_analyze_handle* handle, int day, int group, double* score, char* first,
                                       std::size_t firstCapacity, char* second, std::size_t secondCapacity) {
     const auto* result = readyResult(handle);

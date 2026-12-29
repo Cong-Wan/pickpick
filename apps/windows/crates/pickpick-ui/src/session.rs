@@ -913,6 +913,10 @@ impl Shell {
                 return;
             }
         };
+        if snapshot_all_failed(&snapshot) {
+            self.fail_analysis(all_failed_message(&snapshot));
+            return;
+        }
         let request = request_for(&manifest, request_id, self.revision);
         let library = accepted(&manifest, self.revision);
         let mut current = self.snapshot.clone().unwrap_or_else(|| snapshot.clone());
@@ -2402,6 +2406,34 @@ fn fixed_source(photo: &PhotoAsset) -> Option<DisplaySource> {
 
 fn effective_source(photo: &PhotoAsset, requested: DisplaySource) -> DisplaySource {
     fixed_source(photo).unwrap_or(requested)
+}
+
+fn snapshot_all_failed(snapshot: &GroupingSnapshot) -> bool {
+    let mut any = false;
+    for day in &snapshot.days {
+        if day.ordered_ids.is_empty() {
+            continue;
+        }
+        any = true;
+        if day.failures.len() != day.ordered_ids.len() {
+            return false;
+        }
+    }
+    any
+}
+
+fn all_failed_message(snapshot: &GroupingSnapshot) -> String {
+    let mut reasons = Vec::new();
+    for day in &snapshot.days {
+        for failure in day.failures.iter().take(3usize.saturating_sub(reasons.len())) {
+            reasons.push(format!("{} {}", failure.photo_id, failure.reason));
+        }
+    }
+    if reasons.is_empty() {
+        "全部照片分析失败".to_string()
+    } else {
+        format!("全部照片分析失败：{}", reasons.join("；"))
+    }
 }
 
 #[cfg(test)]
