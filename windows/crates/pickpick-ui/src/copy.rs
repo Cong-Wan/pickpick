@@ -58,11 +58,9 @@ pub const TRASH_RESIDUAL: &str = "配对仅剩一个文件，待核对";
 pub const TRASH_CLEAR: &str = "取消删除标记";
 pub const TRASH_CONFIRM_TITLE: &str = "确认移入废纸篓";
 pub const TRASH_CONFIRM_NOTE: &str =
-    "只调用系统废纸篓，不会永久删除；已移入的文件可在结果页使用“放回原处”移回原位置，也可在系统废纸篓中恢复。";
-pub const TRASH_DISABLED_MOVE: &str = "当前已关闭真实移动能力，提交后不会移动任何文件，并显示结果核对。";
+    "只会把同卷副本送进系统回收站，核实后再把原件放进保护目录。应用放回使用这份暂存原件，不消耗回收站副本。系统还原只回到副本工作目录。清空回收站不会删除保护目录里的原件。";
 pub const TRASH_RESULT_TITLE: &str = "移入废纸篓结果";
 pub const TRASH_NOTHING_MOVED: &str = "未移动任何文件；原图库清单、缓存与选片历史保持不变。";
-pub const TRASH_MOVED_SECTION: &str = "已移入废纸篓";
 pub const TRASH_NONE_MOVED: &str = "没有文件被移入废纸篓";
 pub const TRASH_RESTORE: &str = "放回原处";
 pub const TRASH_DONE: &str = "完成";

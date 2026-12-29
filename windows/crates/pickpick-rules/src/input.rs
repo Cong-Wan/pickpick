@@ -50,6 +50,7 @@ pub enum DialogKind {
         manifest_id: String,
         operation_id: String,
     },
+    Recovery,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -293,6 +294,13 @@ fn dialog_action(dialog: &DialogKind, key: LogicalKey) -> Option<InputAction> {
             }
         }
         DialogKind::TrashExecuting { .. } => None,
+        DialogKind::Recovery => {
+            if key == LogicalKey::Escape {
+                Some(InputAction::DismissDialog)
+            } else {
+                None
+            }
+        }
         DialogKind::Mode { cancel_on_escape, .. } => {
             if key != LogicalKey::Escape {
                 return None;
@@ -426,6 +434,10 @@ impl PressCommit {
         }
         self.committed = true;
         Some(action)
+    }
+
+    pub fn cancel(&mut self) {
+        self.clear();
     }
 
     fn clear(&mut self) {

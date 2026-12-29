@@ -33,6 +33,8 @@ pub use layout::{
 };
 pub use pairing::{pair_file_names, FileClass, LogicalPhoto, PairResult, PairWarning};
 pub use recycle::{
-    preflight_link_counts, recycle_operation_flags_valid, HardLinkAmbiguity, FOF_ALLOWUNDO,
-    FOF_NOCONFIRMATION, FOF_SILENT, RECYCLE_DELETE_FLAGS,
+    pre_delete_declares_recycle, preflight_link_counts, recycle_operation_flags_valid, sink_observation_acceptable,
+    HardLinkAmbiguity, FOF_ALLOWUNDO, FOF_FILESONLY, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_NORECURSION,
+    FOF_RENAMEONCOLLISION, FOF_SILENT, FOF_WANTNUKEWARNING, FOFX_EARLYFAILURE, FOFX_RECYCLEONDELETE,
+    RECYCLE_DELETE_FLAGS, TSF_DELETE_RECYCLE_IF_POSSIBLE, COPYENGINE_S_DONT_PROCESS_CHILDREN, post_delete_succeeded,
 };

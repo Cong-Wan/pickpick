@@ -62,6 +62,7 @@ pub enum AppDialog {
         manifest_id: SessionId,
         operation_id: SessionId,
     },
+    Recovery,
 }
 
 impl AppDialog {
@@ -84,7 +85,7 @@ impl AppDialog {
             | Self::TrashConfirm { manifest_id, .. }
             | Self::TrashExecuting { manifest_id, .. }
             | Self::TrashResult { manifest_id, .. } => Some(*manifest_id),
-            Self::Shortcuts | Self::Template { .. } => None,
+            Self::Shortcuts | Self::Template { .. } | Self::Recovery => None,
         }
     }
 }

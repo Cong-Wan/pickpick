@@ -12,7 +12,7 @@ use cosmic_text::{Attrs, Buffer, Color, Family, FontSystem, Metrics, Shaping, Sw
 use wgpu::util::DeviceExt;
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition};
-use winit::event::{ElementState, MouseButton, WindowEvent};
+use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, EventLoop};
 use winit::keyboard::{Key, ModifiersState, NamedKey};
 use winit::window::{Theme, Window, WindowId};
@@ -44,7 +44,7 @@ struct App {
     dragging: bool,
     last_click: Option<(Instant, PhysicalPosition<f64>)>,
     photo_textures: [Option<wgpu::Texture>; 2],
-    photo_generations: [u32; 2],
+    photo_stamps: [String; 2],
 }
 
 pub fn run() -> Result<(), String> {
@@ -60,7 +60,7 @@ pub fn run() -> Result<(), String> {
         dragging: false,
         last_click: None,
         photo_textures: [None, None],
-        photo_generations: [0, 0],
+        photo_stamps: [String::new(), String::new()],
     };
     event_loop.run_app(&mut app).map_err(|error| error.to_string())
 }
@@ -98,8 +98,40 @@ impl ApplicationHandler for App {
                 let pressed = event.state == ElementState::Pressed;
                 self.shell.on_key(logical, modifiers, event.repeat, pressed);
             }
+            WindowEvent::Focused(false) => {
+                self.press = None;
+                self.dragging = false;
+                self.shell.cancel_pointer();
+            }
+            WindowEvent::MouseWheel { delta, .. } => {
+                let lines = match delta {
+                    MouseScrollDelta::LineDelta(_, y) => {
+                        if y > 0.0 {
+                            -1
+                        } else if y < 0.0 {
+                            1
+                        } else {
+                            0
+                        }
+                    }
+                    MouseScrollDelta::PixelDelta(position) => {
+                        if position.y > 0.0 {
+                            -1
+                        } else if position.y < 0.0 {
+                            1
+                        } else {
+                            0
+                        }
+                    }
+                };
+                if lines != 0 && self.shell.dialog.is_some() {
+                    self.shell.scroll_trash(lines);
+                }
+            }
             WindowEvent::CursorMoved { position, .. } => {
-                if self.press.is_some() && self.shell.canvas.zoom > 1.0 {
+                if self.shell.dialog.is_some() {
+                    self.cursor = position;
+                } else if self.press.is_some() && self.shell.canvas.zoom > 1.0 {
                     let previous = self.cursor;
                     let scale = self.scale();
                     let dx = (position.x - previous.x) / scale;
@@ -116,14 +148,21 @@ impl ApplicationHandler for App {
                 if button == MouseButton::Left && state == ElementState::Pressed {
                     self.press = Some(self.cursor);
                     self.dragging = false;
+                    if let Some(id) = self.hit_at(self.cursor) {
+                        self.shell.arm_pointer(id);
+                    } else {
+                        self.shell.cancel_pointer();
+                    }
                 }
                 if button == MouseButton::Left && state == ElementState::Released {
                     let cursor = self.cursor;
-                    let dragged = self.dragging;
+                    let dragged = self.dragging && self.shell.dialog.is_none();
                     self.press = None;
                     self.dragging = false;
                     if !dragged {
-                        self.click(cursor);
+                        self.finish_click(cursor);
+                    } else {
+                        self.shell.cancel_pointer();
                     }
                 }
             }
@@ -159,7 +198,24 @@ impl App {
         self.gpu.as_ref().map(|gpu| gpu.window.scale_factor()).unwrap_or(1.0)
     }
 
-    fn click(&mut self, position: PhysicalPosition<f64>) {
+    fn hit_at(&self, position: PhysicalPosition<f64>) -> Option<crate::session::ControlId> {
+        let scale = self.scale();
+        let x = position.x / scale;
+        let y = position.y / scale;
+        let size = self
+            .gpu
+            .as_ref()
+            .map(|gpu| gpu.window.inner_size())
+            .unwrap_or(winit::dpi::PhysicalSize::new(INITIAL_WIDTH as u32, INITIAL_HEIGHT as u32));
+        let list = present(&self.shell, size.width as f64 / scale, size.height as f64 / scale);
+        list.active_hits()
+            .iter()
+            .rev()
+            .find(|hit| contains(hit.x, hit.y, hit.width, hit.height, x, y))
+            .map(|hit| hit.id.clone())
+    }
+
+    fn finish_click(&mut self, position: PhysicalPosition<f64>) {
         let scale = self.scale();
         let x = position.x / scale;
         let y = position.y / scale;
@@ -170,26 +226,31 @@ impl App {
             .unwrap_or(winit::dpi::PhysicalSize::new(INITIAL_WIDTH as u32, INITIAL_HEIGHT as u32));
         let list = present(&self.shell, size.width as f64 / scale, size.height as f64 / scale);
         let now = Instant::now();
-        if let Some((when, where_at)) = self.last_click {
-            let near = (position.x - where_at.x).hypot(position.y - where_at.y) < 6.0 * scale;
-            if near && now.duration_since(when).as_millis() < 400 {
-                if let Some(photo) = photo_at(&self.shell, &list, x, y) {
-                    self.shell.on_canvas_double_click(&photo);
-                    self.last_click = None;
-                    return;
+        if self.shell.dialog.is_none() {
+            if let Some((when, where_at)) = self.last_click {
+                let near = (position.x - where_at.x).hypot(position.y - where_at.y) < 6.0 * scale;
+                if near && now.duration_since(when).as_millis() < 400 {
+                    if let Some(photo) = photo_at(&self.shell, &list, x, y) {
+                        self.shell.cancel_pointer();
+                        self.shell.on_canvas_double_click(&photo);
+                        self.last_click = None;
+                        return;
+                    }
                 }
             }
         }
         self.last_click = Some((now, position));
-        if let Some(hit) = list.hits.iter().rev().find(|hit| contains(hit.x, hit.y, hit.width, hit.height, x, y)) {
-            let stamp = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|duration| duration.as_millis())
-                .unwrap_or(0);
-            self.shell.on_control(hit.id.clone(), stamp);
-            return;
+        let release = list
+            .active_hits()
+            .iter()
+            .rev()
+            .find(|hit| contains(hit.x, hit.y, hit.width, hit.height, x, y))
+            .map(|hit| hit.id.clone());
+        if !self.shell.release_pointer(release) {
+            if self.shell.dialog.is_none() {
+                self.shell.on_blank();
+            }
         }
-        self.shell.on_blank();
     }
 
     fn redraw(&mut self) {
@@ -207,21 +268,21 @@ impl App {
         let overlay = raster(&list, size.width, size.height, scale, &mut self.font_system, &mut self.swash);
         let mut uploads = [None, None];
         for slot in 0..2 {
-            let decodes = self.shell.slots[slot].decodes;
+            let stamp = texture_stamp(&self.shell.slots[slot]);
             if self.shell.slots[slot].rgba.is_none() {
                 self.photo_textures[slot] = None;
-                self.photo_generations[slot] = decodes;
+                self.photo_stamps[slot] = stamp;
                 continue;
             }
-            if self.photo_generations[slot] != decodes || self.photo_textures[slot].is_none() {
+            if self.photo_stamps[slot] != stamp || self.photo_textures[slot].is_none() {
                 if let Some(rgba) = &self.shell.slots[slot].rgba {
-                    uploads[slot] = Some((rgba.clone(), self.shell.slots[slot].width, self.shell.slots[slot].height, decodes));
+                    uploads[slot] = Some((rgba.clone(), self.shell.slots[slot].width, self.shell.slots[slot].height, stamp));
                 }
             }
         }
         for slot in 0..2 {
-            if let Some((_, _, _, decodes)) = uploads[slot] {
-                self.photo_generations[slot] = decodes;
+            if let Some((_, _, _, stamp)) = &uploads[slot] {
+                self.photo_stamps[slot] = stamp.clone();
             }
         }
         let mut photos = std::mem::take(&mut self.photo_textures);
@@ -474,6 +535,16 @@ fn f32_bytes(data: &[f32; 24]) -> Vec<u8> {
     bytes
 }
 
+fn texture_stamp(slot: &crate::canvas::TextureSlot) -> String {
+    let Some(key) = slot.key.as_ref() else {
+        return String::new();
+    };
+    format!(
+        "{}:{}:{:?}:{:?}:{}:{}:{}",
+        key.revision, key.photo_id, key.source, key.role, slot.width, slot.height, slot.decodes
+    )
+}
+
 fn upload_texture(gpu: &Gpu, rgba: &[u8], width: u32, height: u32) -> wgpu::Texture {
     let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
         label: Some("photo"),
@@ -556,7 +627,68 @@ fn raster(
     for text in &list.texts {
         draw_text(&mut pixels, width, height, scale, font_system, swash, text.x, text.y, &text.text, text.size, text.color);
     }
+    for rect in &list.overlay_rects {
+        fill_rect(&mut pixels, width, height, scale, rect.x, rect.y, rect.width, rect.height, rect.color);
+    }
+    for text in &list.overlay_texts {
+        draw_text(&mut pixels, width, height, scale, font_system, swash, text.x, text.y, &text.text, text.size, text.color);
+    }
+    for rect in &list.sheet_rects {
+        fill_rect(&mut pixels, width, height, scale, rect.x, rect.y, rect.width, rect.height, rect.color);
+    }
+    if let Some(thumb) = &list.review_thumb {
+        blit_thumb(&mut pixels, width, height, scale, thumb);
+    }
+    for text in &list.sheet_texts {
+        draw_text(&mut pixels, width, height, scale, font_system, swash, text.x, text.y, &text.text, text.size, text.color);
+    }
     pixels
+}
+
+fn blit_thumb(pixels: &mut [u8], width: u32, height: u32, scale: f64, thumb: &crate::present::ReviewThumbCmd) {
+    if thumb.photo_id.is_empty() || thumb.rgba.len() < 4 || thumb.width <= 0.0 || thumb.height <= 0.0 || thumb.source_width == 0 || thumb.source_height == 0 {
+        return;
+    }
+    let _ = thumb.failure.as_str();
+    let source_w = thumb.source_width as usize;
+    let source_h = thumb.source_height as usize;
+    if thumb.rgba.len() < source_w * source_h * 4 {
+        return;
+    }
+    let x0 = (thumb.x * scale).floor() as i32;
+    let y0 = (thumb.y * scale).floor() as i32;
+    let x1 = ((thumb.x + thumb.width) * scale).ceil() as i32;
+    let y1 = ((thumb.y + thumb.height) * scale).ceil() as i32;
+    for py in y0..y1 {
+        if py < 0 || py as u32 >= height {
+            continue;
+        }
+        let v = ((py - y0) as f64 / (y1 - y0).max(1) as f64) * source_h as f64;
+        let sy = (v as usize).min(source_h - 1);
+        for px in x0..x1 {
+            if px < 0 || px as u32 >= width {
+                continue;
+            }
+            let u = ((px - x0) as f64 / (x1 - x0).max(1) as f64) * source_w as f64;
+            let sx = (u as usize).min(source_w - 1);
+            let index = (sy * source_w + sx) * 4;
+            if index + 3 >= thumb.rgba.len() {
+                continue;
+            }
+            blend(
+                pixels,
+                width,
+                px as u32,
+                py as u32,
+                Srgb {
+                    red: thumb.rgba[index],
+                    green: thumb.rgba[index + 1],
+                    blue: thumb.rgba[index + 2],
+                    alpha: thumb.rgba[index + 3],
+                },
+            );
+        }
+    }
 }
 
 fn fill_rect(pixels: &mut [u8], width: u32, height: u32, scale: f64, x: f64, y: f64, w: f64, h: f64, color: Srgb) {

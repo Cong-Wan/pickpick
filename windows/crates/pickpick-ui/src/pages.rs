@@ -29,6 +29,7 @@ pub enum Surface {
     DateGroups,
     Pick(PickPart),
     Trash(TrashPhase),
+    Recovery,
 }
 
 pub fn visible(shell: &Shell) -> Vec<Surface> {
@@ -71,6 +72,7 @@ fn overlay(shell: &Shell) -> Option<Surface> {
         Some(AppDialog::TrashConfirm { .. }) => Some(Surface::Trash(TrashPhase::Confirm)),
         Some(AppDialog::TrashExecuting { .. }) => Some(Surface::Trash(TrashPhase::Executing)),
         Some(AppDialog::TrashResult { .. }) => Some(Surface::Trash(TrashPhase::Result)),
+        Some(AppDialog::Recovery) => Some(Surface::Recovery),
         None => None,
     }
 }

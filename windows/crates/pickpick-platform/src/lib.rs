@@ -5,11 +5,12 @@
 //! 顶层扫描、7 级拍摄时间和回收站。
 //!
 //! 对话框是可替换的函数，单测不调用系统窗口。
-//! `execute_recycle` 仍由调用方传入移动函数。`shell_recycle_move` 才调用 `IFileOperation`。
+//! 真实回收只处理同卷副本，见 `protect`。`shell_recycle_move` 拒绝直接删除原路径。
 
 mod dialog;
 mod failure;
 mod identity;
+mod protect;
 mod scan;
 mod shell_trash;
 mod time;
@@ -21,6 +22,11 @@ pub use identity::{content_version, file_version, DirectoryIdentity, FileIdentit
 pub use scan::{
     classify_entry, import_folder, probe_trash_child, refresh_directory, scan_directory, verify_against, verify_library,
     EntryClass, ObservedSource, ScanOptions, ScannedLibrary, TrackedSource,
+};
+pub use protect::{
+    confirm_notice, index_dir, new_token, open_recorded_dir, planned_protect_dir, reconcile_lines, refuse_if_space_short,
+    restore_next_staged, restore_one, run, ProtectFileReport, ProtectReport, ProtectRequest, ProtectTarget,
+    StopAfter,
 };
 pub use shell_trash::{restore_block_reason, shell_delete_flags, shell_recycle_move, shell_restore_recorded};
 pub use time::{read_source_clock, resolve_capture_time, ImportZone, SourceClock, WallStamp};

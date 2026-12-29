@@ -111,7 +111,7 @@ where
             flags,
             targets,
             Stop {
-                message: "回收站标志缺少 FOF_ALLOWUNDO，整批未移动".to_string(),
+                message: "回收站标志缺少 FOFX_RECYCLEONDELETE，整批未移动".to_string(),
                 relative_name: String::new(),
                 status: TrashFileStatus::Failed {
                     message: "回收站标志不合法".to_string(),
@@ -137,8 +137,8 @@ where
             relative_name: &target.relative_name,
             photo_id: &target.photo_id,
         });
-        let moved = matches!(effect, TrashMoveEffect::Moved { .. });
-        if moved {
+        let verified = matches!(effect, TrashMoveEffect::Moved { recycle_path: Some(_) });
+        if verified {
             moved_relative_names.push(target.relative_name.clone());
         }
         outcomes.push(TrashFileOutcome {
@@ -148,9 +148,9 @@ where
             original_path: target.path.clone(),
             status: status_from(effect),
         });
-        if !moved {
+        if !verified {
             stopped_early = true;
-            stop_reason = "前一项未移入，已停止后续操作".to_string();
+            stop_reason = "前一项没有可信回收对象，已停止后续操作".to_string();
         }
     }
     TrashExecution {
@@ -331,9 +331,12 @@ fn unprocessed(target: &TrashTarget, reason: &str) -> TrashFileOutcome {
 
 fn status_from(effect: TrashMoveEffect) -> TrashFileStatus {
     match effect {
-        TrashMoveEffect::Moved { recycle_path } => TrashFileStatus::Moved {
-            result_path: recycle_path.clone(),
-            target_available: recycle_path.is_some(),
+        TrashMoveEffect::Moved { recycle_path: Some(path) } => TrashFileStatus::Moved {
+            result_path: Some(path),
+            target_available: true,
+        },
+        TrashMoveEffect::Moved { recycle_path: None } => TrashFileStatus::NeedsVerification {
+            message: format!("{}：没有可信回收对象，未计为已移入", "该项"),
         },
         TrashMoveEffect::Failed(message) => TrashFileStatus::Failed { message },
         TrashMoveEffect::NeedsVerification(message) => TrashFileStatus::NeedsVerification { message },
@@ -408,7 +411,7 @@ mod tests {
         assert_eq!(calls, 0);
         assert!(!CALLS_IFILE_OPERATION);
         assert!(recycle_operation_flags_valid(result.flags));
-        assert_eq!(result.flags & 0x0040, 0x0040);
+        assert_eq!(result.flags & 0x0008_0000, 0x0008_0000);
         assert!(result.moved_relative_names.is_empty());
         let failure = result.preflight_failure.expect("preflight");
         assert!(failure.contains("硬链接"));
@@ -438,17 +441,13 @@ mod tests {
                 })
             }
         });
-        assert_eq!(calls, 2);
+        assert_eq!(calls, 1);
         assert!(result.preflight_failure.is_none());
-        assert_eq!(result.moved_relative_names, vec!["a.JPG".to_string()]);
-        assert!(result.files[0].status.is_moved());
-        assert!(matches!(result.files[1].status, TrashFileStatus::NeedsVerification { .. }));
+        assert!(result.moved_relative_names.is_empty());
+        assert!(!result.files[0].status.is_moved());
+        assert!(matches!(result.files[0].status, TrashFileStatus::NeedsVerification { .. }));
+        assert!(matches!(result.files[1].status, TrashFileStatus::Unprocessed { .. }));
         assert!(matches!(result.files[2].status, TrashFileStatus::Unprocessed { .. }));
-        let message = match &result.files[1].status {
-            TrashFileStatus::NeedsVerification { message } => message.clone(),
-            other => panic!("unexpected {other:?}"),
-        };
-        assert!(message.contains("IFileOperation"));
     }
 
     #[test]

@@ -15,14 +15,11 @@ use pickpick_core::{
     apply_with_viewer, build_trash_publish, build_trash_restore, publish_if_valid, set_favorites_only,
     toggle_like_with_viewer, undo_with_viewer, AcceptedLibrary, AppDialog, AppRoute, Decision, Disposition, GroupKind,
     GroupingSnapshot, GroupingSource, LibraryManifest, LibraryMode, ModeContext, PhotoAsset, ReviewBook, ReviewGroup,
-    SessionId, SessionTokens, TrashFileStatus, TrashPublishInput, TrashPublishPlan, TrashRestoreFileStatus,
-    TrashRestoreInput, TrashRestorePlan, ViewerState,
+    SessionId, SessionTokens, TrashPublishInput, TrashPublishPlan, TrashRestoreInput, TrashRestorePlan, ViewerState,
 };
-use pickpick_ffi::{start_analysis, NativeAnalysis};
+use pickpick_ffi::{decode_jpeg_bytes, start_analysis, NativeAnalysis};
 use pickpick_platform::{
-    execute_recycle, probe_trash_child, refresh_directory, scan_directory, shell_recycle_move, shell_restore_recorded,
-    system_folder_dialog, DirectoryIdentity, FileIdentity, ImportZone, ScanOptions, TrackedSource, TrashFileOutcome,
-    TrashRoot, TrashTarget,
+    scan_directory, system_folder_dialog, DirectoryIdentity, ImportZone, ScanOptions, TrackedSource,
 };
 use pickpick_rules::{
     map_blank_click, map_key, DialogKind, InputAction, InputContext, LogicalKey, Modifiers, PressCommit, PressContext,
@@ -68,7 +65,13 @@ pub enum ControlId {
     TrashClear(String),
     TrashClearSelected,
     TrashConfirmRequest,
-    TrashExecute,
+    TrashExecute(SessionId),
+    TrashBackToManifest,
+    TrashShowFull(String),
+    TrashReview(String),
+    TrashScroll(i32),
+    TrashOpenProtect,
+    TrashRetry,
     TrashRestore,
     TrashDismiss,
     ShowAllPhotos,
@@ -87,13 +90,25 @@ pub struct FailureState {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OriginalReview {
+    pub photo_id: String,
+    pub failure: String,
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TrashRow {
     pub photo_id: String,
     pub display_name: String,
     pub group_title: String,
     pub file_count: usize,
+    pub relative_names: Vec<String>,
+    pub other_side: String,
     pub conflict: bool,
     pub residual: bool,
+    pub image_blocked: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -116,6 +131,14 @@ pub struct TrashUi {
     pub result_lines: Vec<String>,
     pub restore_lines: Vec<String>,
     pub recorded: Vec<RecordedTrashItem>,
+    pub list_offset: usize,
+    pub frozen_names: Vec<String>,
+    pub frozen_photos: usize,
+    pub frozen_files: usize,
+    pub album_name: String,
+    pub space_note: String,
+    pub protect_dir: String,
+    pub operation_token: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -125,6 +148,9 @@ pub struct RecordedTrashItem {
     pub relative_name: String,
     pub original_path: String,
     pub recycle_path: Option<String>,
+    pub staged_path: String,
+    pub byte_size: u64,
+    pub restored: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -149,6 +175,24 @@ struct SlotPlan {
     source: DisplaySource,
 }
 
+#[derive(Clone, Debug)]
+struct ConfirmCredential {
+    library_id: String,
+    revision: SessionId,
+    root: DirectoryIdentity,
+    day_key: String,
+    manifest_id: SessionId,
+    operation_id: SessionId,
+    token: String,
+    photo_ids: Vec<String>,
+    targets: Vec<pickpick_platform::ProtectTarget>,
+}
+
+struct ArmedPointer {
+    control: ControlId,
+    context: PressContext,
+}
+
 pub struct Shell {
     pub route: AppRoute,
     pub dialog: Option<AppDialog>,
@@ -169,6 +213,11 @@ pub struct Shell {
     pub slots: [TextureSlot; 2],
     pub failure: Option<FailureState>,
     pub trash: Option<TrashUi>,
+    pub recovery_lines: Vec<String>,
+    pub recovery_offset: usize,
+    pub full_text: Option<String>,
+    pub full_offset: usize,
+    pub review: Option<OriginalReview>,
     pub keep_both_left: Option<String>,
     pub keep_both_right: Option<String>,
     pub auto_kept_name: Option<String>,
@@ -190,6 +239,11 @@ pub struct Shell {
     pending_import: Option<ImportedFolder>,
     pre_delete: Option<PreDeleteState>,
     analysis: Option<NativeAnalysis>,
+    confirm: Option<ConfirmCredential>,
+    library_stale: Option<String>,
+    image_blocked: BTreeSet<String>,
+    residual_ids: BTreeSet<String>,
+    armed: Option<ArmedPointer>,
 }
 
 impl Default for Shell {
@@ -200,9 +254,11 @@ impl Default for Shell {
 
 impl Shell {
     pub fn new() -> Self {
+        let recovery_lines = pickpick_platform::reconcile_lines();
+        let pending = recovery_lines.iter().any(|line| line.contains("未完成"));
         Self {
             route: AppRoute::Home,
-            dialog: None,
+            dialog: if pending { Some(AppDialog::Recovery) } else { None },
             notice: None,
             manifest: None,
             candidate: None,
@@ -220,6 +276,11 @@ impl Shell {
             slots: [TextureSlot::default(), TextureSlot::default()],
             failure: None,
             trash: None,
+            recovery_lines,
+            recovery_offset: 0,
+            full_text: None,
+            full_offset: 0,
+            review: None,
             keep_both_left: None,
             keep_both_right: None,
             auto_kept_name: None,
@@ -241,6 +302,62 @@ impl Shell {
             pending_import: None,
             pre_delete: None,
             analysis: None,
+            confirm: None,
+            library_stale: None,
+            image_blocked: BTreeSet::new(),
+            residual_ids: BTreeSet::new(),
+            armed: None,
+        }
+    }
+
+    pub fn load_recovery(&mut self) {
+        self.recovery_lines = pickpick_platform::reconcile_lines();
+        let pending = self.recovery_lines.iter().any(|line| line.contains("未完成"));
+        if pending && self.dialog.is_none() {
+            self.dialog = Some(AppDialog::Recovery);
+        }
+    }
+
+    pub fn arm_pointer(&mut self, control: ControlId) {
+        self.armed = Some(ArmedPointer {
+            control,
+            context: self.press_context(),
+        });
+    }
+
+    pub fn cancel_pointer(&mut self) {
+        self.armed = None;
+        self.press.cancel();
+    }
+
+    pub fn release_pointer(&mut self, control: Option<ControlId>) -> bool {
+        let Some(armed) = self.armed.take() else {
+            return false;
+        };
+        let Some(control) = control else {
+            return false;
+        };
+        if armed.control != control || armed.context != self.press_context() {
+            return false;
+        }
+        self.activate(control);
+        true
+    }
+
+    pub fn scroll_trash(&mut self, delta: i32) {
+        if self.full_text.is_some() {
+            let next = self.full_offset as i32 + delta;
+            self.full_offset = next.max(0) as usize;
+            return;
+        }
+        if matches!(self.dialog, Some(AppDialog::Recovery)) {
+            let next = self.recovery_offset as i32 + delta;
+            self.recovery_offset = next.max(0) as usize;
+            return;
+        }
+        if let Some(trash) = &mut self.trash {
+            let next = trash.list_offset as i32 + delta;
+            trash.list_offset = next.max(0) as usize;
         }
     }
 
@@ -267,6 +384,8 @@ impl Shell {
         self.candidate = None;
         self.failure = None;
         self.trash = None;
+        self.confirm = None;
+        self.armed = None;
         self.busy = false;
         self.keep_both_left = None;
         self.keep_both_right = None;
@@ -302,6 +421,9 @@ impl Shell {
     }
 
     pub fn on_canvas_double_click(&mut self, photo_id: &str) {
+        if self.dialog.is_some() {
+            return;
+        }
         match self.route {
             AppRoute::Preview => {
                 if self.viewer.photo_id.as_deref() == Some(photo_id) {
@@ -504,7 +626,13 @@ impl Shell {
             ControlId::Sample(sample_id) => self.open_sample(&sample_id),
             ControlId::ChoosePreview => self.choose(LibraryMode::Preview),
             ControlId::ChoosePick => self.choose(LibraryMode::Pick),
-            ControlId::CancelDialog => self.apply_input(InputAction::DismissDialog),
+            ControlId::CancelDialog => {
+                if self.sheet_open() {
+                    self.close_top_sheet();
+                    return;
+                }
+                self.apply_input(InputAction::DismissDialog);
+            }
             ControlId::CancelAnalysis => self.apply_input(InputAction::Cancel),
             ControlId::RetryAnalysis => self.retry(),
             ControlId::Reimport => self.effect = ShellEffect::PickFolder,
@@ -545,7 +673,17 @@ impl Shell {
                 self.rebuild_trash();
             }
             ControlId::TrashConfirmRequest => self.trash_confirm(),
-            ControlId::TrashExecute => self.trash_execute(),
+            ControlId::TrashExecute(operation_id) => self.trash_execute(operation_id),
+            ControlId::TrashBackToManifest => self.apply_input(InputAction::TrashBackToManifest),
+            ControlId::TrashShowFull(text) => {
+                self.review = None;
+                self.full_text = Some(text);
+                self.full_offset = 0;
+            }
+            ControlId::TrashReview(photo_id) => self.review_original(&photo_id),
+            ControlId::TrashScroll(delta) => self.scroll_trash(delta),
+            ControlId::TrashOpenProtect => self.open_protect_dir(),
+            ControlId::TrashRetry => self.retry_protect(),
             ControlId::TrashRestore => self.trash_restore(),
             ControlId::TrashDismiss => self.apply_input(InputAction::TrashDismissResult),
             ControlId::ShowAllPhotos => {
@@ -566,7 +704,13 @@ impl Shell {
                 }
             }
             InputAction::Cancel => self.cancel(),
-            InputAction::DismissDialog => self.dismiss_dialog(),
+            InputAction::DismissDialog => {
+                if self.sheet_open() {
+                    self.close_top_sheet();
+                } else {
+                    self.dismiss_dialog();
+                }
+            }
             InputAction::ZoomIn => {
                 self.canvas.zoom_by(ZOOM_STEP);
                 self.sync_slots();
@@ -584,15 +728,14 @@ impl Shell {
             InputAction::Decide(decision) => self.decide(decision),
             InputAction::ChooseTemplate(side) => self.choose_template(side),
             InputAction::TrashBackToManifest => {
-                let ids = self.trash.as_ref().map(|trash| (trash.manifest_id, trash.operation_id));
-                if let Some((manifest_id, operation_id)) = ids {
-                    if let Some(trash) = &mut self.trash {
-                        trash.phase = TrashPhase::Manifest;
-                    }
-                    self.dialog = Some(AppDialog::TrashManifest { manifest_id, operation_id });
+                if self.sheet_open() {
+                    self.close_top_sheet();
+                } else {
+                    self.return_to_manifest();
                 }
             }
             InputAction::TrashDismissResult => {
+                self.close_top_sheet();
                 self.trash = None;
                 self.dialog = None;
             }
@@ -653,6 +796,10 @@ impl Shell {
         self.show_auto_kept = false;
         self.dialog = None;
         self.pre_delete = None;
+        self.confirm = None;
+        self.library_stale = None;
+        self.image_blocked.clear();
+        self.residual_ids.clear();
         self.imported = self.pending_import.take();
         self.manifest = Some(manifest);
         if self.is_sample() {
@@ -839,13 +986,17 @@ impl Shell {
     }
 
     fn decide(&mut self, decision: ReviewKeyDecision) {
-        if self.route != AppRoute::Review {
+        if self.dialog.is_some() || self.route != AppRoute::Review {
             return;
         }
         let Some(group) = self.current_group() else {
             return;
         };
         let decision = to_decision(decision);
+        if let Some(message) = self.delete_block_reason(decision) {
+            self.notice = Some(message);
+            return;
+        }
         if decision == Decision::KeepBoth {
             if let Some(prompt) = self.reviews.begin_keep_both(&group) {
                 self.keep_both_left = Some(prompt.left.clone());
@@ -1006,6 +1157,9 @@ impl Shell {
     }
 
     fn back(&mut self) {
+        if self.dialog.is_some() {
+            return;
+        }
         match self.route {
             AppRoute::Review | AppRoute::Buffer => {
                 self.route = AppRoute::Groups;
@@ -1043,7 +1197,18 @@ impl Shell {
         }
     }
 
+    fn sheet_open(&self) -> bool {
+        self.full_text.is_some() || self.review.is_some()
+    }
+
+    fn close_top_sheet(&mut self) {
+        self.full_text = None;
+        self.full_offset = 0;
+        self.review = None;
+    }
+
     fn dismiss_dialog(&mut self) {
+        self.close_top_sheet();
         match &self.dialog {
             Some(AppDialog::Mode(ModeContext::Candidate { .. })) => {
                 self.candidate = None;
@@ -1055,14 +1220,17 @@ impl Shell {
                 self.dialog = None;
             }
             Some(AppDialog::TrashManifest { .. }) | Some(AppDialog::TrashConfirm { .. }) => {
+                self.confirm = None;
                 self.trash = None;
                 self.dialog = None;
             }
             Some(AppDialog::TrashResult { .. }) => {
                 self.trash = None;
+                self.confirm = None;
                 self.dialog = None;
             }
             Some(AppDialog::TrashExecuting { .. }) => {}
+            Some(AppDialog::Recovery) => self.dialog = None,
             _ => self.dialog = None,
         }
     }
@@ -1093,6 +1261,10 @@ impl Shell {
 
     fn open_trash(&mut self) {
         if self.dialog.is_some() || self.busy || self.route != AppRoute::Groups {
+            return;
+        }
+        if let Some(message) = &self.library_stale {
+            self.notice = Some(format!("{message} 请重新导入。"));
             return;
         }
         if self.manifest.is_none() {
@@ -1140,13 +1312,23 @@ impl Shell {
                 }
                 let photo = self.photo(id);
                 let file_count = photo.map(|item| item.files.len()).unwrap_or(0);
+                let blocked = self.image_blocked.contains(id);
+                let names = photo
+                    .map(|item| item.files.iter().map(|file| file.relative_name.clone()).collect::<Vec<_>>())
+                    .unwrap_or_default();
+                let other_side = photo
+                    .and_then(|item| hidden_side(item, self.source))
+                    .unwrap_or_default();
                 rows.push(TrashRow {
                     photo_id: id.clone(),
                     display_name: self.display_name(id),
                     group_title: title.clone(),
                     file_count,
+                    relative_names: names,
+                    other_side,
                     conflict: state.liked,
-                    residual: false,
+                    residual: self.residual_ids.contains(id),
+                    image_blocked: blocked,
                 });
             }
         }
@@ -1157,7 +1339,7 @@ impl Shell {
                 trash
                     .selected
                     .iter()
-                    .filter(|id| rows.iter().any(|row| row.photo_id == **id && !row.conflict))
+                    .filter(|id| rows.iter().any(|row| row.photo_id == **id && !row.conflict && !row.image_blocked))
                     .cloned()
                     .collect()
             })
@@ -1178,6 +1360,14 @@ impl Shell {
             result_lines: previous.as_ref().map(|trash| trash.result_lines.clone()).unwrap_or_default(),
             restore_lines: previous.as_ref().map(|trash| trash.restore_lines.clone()).unwrap_or_default(),
             recorded: previous.as_ref().map(|trash| trash.recorded.clone()).unwrap_or_default(),
+            list_offset: previous.as_ref().map(|trash| trash.list_offset).unwrap_or(0),
+            frozen_names: previous.as_ref().map(|trash| trash.frozen_names.clone()).unwrap_or_default(),
+            frozen_photos: previous.as_ref().map(|trash| trash.frozen_photos).unwrap_or(0),
+            frozen_files: previous.as_ref().map(|trash| trash.frozen_files).unwrap_or(0),
+            album_name: previous.as_ref().map(|trash| trash.album_name.clone()).unwrap_or_default(),
+            space_note: previous.as_ref().map(|trash| trash.space_note.clone()).unwrap_or_default(),
+            protect_dir: previous.as_ref().map(|trash| trash.protect_dir.clone()).unwrap_or_default(),
+            operation_token: previous.as_ref().map(|trash| trash.operation_token.clone()).unwrap_or_default(),
         });
     }
 
@@ -1191,7 +1381,7 @@ impl Shell {
         let Some(row) = trash.rows.iter().find(|row| row.photo_id == photo_id) else {
             return;
         };
-        if row.conflict {
+        if row.conflict || row.image_blocked {
             return;
         }
         if !trash.selected.insert(photo_id.to_string()) {
@@ -1199,91 +1389,228 @@ impl Shell {
         }
     }
 
-    fn trash_confirm(&mut self) {
-        let Some(trash) = &mut self.trash else {
-            return;
-        };
-        if trash.selected.is_empty() {
-            return;
+    fn return_to_manifest(&mut self) {
+        self.close_top_sheet();
+        self.confirm = None;
+        let ids = self.trash.as_ref().map(|trash| (trash.manifest_id, trash.operation_id));
+        if let Some((manifest_id, operation_id)) = ids {
+            if let Some(trash) = &mut self.trash {
+                trash.phase = TrashPhase::Manifest;
+                trash.frozen_names.clear();
+                trash.list_offset = 0;
+            }
+            self.dialog = Some(AppDialog::TrashManifest { manifest_id, operation_id });
         }
-        trash.phase = TrashPhase::Confirm;
-        let manifest_id = trash.manifest_id;
-        let operation_id = trash.operation_id;
-        self.dialog = Some(AppDialog::TrashConfirm { manifest_id, operation_id });
     }
 
-    fn trash_execute(&mut self) {
+    fn trash_confirm(&mut self) {
+        if self.route != AppRoute::Groups || !matches!(self.dialog, Some(AppDialog::TrashManifest { .. })) {
+            self.notice = Some("请先在分组页打开清单".to_string());
+            return;
+        }
+        if self.library_stale.is_some() {
+            self.notice = Some("图库已变化，请重新导入后再核对".to_string());
+            return;
+        }
         let Some(trash) = self.trash.clone() else {
             return;
         };
-        if trash.phase != TrashPhase::Confirm {
+        if trash.phase != TrashPhase::Manifest || trash.selected.is_empty() {
+            self.notice = Some("请先勾选要移入的照片".to_string());
             return;
         }
-        let manifest_id = trash.manifest_id;
-        let operation_id = trash.operation_id;
-        if self.is_sample() || self.imported.is_none() {
-            self.finish_trash_result(manifest_id, operation_id, 0, Vec::new(), Vec::new());
-            return;
-        }
-        let imported = self.imported.clone().expect("imported");
-        let Some(manifest) = self.manifest.clone() else {
-            self.finish_trash_result(manifest_id, operation_id, 0, Vec::new(), Vec::new());
+        let Some(imported) = self.imported.clone() else {
+            self.notice = Some("当前图库不能移动文件".to_string());
             return;
         };
-        let targets = trash_targets(&manifest, &imported, &trash.selected, &self.reviews);
-        let current = match refresh_directory(&imported.root.open_path) {
-            Ok(directory) => directory,
-            Err(error) => {
-                self.finish_trash_result(manifest_id, operation_id, 0, vec![error.message], Vec::new());
+        let Some(manifest) = self.manifest.clone() else {
+            return;
+        };
+        let targets = match credential_targets(&manifest, &imported, &trash.selected, &self.reviews, &self.image_blocked) {
+            Ok(targets) => targets,
+            Err(message) => {
+                self.notice = Some(message);
                 return;
             }
         };
-        let mut observed = Vec::new();
-        for target in &targets {
-            match probe_trash_child(&imported.root, &target.relative_name) {
-                Ok(item) => observed.push(item),
-                Err(error) => {
-                    self.finish_trash_result(manifest_id, operation_id, 0, vec![error.message], Vec::new());
-                    return;
-                }
+        let operation_id = self.next_id();
+        let token = match pickpick_platform::new_token() {
+            Ok(token) => token,
+            Err(message) => {
+                self.notice = Some(message);
+                return;
             }
+        };
+        if let Err(message) = disk_matches_targets(&imported, &targets) {
+            self.notice = Some(message);
+            return;
         }
-        let execution = execute_recycle(
-            &TrashRoot {
-                identity: imported.root.identity(),
-            },
-            &targets,
-            &current.identity(),
-            &observed,
-            shell_recycle_move,
-        );
+        let bytes = targets.iter().map(|target| target.byte_size).sum();
+        let space_note = pickpick_platform::confirm_notice(&imported.root, bytes);
+        let protect_dir = pickpick_platform::planned_protect_dir(&imported.root, &token).unwrap_or_default();
+        let photo_ids: Vec<String> = targets.iter().map(|target| target.photo_id.clone()).collect::<BTreeSet<_>>().into_iter().collect();
+        self.confirm = Some(ConfirmCredential {
+            library_id: manifest.library_id.clone(),
+            revision: self.revision,
+            root: imported.root.clone(),
+            day_key: trash.day_key.clone(),
+            manifest_id: trash.manifest_id,
+            operation_id,
+            token: token.clone(),
+            photo_ids,
+            targets: targets.clone(),
+        });
+        if let Some(trash) = &mut self.trash {
+            trash.phase = TrashPhase::Confirm;
+            trash.operation_id = operation_id;
+            trash.list_offset = 0;
+            trash.frozen_names = targets.iter().map(|target| target.relative_name.clone()).collect();
+            trash.frozen_photos = targets.iter().map(|target| target.photo_id.clone()).collect::<BTreeSet<_>>().len();
+            trash.frozen_files = targets.len();
+            trash.album_name = manifest.name.clone();
+            trash.space_note = format!("{space_note} 保护目录：{protect_dir}");
+            trash.protect_dir = protect_dir;
+            trash.operation_token = token;
+        }
+        self.dialog = Some(AppDialog::TrashConfirm {
+            manifest_id: trash.manifest_id,
+            operation_id,
+        });
+    }
+
+    fn trash_execute(&mut self, operation_id: SessionId) {
+        let Some(credential) = self.confirm.clone() else {
+            self.notice = Some("执行凭据已失效，请重新核对".to_string());
+            return;
+        };
+        if let Err(message) = self.credential_matches(&credential, operation_id) {
+            self.notice = Some(message);
+            self.return_to_manifest();
+            return;
+        }
+        self.confirm = None;
+        let manifest_id = credential.manifest_id;
+        if let Some(trash) = &mut self.trash {
+            trash.phase = TrashPhase::Executing;
+        }
+        self.dialog = Some(AppDialog::TrashExecuting {
+            manifest_id,
+            operation_id,
+        });
+        let Some(imported) = self.imported.clone() else {
+            self.finish_trash_result(manifest_id, operation_id, 0, vec!["没有可移动的图库".to_string()], Vec::new());
+            return;
+        };
+        let request = pickpick_platform::ProtectRequest {
+            token: credential.token.clone(),
+            library_id: credential.library_id.clone(),
+            day_key: credential.day_key.clone(),
+            root: credential.root.clone(),
+            targets: credential.targets.clone(),
+        };
+        let report = pickpick_platform::run(&request, pickpick_platform::StopAfter::RunToEnd);
         let mut lines = Vec::new();
-        if let Some(message) = &execution.preflight_failure {
-            lines.push(message.clone());
+        if !report.notice.is_empty() {
+            lines.push(report.notice.clone());
         }
         let mut recorded = Vec::new();
-        for file in &execution.files {
-            lines.push(trash_line(file));
-            if let TrashFileStatus::Moved { result_path, .. } = &file.status {
+        let mut moved = Vec::new();
+        for file in &report.files {
+            lines.push(protect_line(file));
+            if file.stage == "staged" {
+                moved.push(file.relative_name.clone());
                 recorded.push(RecordedTrashItem {
                     photo_id: file.photo_id.clone(),
                     display_name: file.display_name.clone(),
                     relative_name: file.relative_name.clone(),
                     original_path: file.original_path.clone(),
-                    recycle_path: result_path.clone(),
+                    recycle_path: if file.recycle_parsing.is_empty() { None } else { Some(file.recycle_parsing.clone()) },
+                    staged_path: file.staged_path.clone(),
+                    byte_size: file.byte_size,
+                    restored: false,
                 });
             }
         }
-        if !execution.moved_relative_names.is_empty() {
-            self.pre_delete = Some(PreDeleteState {
-                manifest: manifest.clone(),
-                snapshot: self.snapshot.clone(),
-                reviews: self.reviews.clone(),
-                revision: self.revision,
-            });
-            self.publish_after_delete(&imported, &manifest, &execution.moved_relative_names);
+        if report.disk_changed {
+            self.slots = [TextureSlot::default(), TextureSlot::default()];
+            if !moved.is_empty() {
+                if let Some(manifest) = self.manifest.clone() {
+                    for photo in &manifest.photos {
+                        let staged = photo
+                            .files
+                            .iter()
+                            .filter(|file| moved.iter().any(|name| name == &file.relative_name))
+                            .count();
+                        if staged > 0 && staged < photo.files.len() {
+                            self.residual_ids.insert(photo.id.clone());
+                        }
+                    }
+                }
+                let manifest = self.manifest.clone();
+                self.pre_delete = manifest.as_ref().map(|manifest| PreDeleteState {
+                    manifest: manifest.clone(),
+                    snapshot: self.snapshot.clone(),
+                    reviews: self.reviews.clone(),
+                    revision: self.revision,
+                });
+                if let Some(manifest) = manifest {
+                    self.publish_after_delete(&imported, &manifest, &moved);
+                }
+            } else {
+                self.note_uncertain_disk(&imported);
+            }
+            if self.library_stale.is_some() {
+                lines.push("重扫或根目录核对失败，已停止继续使用旧清单".to_string());
+            }
         }
-        self.finish_trash_result(manifest_id, operation_id, execution.moved_relative_names.len(), lines, recorded);
+        if let Some(trash) = &mut self.trash {
+            trash.protect_dir = report.protect_dir.clone();
+            trash.operation_token = report.operation_token.clone();
+        }
+        self.finish_trash_result(manifest_id, operation_id, moved.len(), lines, recorded);
+    }
+
+    fn credential_matches(&self, credential: &ConfirmCredential, operation_id: SessionId) -> Result<(), String> {
+        if self.route != AppRoute::Groups {
+            return Err("当前不在分组页，旧的执行动作已失效".to_string());
+        }
+        if self.dialog
+            != Some(AppDialog::TrashConfirm {
+                manifest_id: credential.manifest_id,
+                operation_id: credential.operation_id,
+            })
+        {
+            return Err("确认弹窗已变化，请重新核对".to_string());
+        }
+        if operation_id != credential.operation_id {
+            return Err("执行按钮与当前确认不是同一次操作".to_string());
+        }
+        let manifest = self.manifest.as_ref().ok_or_else(|| "图库已关闭，请重新核对".to_string())?;
+        if manifest.library_id != credential.library_id || self.revision != credential.revision {
+            return Err("图库版本已变化，请重新核对".to_string());
+        }
+        if self.selected_day.as_deref() != Some(credential.day_key.as_str()) {
+            return Err("所选日期已变化，请重新核对".to_string());
+        }
+        let imported = self.imported.as_ref().ok_or_else(|| "图库已关闭，请重新核对".to_string())?;
+        if imported.root.volume_serial != credential.root.volume_serial || imported.root.file_id != credential.root.file_id {
+            return Err("导入根目录身份已变化，请重新导入".to_string());
+        }
+        let trash = self.trash.as_ref().ok_or_else(|| "清单已关闭，请重新核对".to_string())?;
+        if trash.manifest_id != credential.manifest_id || trash.phase != TrashPhase::Confirm {
+            return Err("清单阶段已变化，请重新核对".to_string());
+        }
+        let frozen_ids = credential.photo_ids.iter().cloned().collect::<BTreeSet<_>>();
+        if frozen_ids != trash.selected {
+            return Err("勾选与冻结的照片不一致，请重新核对".to_string());
+        }
+        let rebuilt = credential_targets(manifest, imported, &trash.selected, &self.reviews, &self.image_blocked)
+            .map_err(|_| "清单内容已变化，请重新核对".to_string())?;
+        if !same_targets(&rebuilt, &credential.targets) {
+            return Err("冻结目标与当前清单不一致，请重新核对".to_string());
+        }
+        disk_matches_targets(imported, &credential.targets)?;
+        Ok(())
     }
 
     fn trash_restore(&mut self) {
@@ -1295,21 +1622,23 @@ impl Shell {
         }
         if trash.recorded.is_empty() {
             if let Some(trash) = &mut self.trash {
-                trash.restore_lines = vec!["没有可放回的回收站记录".to_string()];
-                trash.moved_files = 0;
+                trash.restore_lines = vec!["没有可放回的暂存原件".to_string()];
             }
             return;
         }
         let mut lines = Vec::new();
         let mut restored = BTreeSet::new();
-        for item in &trash.recorded {
-            match shell_restore_recorded(&item.relative_name, &item.original_path, item.recycle_path.as_deref()) {
-                TrashRestoreFileStatus::Restored => {
-                    restored.insert(item.relative_name.clone());
-                    lines.push(format!("已放回 {}", item.relative_name));
-                }
-                TrashRestoreFileStatus::Skipped { reason } => lines.push(format!("{}：{reason}", item.relative_name)),
-                TrashRestoreFileStatus::Failed { message } => lines.push(message),
+        let mut recorded = trash.recorded.clone();
+        for item in &mut recorded {
+            if item.restored {
+                lines.push(format!("{} 已归位，未再次移动", item.relative_name));
+                continue;
+            }
+            let report = pickpick_platform::restore_one(&trash.operation_token, &item.relative_name, pickpick_platform::StopAfter::RunToEnd);
+            lines.push(format!("{}：{}", item.relative_name, report.note));
+            if report.stage == "restored" {
+                item.restored = true;
+                restored.insert(item.relative_name.clone());
             }
         }
         if !restored.is_empty() {
@@ -1317,10 +1646,173 @@ impl Shell {
         }
         if let Some(trash) = &mut self.trash {
             trash.restore_lines = lines;
-            if restored.is_empty() {
-                trash.moved_files = 0;
+            trash.recorded = recorded;
+        }
+    }
+
+    fn review_original(&mut self, photo_id: &str) {
+        let Some(photo) = self.photo(photo_id).cloned() else {
+            self.fail_review(photo_id, "找不到要复核的照片".to_string(), vec![format!("复核 {photo_id}"), "找不到要复核的照片".to_string()]);
+            return;
+        };
+        let mut lines = vec![format!("复核照片 {}", photo.id), format!("显示名 {}", photo.display_name)];
+        if let Some(other) = hidden_side(&photo, self.source) {
+            lines.push(format!("未显示的另一侧：{other}"));
+        }
+        for file in &photo.files {
+            lines.push(format!("{} {}", file.relative_name, file.path));
+        }
+        let jpeg = photo.files.iter().find(|file| file.kind == pickpick_core::FileKind::Jpeg);
+        let Some(file) = jpeg else {
+            lines.push("没有可解码的 JPG 原图".to_string());
+            self.fail_review(&photo.id, "没有可解码的 JPG 原图".to_string(), lines);
+            return;
+        };
+        if let Err(message) = self.jpeg_still_matches(&photo, file) {
+            lines.push(message.clone());
+            self.fail_review(&photo.id, message, lines);
+            return;
+        }
+        match fs::read(&file.path) {
+            Ok(bytes) => match decode_jpeg_bytes(&bytes) {
+                Ok(image) => {
+                    let thumb = thumbnail_rgba(&image.rgb, image.width, image.height, 160);
+                    lines.push(format!("已解码 {} {}x{}", file.relative_name, image.width, image.height));
+                    self.image_blocked.remove(&photo.id);
+                    self.review = Some(OriginalReview {
+                        photo_id: photo.id.clone(),
+                        failure: String::new(),
+                        width: thumb.0,
+                        height: thumb.1,
+                        rgba: thumb.2,
+                    });
+                    self.full_text = Some(lines.join("\n"));
+                    self.full_offset = 0;
+                    self.notice = Some(format!("已在清单上方显示 {} 的缩略图", photo.id));
+                    self.rebuild_trash();
+                }
+                Err(message) => {
+                    lines.push(format!("解码失败：{message}"));
+                    self.fail_review(&photo.id, message, lines);
+                }
+            },
+            Err(_) => {
+                let message = format!("无法读取 JPG 原图：{}", file.path);
+                lines.push(message.clone());
+                self.fail_review(&photo.id, message, lines);
             }
         }
+    }
+
+    fn jpeg_still_matches(&self, photo: &PhotoAsset, file: &pickpick_core::SourceFile) -> Result<(), String> {
+        let imported = self.imported.as_ref().ok_or_else(|| "当前图库不能复核，未读取像素".to_string())?;
+        let tracked = imported
+            .sources
+            .iter()
+            .find(|source| source.photo_id == photo.id && source.relative_name == file.relative_name)
+            .ok_or_else(|| format!("{}：缺少完整追踪，未读取像素", file.relative_name))?;
+        if file.content_version != tracked.content_version
+            || file.version.device != tracked.identity.volume_serial
+            || file.version.inode != tracked.identity.low_inode()
+            || file.version.byte_size != tracked.byte_size
+            || file.version.modified != tracked.modified
+            || file.version.changed != tracked.changed
+        {
+            return Err(format!("{}：清单版本与追踪不一致，未读取像素", file.relative_name));
+        }
+        let observed = pickpick_platform::probe_trash_child(&imported.root, &file.relative_name)
+            .map_err(|error| format!("{}：无法读取磁盘（{}），未读取像素", file.relative_name, error.message))?;
+        if !observed.exists
+            || observed.is_reparse
+            || !observed.is_regular_file
+            || observed.number_of_links != 1
+            || observed.identity != tracked.identity
+            || observed.byte_size != tracked.byte_size
+            || observed.modified != tracked.modified
+            || observed.changed != tracked.changed
+            || observed.parent.volume_serial != imported.root.volume_serial
+            || observed.parent.file_id != imported.root.file_id
+        {
+            return Err(format!("{}：磁盘文件与清单版本不一致，未读取像素", file.relative_name));
+        }
+        Ok(())
+    }
+
+    fn fail_review(&mut self, photo_id: &str, failure: String, lines: Vec<String>) {
+        self.image_blocked.insert(photo_id.to_string());
+        if let Some(trash) = &mut self.trash {
+            trash.selected.remove(photo_id);
+        }
+        self.review = Some(OriginalReview {
+            photo_id: photo_id.to_string(),
+            failure: failure.clone(),
+            width: 0,
+            height: 0,
+            rgba: Vec::new(),
+        });
+        self.full_text = Some(lines.join("\n"));
+        self.full_offset = 0;
+        self.notice = Some(format!("复核失败：{failure}"));
+        self.rebuild_trash();
+    }
+
+    fn open_protect_dir(&mut self) {
+        let path = self.trash.as_ref().map(|trash| trash.protect_dir.clone()).unwrap_or_default();
+        if let Err(message) = pickpick_platform::open_recorded_dir(&path) {
+            self.notice = Some(message);
+        }
+    }
+
+    fn retry_protect(&mut self) {
+        let note = pickpick_platform::restore_next_staged();
+        self.recovery_lines = pickpick_platform::reconcile_lines();
+        self.notice = Some(note);
+    }
+
+    fn delete_block_reason(&self, decision: Decision) -> Option<String> {
+        let victims = match decision {
+            Decision::Delete => self.head_ids().into_iter().take(1).collect::<Vec<_>>(),
+            Decision::DeleteBoth => self.head_ids().into_iter().take(2).collect::<Vec<_>>(),
+            Decision::KeepLeft => self.head_ids().into_iter().skip(1).take(1).collect::<Vec<_>>(),
+            Decision::KeepRight => self.head_ids().into_iter().take(1).collect::<Vec<_>>(),
+            Decision::Keep | Decision::KeepBoth | Decision::LikeAndKeep => return None,
+        };
+        for id in victims {
+            if let Some(message) = self.image_gate(&id) {
+                return Some(message);
+            }
+        }
+        None
+    }
+
+    fn image_gate(&self, photo_id: &str) -> Option<String> {
+        if self.image_blocked.contains(photo_id) {
+            return Some(format!("{} 的图像尚未重新复核，不能标记待删除", self.display_name(photo_id)));
+        }
+        let heads = self.head_ids();
+        let Some(index) = heads.iter().position(|id| id == photo_id) else {
+            return Some(format!("{} 不在当前复核槽位，不能标记待删除", self.display_name(photo_id)));
+        };
+        if index >= self.slots.len() {
+            return Some(format!("{} 超出当前图像槽位，不能标记待删除", self.display_name(photo_id)));
+        }
+        let Some(photo) = self.photo(photo_id) else {
+            return Some(format!("{} 没有与当前修订一致的图像，不能标记待删除", self.display_name(photo_id)));
+        };
+        let source = effective_source(photo, self.source);
+        let slot = &self.slots[index];
+        let Some(key) = slot.key.as_ref() else {
+            return Some(format!("{} 的槽位还没有本次来源的图像，不能标记待删除", self.display_name(photo_id)));
+        };
+        if self.slots.iter().enumerate().any(|(other, other_slot)| {
+            other != index && other_slot.key.as_ref().map(|item| item.photo_id.as_str()) == Some(photo_id)
+        }) {
+            return Some(format!("{} 的图像槽位顺序不一致，不能标记待删除", self.display_name(photo_id)));
+        }
+        if key.revision != self.revision.0 || key.photo_id != photo_id || key.source != source || slot.rgba.is_none() || slot.failure.is_some() {
+            return Some(format!("{} 的图像槽位、来源或修订不一致，不能标记待删除", self.display_name(photo_id)));
+        }
+        None
     }
 
     fn finish_trash_result(
@@ -1344,7 +1836,10 @@ impl Shell {
         let scanned = match scan_directory(&imported.folder, &ScanOptions::with_zone(ImportZone::capture())) {
             Ok(library) => library,
             Err(error) => {
-                self.notice = Some(error.message);
+                self.library_stale = Some(format!("重扫失败：{}", error.message));
+                self.confirm = None;
+                self.slots = [TextureSlot::default(), TextureSlot::default()];
+                self.notice = self.library_stale.clone();
                 return;
             }
         };
@@ -1366,6 +1861,7 @@ impl Shell {
         });
         match plan {
             TrashPublishPlan::Ready(published) => {
+                self.library_stale = None;
                 self.notice = Some(published.note);
                 self.manifest = Some(published.manifest);
                 self.snapshot = Some(published.snapshot);
@@ -1380,6 +1876,9 @@ impl Shell {
                 self.sync_slots();
             }
             TrashPublishPlan::RootChanged { message } | TrashPublishPlan::Invalid { message, .. } => {
+                self.library_stale = Some(message.clone());
+                self.confirm = None;
+                self.slots = [TextureSlot::default(), TextureSlot::default()];
                 self.notice = Some(message);
             }
         }
@@ -1519,7 +2018,28 @@ impl Shell {
                 manifest_id: manifest_id.0.to_string(),
                 operation_id: operation_id.0.to_string(),
             },
+            AppDialog::Recovery => DialogKind::Recovery,
         })
+    }
+
+    fn note_uncertain_disk(&mut self, imported: &ImportedFolder) {
+        match scan_directory(&imported.folder, &ScanOptions::with_zone(ImportZone::capture())) {
+            Ok(library) => {
+                if library.root.volume_serial != imported.root.volume_serial || library.root.file_id != imported.root.file_id {
+                    self.library_stale = Some("根目录身份已变化，请重新导入".to_string());
+                    self.confirm = None;
+                    self.slots = [TextureSlot::default(), TextureSlot::default()];
+                } else if let Some(folder) = &mut self.imported {
+                    folder.root = library.root;
+                    folder.sources = library.sources;
+                }
+            }
+            Err(error) => {
+                self.library_stale = Some(format!("重扫失败：{}", error.message));
+                self.confirm = None;
+                self.slots = [TextureSlot::default(), TextureSlot::default()];
+            }
+        }
     }
 
     fn sync_slots(&mut self) {
@@ -1534,9 +2054,18 @@ impl Shell {
             if same {
                 continue;
             }
+            let photo_id = item.key.photo_id.clone();
             let loaded = load_requested(&item.photo, item.source, |path| {
                 fs::read(path).map_err(|_| format!("无法读取 JPG 原图：{path}"))
             });
+            match &loaded {
+                Ok(_) => {
+                    self.image_blocked.remove(&photo_id);
+                }
+                Err(_) => {
+                    self.image_blocked.insert(photo_id);
+                }
+            }
             self.slots[index].ensure(item.key, || loaded);
         }
     }
@@ -1576,63 +2105,190 @@ impl Shell {
     }
 }
 
-fn trash_targets(
+fn credential_targets(
     manifest: &LibraryManifest,
     imported: &ImportedFolder,
     selected: &BTreeSet<String>,
     reviews: &ReviewBook,
-) -> Vec<TrashTarget> {
+    blocked: &BTreeSet<String>,
+) -> Result<Vec<pickpick_platform::ProtectTarget>, String> {
+    if selected.is_empty() {
+        return Err("没有勾选要移入的照片".to_string());
+    }
+    if selected.iter().any(|id| manifest.photos.iter().all(|photo| &photo.id != id)) {
+        return Err("勾选的照片不在当前清单，未移动".to_string());
+    }
     let mut targets = Vec::new();
+    let mut names = BTreeSet::new();
+    let mut identities = BTreeSet::new();
     for photo in &manifest.photos {
         if !selected.contains(&photo.id) {
             continue;
         }
         let state = reviews.photo(&photo.id);
+        if state.disposition != Disposition::Deleted {
+            return Err(format!("{} 的删除标记已取消，请重新核对", photo.display_name));
+        }
+        if state.liked {
+            return Err(format!("{} 同时标记了喜欢，整批未移动", photo.display_name));
+        }
+        if blocked.contains(&photo.id) {
+            return Err(format!("{} 的图像尚未重新复核，整批未移动", photo.display_name));
+        }
+        if photo.files.is_empty() {
+            return Err(format!("{} 没有可追踪的文件，整批未移动", photo.display_name));
+        }
         for file in &photo.files {
-            let tracked = imported.sources.iter().find(|source| source.relative_name == file.relative_name);
-            let (identity, byte_size, modified, changed) = if let Some(source) = tracked {
-                (source.identity, source.byte_size, source.modified, source.changed)
-            } else {
-                (
-                    FileIdentity {
-                        volume_serial: file.version.device,
-                        file_id: u128::from(file.version.inode),
-                    },
-                    file.version.byte_size,
-                    file.version.modified,
-                    file.version.changed,
-                )
-            };
-            targets.push(TrashTarget {
+            if !direct_child(&file.relative_name) {
+                return Err(format!("{}：不是根目录的直接子项，整批未移动", file.relative_name));
+            }
+            if !names.insert(file.relative_name.clone()) {
+                return Err(format!("{}：清单里有重复文件，整批未移动", file.relative_name));
+            }
+            let tracked = imported
+                .sources
+                .iter()
+                .find(|source| source.photo_id == photo.id && source.relative_name == file.relative_name)
+                .ok_or_else(|| format!("{}：缺少完整追踪，未用缩短的文件号补齐", file.relative_name))?;
+            if tracked.number_of_links != 1 {
+                return Err(format!("{}：是硬链接，整批未移动", file.relative_name));
+            }
+            if file.content_version != tracked.content_version
+                || file.version.device != tracked.identity.volume_serial
+                || file.version.inode != tracked.identity.low_inode()
+                || file.version.byte_size != tracked.byte_size
+                || file.version.modified != tracked.modified
+                || file.version.changed != tracked.changed
+            {
+                return Err(format!("{}：显示来源的文件版本已变化，整批未移动", file.relative_name));
+            }
+            let expected = [
+                join_root(&imported.root.display_path, &file.relative_name),
+                join_root(&imported.root.open_path, &file.relative_name),
+            ];
+            if !expected.iter().any(|path| same_path(path, &file.path)) {
+                return Err(format!("{}：路径与导入根目录不一致，整批未移动", file.relative_name));
+            }
+            if !identities.insert((tracked.identity.volume_serial, tracked.identity.file_id)) {
+                return Err(format!("{}：文件身份重复，整批未移动", file.relative_name));
+            }
+            targets.push(pickpick_platform::ProtectTarget {
                 photo_id: photo.id.clone(),
                 display_name: photo.display_name.clone(),
                 relative_name: file.relative_name.clone(),
-                path: file.path.clone(),
-                identity,
-                byte_size,
-                modified,
-                changed,
-                checked: true,
-                still_deleted: state.disposition == Disposition::Deleted,
-                liked: state.liked,
+                original_path: file.path.clone(),
+                identity: tracked.identity,
+                byte_size: tracked.byte_size,
+                modified: tracked.modified,
+                changed: tracked.changed,
+                content_version: tracked.content_version,
             });
         }
     }
-    targets
+    if targets.is_empty() {
+        return Err("没有可移动的文件".to_string());
+    }
+    Ok(targets)
 }
 
-fn trash_line(file: &TrashFileOutcome) -> String {
-    match &file.status {
-        TrashFileStatus::Moved { result_path, .. } => {
-            if result_path.is_some() {
-                format!("已移入 {}", file.relative_name)
-            } else {
-                format!("{}：已移入，但没有匹配到回收站项，请打开系统回收站核对", file.relative_name)
-            }
+fn same_targets(left: &[pickpick_platform::ProtectTarget], right: &[pickpick_platform::ProtectTarget]) -> bool {
+    left == right
+}
+
+fn disk_matches_targets(imported: &ImportedFolder, targets: &[pickpick_platform::ProtectTarget]) -> Result<(), String> {
+    for target in targets {
+        let observed = pickpick_platform::probe_trash_child(&imported.root, &target.relative_name)
+            .map_err(|error| format!("{}：无法读取磁盘（{}），请重新核对", target.relative_name, error.message))?;
+        if !observed.exists || observed.is_reparse || !observed.is_regular_file || observed.number_of_links != 1 {
+            return Err(format!("{}：磁盘上不是单链接普通文件，请重新核对", target.relative_name));
         }
-        TrashFileStatus::Failed { message } | TrashFileStatus::NeedsVerification { message } => message.clone(),
-        TrashFileStatus::Unprocessed { reason } => format!("{}：{reason}", file.relative_name),
+        if observed.identity != target.identity
+            || observed.byte_size != target.byte_size
+            || observed.modified != target.modified
+            || observed.changed != target.changed
+            || observed.parent.volume_serial != imported.root.volume_serial
+            || observed.parent.file_id != imported.root.file_id
+        {
+            return Err(format!("{}：磁盘版本与冻结目标不一致，请重新核对", target.relative_name));
+        }
     }
+    Ok(())
+}
+
+fn protect_line(file: &pickpick_platform::ProtectFileReport) -> String {
+    format!(
+        "{} 阶段 {} 大小 {} 原路径 {} 暂存 {} 回收副本 {} {}",
+        file.relative_name,
+        file.stage,
+        file.byte_size,
+        file.original_path,
+        if file.staged_path.is_empty() { "无" } else { file.staged_path.as_str() },
+        if file.recycle_parsing.is_empty() { "无" } else { file.recycle_parsing.as_str() },
+        file.note
+    )
+}
+
+fn thumbnail_rgba(rgb: &[u8], width: u32, height: u32, max_edge: u32) -> (u32, u32, Vec<u8>) {
+    if width == 0 || height == 0 || rgb.len() < (width as usize).saturating_mul(height as usize).saturating_mul(3) {
+        return (0, 0, Vec::new());
+    }
+    let max_edge = max_edge.max(1);
+    let (thumb_w, thumb_h) = if width <= max_edge && height <= max_edge {
+        (width, height)
+    } else {
+        let long_edge = u64::from(width.max(height));
+        let thumb_w = u32::try_from(u64::from(width) * u64::from(max_edge) / long_edge).unwrap_or(1).clamp(1, max_edge);
+        let thumb_h = u32::try_from(u64::from(height) * u64::from(max_edge) / long_edge).unwrap_or(1).clamp(1, max_edge);
+        (thumb_w, thumb_h)
+    };
+    let mut rgba = vec![0u8; thumb_w as usize * thumb_h as usize * 4];
+    for y in 0..thumb_h {
+        for x in 0..thumb_w {
+            let source_x = (u64::from(x) * u64::from(width) / u64::from(thumb_w)).min(u64::from(width - 1)) as usize;
+            let source_y = (u64::from(y) * u64::from(height) / u64::from(thumb_h)).min(u64::from(height - 1)) as usize;
+            let source_index = (source_y * width as usize + source_x) * 3;
+            let dest = (y as usize * thumb_w as usize + x as usize) * 4;
+            rgba[dest] = rgb[source_index];
+            rgba[dest + 1] = rgb[source_index + 1];
+            rgba[dest + 2] = rgb[source_index + 2];
+            rgba[dest + 3] = 255;
+        }
+    }
+    (thumb_w, thumb_h, rgba)
+}
+
+fn hidden_side(photo: &PhotoAsset, source: DisplaySource) -> Option<String> {
+    let shown = effective_source(photo, source);
+    let names = photo
+        .files
+        .iter()
+        .filter(|file| {
+            let kind = if file.kind == pickpick_core::FileKind::Raw {
+                DisplaySource::Raw
+            } else {
+                DisplaySource::Jpeg
+            };
+            kind != shown
+        })
+        .map(|file| file.relative_name.clone())
+        .collect::<Vec<_>>();
+    if names.is_empty() {
+        None
+    } else {
+        Some(names.join("、"))
+    }
+}
+
+fn direct_child(name: &str) -> bool {
+    !name.is_empty() && name != "." && name != ".." && !name.contains(['\\', '/', ':'])
+}
+
+fn join_root(root: &str, relative: &str) -> String {
+    format!("{}\\{relative}", root.trim_end_matches(['\\', '/']))
+}
+
+fn same_path(left: &str, right: &str) -> bool {
+    left.replace('/', "\\").trim_end_matches('\\').eq_ignore_ascii_case(right.replace('/', "\\").trim_end_matches('\\'))
 }
 
 fn rules_route(route: AppRoute) -> Route {

@@ -1,49 +1,41 @@
-// version: 1.0
+// version: 1.1
 // author: wilbur
-// decription: IFileOperation 移入回收站与按记录放回
+// decription: 只回收已核对的副本并重绑定回收项
 
-//! `DeleteItem` 使用的标志必须同时带 `FOF_ALLOWUNDO`、`FOF_NOCONFIRMATION`、`FOF_SILENT`。
-//! 不多加会把文件直接抹掉或在冲突时改名的标志。
-//!
-//! 放回只用删除时记下的回收站解析路径。原路径已经有文件就让这一份失败，不覆盖。
-//! 匹配不到回收站项就记待核实，不猜 `$R` 文件名。
+//! `IFileOperation` 只接收保护目录里的副本。原件不交给 Shell。
+//! 回调对象和 COM 指针留在本次 STA，跨线程只带回解析名、PIDL 字节和文件身份。
+//! 应用放回不读取、不移动回收站里的副本。
 
-use std::collections::BTreeSet;
 use std::ffi::c_void;
 use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
 
 use pickpick_core::TrashRestoreFileStatus;
-use pickpick_rules::{recycle_operation_flags_valid, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_SILENT};
+use pickpick_rules::{post_delete_succeeded, recycle_operation_flags_valid, sink_observation_acceptable, RECYCLE_DELETE_FLAGS};
+use sha2::{Digest, Sha256};
 use windows_sys::core::GUID;
-use windows_sys::Win32::Foundation::{GetLastError, ERROR_FILE_NOT_FOUND, ERROR_INVALID_NAME, ERROR_PATH_NOT_FOUND};
-use windows_sys::Win32::Storage::FileSystem::{GetFileAttributesW, INVALID_FILE_ATTRIBUTES};
+use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, HANDLE, INVALID_HANDLE_VALUE};
+use windows_sys::Win32::Storage::FileSystem::{
+    CreateFileW, GetFileInformationByHandleEx, ReadFile, SetFilePointerEx, FILE_ATTRIBUTE_REPARSE_POINT,
+    FILE_BASIC_INFO, FILE_BEGIN, FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ, FILE_ID_INFO, FILE_SHARE_DELETE,
+    FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_STANDARD_INFO, OPEN_EXISTING, FileBasicInfo, FileIdInfo, FileStandardInfo,
+};
 use windows_sys::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED,
 };
 use windows_sys::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows_sys::Win32::UI::Shell::{
-    ILCombine, ILFree, SHBindToParent, SHChangeNotify, SHCreateItemFromParsingName, SHGetDesktopFolder,
-    SHGetNameFromIDList, SHGetSpecialFolderLocation, CSIDL_BITBUCKET, FOF_NOERRORUI, FOF_RENAMEONCOLLISION,
-    FOF_WANTNUKEWARNING, SHCNE_DELETE, SHCNF_PATHW, SHCONTF_FOLDERS, SHCONTF_INCLUDEHIDDEN, SHCONTF_NONFOLDERS,
-    SIGDN_DESKTOPABSOLUTEPARSING,
+    ILFree, SHCreateItemFromIDList, SHCreateItemFromParsingName, SHGetIDListFromObject, SIGDN_DESKTOPABSOLUTEPARSING,
 };
 
-use crate::trash::TrashMove;
-use crate::trash::TrashMoveEffect;
+use crate::identity::FileIdentity;
+use crate::trash::{TrashMove, TrashMoveEffect};
 
 const RPC_E_CHANGED_MODE: i32 = 0x8001_0106u32 as i32;
-const VT_LPWSTR: u16 = 31;
-const VT_BSTR: u16 = 8;
-
-/// 传给 `IFileOperation::SetOperationFlags` 的删除标志。只含那三位。
-pub const SHELL_DELETE_FLAGS: u32 = windows_sys::Win32::UI::Shell::FOF_ALLOWUNDO
-    | windows_sys::Win32::UI::Shell::FOF_NOCONFIRMATION
-    | windows_sys::Win32::UI::Shell::FOF_SILENT;
-
-const SHELL_RESTORE_FLAGS: u32 = windows_sys::Win32::UI::Shell::FOF_SILENT
-    | windows_sys::Win32::UI::Shell::FOF_NOCONFIRMATION
-    | windows_sys::Win32::UI::Shell::FOF_NOERRORUI;
+const S_OK: i32 = 0;
+const E_FAIL: i32 = 0x8000_4005u32 as i32;
+const E_NOINTERFACE: i32 = 0x8000_4002u32 as i32;
+const E_POINTER: i32 = 0x8000_4003u32 as i32;
 
 const CLSID_FILE_OPERATION: GUID = GUID {
     data1: 0x3AD0_5575,
@@ -63,66 +55,49 @@ const IID_SHELL_ITEM: GUID = GUID {
     data3: 0x42EE,
     data4: [0xBC, 0x55, 0xA1, 0xE2, 0x61, 0xC3, 0x7B, 0xFE],
 };
-const IID_SHELL_FOLDER: GUID = GUID {
-    data1: 0x0002_14E6,
-    data2: 0x0000,
-    data3: 0x0000,
+const IID_UNKNOWN: GUID = GUID {
+    data1: 0,
+    data2: 0,
+    data3: 0,
     data4: [0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46],
 };
-const IID_SHELL_FOLDER2: GUID = GUID {
-    data1: 0x93F2_F68C,
-    data2: 0x1D1B,
-    data3: 0x11D3,
-    data4: [0xA3, 0x0E, 0x00, 0xC0, 0x4F, 0x79, 0xAB, 0xD1],
-};
-const SHGDN_NORMAL: u32 = 0;
-const SHGDN_INFOLDER: u32 = 0x1;
-const STRRET_WSTR: u32 = 0;
-const STRRET_CSTR: u32 = 2;
-
-#[repr(C)]
-struct PropertyKey {
-    fmtid: GUID,
-    pid: u32,
-}
-
-#[repr(C)]
-struct PropVariant {
-    vt: u16,
-    reserved1: u16,
-    reserved2: u16,
-    reserved3: u16,
-    blob: [u64; 2],
-}
-
-#[repr(C)]
-struct StrRet {
-    kind: u32,
-    pad: u32,
-    pointer: *mut u16,
-    rest: [u8; 252],
-}
-
-const PKEY_RECYCLE_DELETED_FROM: PropertyKey = PropertyKey {
-    fmtid: GUID {
-        data1: 0x9B17_4B33,
-        data2: 0x40FF,
-        data3: 0x11D2,
-        data4: [0xA2, 0x7E, 0x00, 0xC0, 0x4F, 0xC3, 0x08, 0x71],
-    },
-    pid: 2,
+const IID_PROGRESS_SINK: GUID = GUID {
+    data1: 0x04B0_F1A7,
+    data2: 0x9490,
+    data3: 0x44BC,
+    data4: [0x96, 0xE1, 0x42, 0x96, 0xA3, 0x12, 0x52, 0xE2],
 };
 
-#[link(name = "ole32")]
-extern "system" {
-    fn PropVariantClear(value: *mut PropVariant) -> i32;
+pub const SHELL_DELETE_FLAGS: u32 = RECYCLE_DELETE_FLAGS;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CopyExpectation {
+    pub final_path: String,
+    pub volume_serial: u64,
+    pub file_id: u128,
+    pub byte_size: u64,
+    pub sha256: [u8; 32],
+    pub parent_volume: u64,
+    pub parent_file_id: u128,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct RecycleEntry {
-    parsing: String,
-    original: String,
-    file_name: String,
+pub struct RecycleProof {
+    pub parsing_name: String,
+    pub pidl: Vec<u8>,
+    pub volume_serial: u64,
+    pub file_id: u128,
+    pub byte_size: u64,
+    pub sha256: [u8; 32],
+    pub pre_flags: u32,
+    pub post_hr: i32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ShellCopyOutcome {
+    Verified(RecycleProof),
+    Untouched(String),
+    Unverified(String),
 }
 
 struct ComGuard {
@@ -163,6 +138,60 @@ impl Drop for ComPtr {
     }
 }
 
+struct OwnedHandle(HANDLE);
+
+impl Drop for OwnedHandle {
+    fn drop(&mut self) {
+        if !self.0.is_null() && self.0 != INVALID_HANDLE_VALUE {
+            unsafe { CloseHandle(self.0) };
+        }
+    }
+}
+
+struct SinkState {
+    expected_path: String,
+    expected: CopyExpectation,
+    handle: HANDLE,
+    pre_count: u32,
+    post_count: u32,
+    pre_flags: u32,
+    post_hr: i32,
+    new_parsing: String,
+    new_pidl: Vec<u8>,
+    rejected: Option<String>,
+    other_callbacks: u32,
+}
+
+#[repr(C)]
+struct Sink {
+    vtable: *const SinkVtable,
+    refs: u32,
+    state: *mut SinkState,
+}
+
+#[repr(C)]
+struct SinkVtable {
+    qi: unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> i32,
+    add_ref: unsafe extern "system" fn(*mut c_void) -> u32,
+    release: unsafe extern "system" fn(*mut c_void) -> u32,
+    start: unsafe extern "system" fn(*mut c_void) -> i32,
+    finish: unsafe extern "system" fn(*mut c_void, i32) -> i32,
+    pre_rename: unsafe extern "system" fn(*mut c_void, u32, *mut c_void, *const u16) -> i32,
+    post_rename: unsafe extern "system" fn(*mut c_void, u32, *mut c_void, *const u16, i32, *mut c_void) -> i32,
+    pre_move: unsafe extern "system" fn(*mut c_void, u32, *mut c_void, *mut c_void, *const u16) -> i32,
+    post_move: unsafe extern "system" fn(*mut c_void, u32, *mut c_void, *mut c_void, *const u16, i32, *mut c_void) -> i32,
+    pre_copy: unsafe extern "system" fn(*mut c_void, u32, *mut c_void, *mut c_void, *const u16) -> i32,
+    post_copy: unsafe extern "system" fn(*mut c_void, u32, *mut c_void, *mut c_void, *const u16, i32, *mut c_void) -> i32,
+    pre_delete: unsafe extern "system" fn(*mut c_void, u32, *mut c_void) -> i32,
+    post_delete: unsafe extern "system" fn(*mut c_void, u32, *mut c_void, i32, *mut c_void) -> i32,
+    pre_new: unsafe extern "system" fn(*mut c_void, u32, *mut c_void, *const u16) -> i32,
+    post_new: unsafe extern "system" fn(*mut c_void, u32, *mut c_void, *const u16, *const u16, u32, i32, *mut c_void) -> i32,
+    update: unsafe extern "system" fn(*mut c_void, u32, u32) -> i32,
+    reset_timer: unsafe extern "system" fn(*mut c_void) -> i32,
+    pause_timer: unsafe extern "system" fn(*mut c_void) -> i32,
+    resume_timer: unsafe extern "system" fn(*mut c_void) -> i32,
+}
+
 fn on_sta<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> T {
     std::thread::spawn(work)
         .join()
@@ -173,117 +202,27 @@ pub fn shell_delete_flags() -> u32 {
     SHELL_DELETE_FLAGS
 }
 
-/// 把一个文件移入系统回收站，并记下回收站里新出现的那一项。
+/// 拒绝按原路径直接回收。产品路径只调用 [`shell_recycle_verified_copy`]。
 pub fn shell_recycle_move(request: &TrashMove) -> TrashMoveEffect {
-    let path = request.path.to_string();
-    let name = request.relative_name.to_string();
-    on_sta(move || delete_owned(&path, &name))
+    let _ = request.path;
+    TrashMoveEffect::Failed(format!(
+        "{}：拒绝直接回收原路径，只允许回收同卷保护目录中的副本",
+        request.relative_name
+    ))
 }
 
-/// 用记录的回收站项放回原路径。原路径被占用时失败，不调用会覆盖的移动。
+/// 应用放回不操作回收站物理项。调用方应归位保护目录中的暂存原件。
 pub fn shell_restore_recorded(
     relative_name: &str,
     original_path: &str,
     recycle_path: Option<&str>,
 ) -> TrashRestoreFileStatus {
-    let relative_name = relative_name.to_string();
-    let original_path = original_path.to_string();
-    let recycle_path = recycle_path.map(str::to_string);
-    on_sta(move || restore_owned(&relative_name, &original_path, recycle_path.as_deref()))
-}
-
-fn delete_owned(path: &str, name: &str) -> TrashMoveEffect {
-    let _com = match ComGuard::enter() {
-        Ok(guard) => guard,
-        Err(message) => return TrashMoveEffect::Failed(format!("{name}：{message}")),
-    };
-    let before = list_recycle().ok();
-    let deleted = match recycle_delete(path) {
-        Ok(()) => true,
-        Err(message) => {
-            return if path_exists(path).unwrap_or(true) {
-                TrashMoveEffect::Failed(format!("{name}：移入废纸篓失败（{message}）"))
-            } else {
-                TrashMoveEffect::NeedsVerification(format!(
-                    "{name}：系统返回错误（{message}），但原路径已不存在，请打开回收站核对"
-                ))
-            };
-        }
-    };
-    let _ = deleted;
-    if path_exists(path).unwrap_or(true) {
-        return TrashMoveEffect::NeedsVerification(format!("{name}：系统报告已移入，但原路径仍存在，请核对"));
-    }
-    let Some(before) = before else {
-        return TrashMoveEffect::Moved { recycle_path: None };
-    };
-    let before_names: BTreeSet<String> = before.into_iter().map(|item| item.parsing).collect();
-    for _ in 0..8 {
-        let after = match list_recycle() {
-            Ok(items) => items,
-            Err(_) => return TrashMoveEffect::Moved { recycle_path: None },
-        };
-        if let Some(index) = match_new_recycle_item(path, name, &before_names, &after) {
-            return TrashMoveEffect::Moved {
-                recycle_path: Some(after[index].parsing.clone()),
-            };
-        }
-        std::thread::sleep(std::time::Duration::from_millis(150));
-    }
-    TrashMoveEffect::Moved { recycle_path: None }
-}
-
-fn restore_owned(relative_name: &str, original_path: &str, recycle_path: Option<&str>) -> TrashRestoreFileStatus {
-    let exists = match path_exists(original_path) {
-        Ok(value) => value,
-        Err(message) => {
-            return TrashRestoreFileStatus::Failed {
-                message: format!("{relative_name}：无法核对原位置（{message}）"),
-            };
-        }
-    };
-    if let Some(message) = restore_block_reason(relative_name, original_path, recycle_path, exists) {
-        return TrashRestoreFileStatus::Failed { message };
-    }
-    let recycle_path = recycle_path.unwrap_or("");
-    let _com = match ComGuard::enter() {
-        Ok(guard) => guard,
-        Err(message) => {
-            return TrashRestoreFileStatus::Failed {
-                message: format!("{relative_name}：{message}"),
-            };
-        }
-    };
-    let exists_again = match path_exists(original_path) {
-        Ok(value) => value,
-        Err(message) => {
-            return TrashRestoreFileStatus::Failed {
-                message: format!("{relative_name}：无法核对原位置（{message}）"),
-            };
-        }
-    };
-    if exists_again {
-        return TrashRestoreFileStatus::Failed {
-            message: format!("{relative_name}：原位置已存在同名文件，未覆盖"),
-        };
-    }
-    if let Err(message) = recycle_restore(recycle_path, original_path) {
-        return TrashRestoreFileStatus::Failed {
-            message: format!("{relative_name}：放回原处失败（{message}）"),
-        };
-    }
-    match path_exists(original_path) {
-        Ok(true) => TrashRestoreFileStatus::Restored,
-        Ok(false) => TrashRestoreFileStatus::Failed {
-            message: format!("{relative_name}：放回后原路径仍不存在，请核对"),
-        },
-        Err(message) => TrashRestoreFileStatus::Failed {
-            message: format!("{relative_name}：放回后无法核对原路径（{message}）"),
-        },
+    let _ = (original_path, recycle_path);
+    TrashRestoreFileStatus::Failed {
+        message: format!("{relative_name}：应用放回不使用回收站里的副本，请从保护目录归位"),
     }
 }
 
-/// 不访问磁盘的放回拒绝条件。原路径被占用时调用方不得再 `MoveItem`。
 pub fn restore_block_reason(
     relative_name: &str,
     original_path: &str,
@@ -299,103 +238,493 @@ pub fn restore_block_reason(
     {
         return Some(format!("{relative_name}：原路径不属于当前根目录，未放回"));
     }
-    let Some(file_name) = file_name_of(original_path) else {
-        return Some(format!("{relative_name}：原路径无效，未放回"));
-    };
-    if !file_name.eq_ignore_ascii_case(relative_name) {
-        return Some(format!("{relative_name}：原路径不属于当前根目录，未放回"));
-    }
-    if let Some(recycle_path) = recycle_path {
-        if !recycle_path.is_empty() && normalize_path(recycle_path) == normalize_path(original_path) {
-            return Some(format!("{relative_name}：原位置与废纸篓位置相同，未执行放回"));
-        }
-    }
-    if recycle_path.map(str::is_empty).unwrap_or(true) {
-        return Some(format!("{relative_name}：没有记录到回收站项，未放回"));
+    if recycle_path.is_some() {
+        return Some(format!("{relative_name}：应用放回不使用回收站项"));
     }
     if destination_exists {
         return Some(format!("{relative_name}：原位置已存在同名文件，未覆盖"));
     }
+    let _ = original_path;
     None
 }
 
-fn recycle_delete(path: &str) -> Result<(), String> {
-    let flags = SHELL_DELETE_FLAGS;
-    if !recycle_operation_flags_valid(flags) || flags != (FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT) {
-        return Err("回收站标志不合法".to_string());
+pub(crate) fn shell_recycle_verified_copy(expected: CopyExpectation) -> ShellCopyOutcome {
+    on_sta(move || recycle_on_sta(expected))
+}
+
+fn recycle_on_sta(expected: CopyExpectation) -> ShellCopyOutcome {
+    let _com = match ComGuard::enter() {
+        Ok(guard) => guard,
+        Err(message) => return ShellCopyOutcome::Untouched(message),
+    };
+    if !recycle_operation_flags_valid(SHELL_DELETE_FLAGS) {
+        return ShellCopyOutcome::Untouched("回收标志不合法".to_string());
     }
-    if flags & (FOF_RENAMEONCOLLISION | FOF_WANTNUKEWARNING | FOF_NOERRORUI) != 0 {
-        return Err("删除标志含有不允许的位".to_string());
+    let handle = match open_copy_handle(&expected.final_path) {
+        Ok(handle) => handle,
+        Err(message) => return ShellCopyOutcome::Untouched(message),
+    };
+    if let Err(message) = verify_open_copy(&handle, &expected) {
+        return ShellCopyOutcome::Untouched(message);
     }
-    let operation = create_operation()?;
-    unsafe {
-        let set_flags = vtable_fn::<unsafe extern "system" fn(*mut c_void, u32) -> i32>(operation.0, 5);
-        let delete_item =
-            vtable_fn::<unsafe extern "system" fn(*mut c_void, *mut c_void, *mut c_void) -> i32>(operation.0, 18);
-        let perform = vtable_fn::<unsafe extern "system" fn(*mut c_void) -> i32>(operation.0, 21);
-        let aborted = vtable_fn::<unsafe extern "system" fn(*mut c_void, *mut i32) -> i32>(operation.0, 22);
-        let flag_hr = set_flags(operation.0, flags);
-        if flag_hr < 0 {
-            return Err(format!("无法设置回收站标志 {flag_hr:#x}"));
+    let mut state = SinkState {
+        expected_path: normalize_path(&expected.final_path),
+        expected: expected.clone(),
+        handle: handle.0,
+        pre_count: 0,
+        post_count: 0,
+        pre_flags: 0,
+        post_hr: 1,
+        new_parsing: String::new(),
+        new_pidl: Vec::new(),
+        rejected: None,
+        other_callbacks: 0,
+    };
+    let operation = match create_operation() {
+        Ok(operation) => operation,
+        Err(message) => return ShellCopyOutcome::Untouched(message),
+    };
+    let sink = Box::new(Sink {
+        vtable: &SINK_VTABLE,
+        refs: 1,
+        state: &mut state,
+    });
+    let sink_ptr = Box::into_raw(sink);
+    let outcome = unsafe { perform_delete(operation.0, sink_ptr, &expected.final_path, &mut state) };
+    let copy_gone = !path_exists(&expected.final_path);
+    match outcome {
+        Ok(()) => {
+            if copy_gone {
+                ShellCopyOutcome::Verified(proof_from(&state))
+            } else {
+                ShellCopyOutcome::Unverified("回调通过但副本路径仍在，未把原件提交到保护目录".to_string())
+            }
         }
-        let item = shell_item_from_path(path)?;
-        let delete_hr = delete_item(operation.0, item.0, std::ptr::null_mut());
-        if delete_hr < 0 {
-            return Err(format!("DeleteItem {delete_hr:#x}"));
-        }
-        let perform_hr = perform(operation.0);
-        if perform_hr < 0 {
-            return Err(format!("PerformOperations {perform_hr:#x}"));
-        }
-        let mut any = 0;
-        let abort_hr = aborted(operation.0, &mut any);
-        if abort_hr < 0 {
-            return Err(format!("无法确认回收站操作是否完成 {abort_hr:#x}"));
-        }
-        if any != 0 {
-            return Err("回收站操作被中止".to_string());
+        Err(message) => {
+            if copy_gone || state.new_pidl.is_empty() && state.post_count > 0 {
+                ShellCopyOutcome::Unverified(message)
+            } else if copy_gone {
+                ShellCopyOutcome::Unverified(message)
+            } else {
+                ShellCopyOutcome::Untouched(message)
+            }
         }
     }
-    notify_deleted(path);
+}
+
+fn proof_from(state: &SinkState) -> RecycleProof {
+    RecycleProof {
+        parsing_name: state.new_parsing.clone(),
+        pidl: state.new_pidl.clone(),
+        volume_serial: state.expected.volume_serial,
+        file_id: state.expected.file_id,
+        byte_size: state.expected.byte_size,
+        sha256: state.expected.sha256,
+        pre_flags: state.pre_flags,
+        post_hr: state.post_hr,
+    }
+}
+
+unsafe fn perform_delete(
+    operation: *mut c_void,
+    sink: *mut Sink,
+    copy_path: &str,
+    state: &mut SinkState,
+) -> Result<(), String> {
+    let advise = vtable_fn::<unsafe extern "system" fn(*mut c_void, *mut c_void, *mut u32) -> i32>(operation, 3);
+    let unadvise = vtable_fn::<unsafe extern "system" fn(*mut c_void, u32) -> i32>(operation, 4);
+    let set_flags = vtable_fn::<unsafe extern "system" fn(*mut c_void, u32) -> i32>(operation, 5);
+    let delete_item = vtable_fn::<unsafe extern "system" fn(*mut c_void, *mut c_void, *mut c_void) -> i32>(operation, 18);
+    let perform = vtable_fn::<unsafe extern "system" fn(*mut c_void) -> i32>(operation, 21);
+    let aborted = vtable_fn::<unsafe extern "system" fn(*mut c_void, *mut i32) -> i32>(operation, 22);
+    let flag_hr = set_flags(operation, SHELL_DELETE_FLAGS);
+    if flag_hr < 0 {
+        release_sink(sink);
+        return Err(format!("无法设置回收标志 {flag_hr:#x}"));
+    }
+    let mut cookie = 0u32;
+    let advise_hr = advise(operation, sink.cast(), &mut cookie);
+    if advise_hr < 0 {
+        release_sink(sink);
+        return Err(format!("无法登记回收回调 {advise_hr:#x}"));
+    }
+    let item = match shell_item_from_path(copy_path) {
+        Ok(item) => item,
+        Err(message) => {
+            let _ = unadvise(operation, cookie);
+            release_sink(sink);
+            return Err(message);
+        }
+    };
+    let delete_hr = delete_item(operation, item.0, std::ptr::null_mut());
+    if delete_hr < 0 {
+        let _ = unadvise(operation, cookie);
+        release_sink(sink);
+        return Err(format!("DeleteItem {delete_hr:#x}"));
+    }
+    let perform_hr = perform(operation);
+    let mut any = 0i32;
+    let abort_hr = aborted(operation, &mut any);
+    let _ = unadvise(operation, cookie);
+    release_sink(sink);
+    if perform_hr < 0 {
+        return Err(format!("PerformOperations {perform_hr:#x}"));
+    }
+    if abort_hr < 0 {
+        return Err(format!("无法确认回收操作是否中止 {abort_hr:#x}"));
+    }
+    if let Some(message) = &state.rejected {
+        return Err(message.clone());
+    }
+    if state.other_callbacks != 0 {
+        return Err("回收过程中出现了删除以外的文件操作".to_string());
+    }
+    if let Err(message) = sink_observation_acceptable(
+        state.pre_count,
+        state.post_count,
+        state.pre_flags,
+        state.post_hr,
+        !state.new_pidl.is_empty() && !state.new_parsing.is_empty(),
+        any != 0,
+    ) {
+        return Err(message.to_string());
+    }
+    rebind_and_verify(state)
+}
+
+fn rebind_and_verify(state: &SinkState) -> Result<(), String> {
+    let item = unsafe { rebind_pidl(&state.new_pidl)? };
+    let parsing = unsafe { display_name(item.0)? };
+    if normalize_path(&parsing) != normalize_path(&state.new_parsing) {
+        return Err("重新绑定的解析名与回调记录不一致".to_string());
+    }
+    let parsed = unsafe { shell_item_from_path(&parsing)? };
+    let parsed_name = unsafe { display_name(parsed.0)? };
+    if normalize_path(&parsed_name) != normalize_path(&parsing) {
+        return Err("按解析名重新绑定的回收项不一致".to_string());
+    }
+    let handle = open_copy_handle(&parsing).map_err(|message| format!("无法读取回收项：{message}"))?;
+    let facts = read_facts(&handle).map_err(|code| format!("无法读取回收项身份（{code}）"))?;
+    if facts.reparse || !facts.regular || facts.links != 1 {
+        return Err("回收项不是单链接普通文件".to_string());
+    }
+    if facts.volume != state.expected.volume_serial || facts.file_id != state.expected.file_id {
+        return Err("回收项的卷或文件身份与副本不一致".to_string());
+    }
+    if facts.size != state.expected.byte_size {
+        return Err("回收项大小与副本不一致".to_string());
+    }
+    let digest = hash_handle(&handle).map_err(|code| format!("无法读取回收项内容（{code}）"))?;
+    if digest != state.expected.sha256 {
+        return Err("回收项内容与副本不一致".to_string());
+    }
     Ok(())
 }
 
-fn recycle_restore(recycle_path: &str, original_path: &str) -> Result<(), String> {
-    let flags = SHELL_RESTORE_FLAGS;
-    if flags & FOF_RENAMEONCOLLISION != 0 || flags & FOF_WANTNUKEWARNING != 0 {
-        return Err("放回标志不允许改名或永久删除".to_string());
+unsafe fn rebind_pidl(bytes: &[u8]) -> Result<ComPtr, String> {
+    if bytes.len() < 2 {
+        return Err("回收项 PIDL 为空".to_string());
     }
-    let Some(parent) = parent_dir(original_path) else {
-        return Err("原路径没有父目录".to_string());
-    };
-    let Some(new_name) = file_name_of(original_path) else {
-        return Err("原路径没有文件名".to_string());
-    };
-    let operation = create_operation()?;
-    unsafe {
-        let set_flags = vtable_fn::<unsafe extern "system" fn(*mut c_void, u32) -> i32>(operation.0, 5);
-        let move_item = vtable_fn::<unsafe extern "system" fn(*mut c_void, *mut c_void, *mut c_void, *const u16, *mut c_void) -> i32>(
-            operation.0,
-            14,
-        );
-        let perform = vtable_fn::<unsafe extern "system" fn(*mut c_void) -> i32>(operation.0, 21);
-        let flag_hr = set_flags(operation.0, flags);
-        if flag_hr < 0 {
-            return Err(format!("无法设置放回标志 {flag_hr:#x}"));
+    let mut item: *mut c_void = std::ptr::null_mut();
+    let hr = SHCreateItemFromIDList(bytes.as_ptr().cast(), &IID_SHELL_ITEM, &mut item);
+    if hr < 0 || item.is_null() {
+        return Err(format!("无法按 PIDL 重新绑定回收项 {hr:#x}"));
+    }
+    Ok(ComPtr(item))
+}
+
+static SINK_VTABLE: SinkVtable = SinkVtable {
+    qi: sink_qi,
+    add_ref: sink_add,
+    release: sink_release,
+    start: sink_start,
+    finish: sink_finish,
+    pre_rename: sink_unexpected_rename,
+    post_rename: sink_unexpected_post_rename,
+    pre_move: sink_unexpected_move,
+    post_move: sink_unexpected_post_move,
+    pre_copy: sink_unexpected_copy,
+    post_copy: sink_unexpected_post_copy,
+    pre_delete: sink_pre_delete,
+    post_delete: sink_post_delete,
+    pre_new: sink_unexpected_new,
+    post_new: sink_unexpected_post_new,
+    update: sink_ok_progress,
+    reset_timer: sink_ok,
+    pause_timer: sink_ok,
+    resume_timer: sink_ok,
+};
+
+unsafe extern "system" fn sink_qi(this: *mut c_void, iid: *const GUID, out: *mut *mut c_void) -> i32 {
+    if iid.is_null() || out.is_null() {
+        return E_POINTER;
+    }
+    *out = std::ptr::null_mut();
+    let id = *iid;
+    if !same_guid(id, IID_UNKNOWN) && !same_guid(id, IID_PROGRESS_SINK) {
+        return E_NOINTERFACE;
+    }
+    *out = this;
+    sink_add(this);
+    S_OK
+}
+
+unsafe extern "system" fn sink_add(this: *mut c_void) -> u32 {
+    let sink = &mut *(this as *mut Sink);
+    sink.refs = sink.refs.saturating_add(1);
+    sink.refs
+}
+
+unsafe extern "system" fn sink_release(this: *mut c_void) -> u32 {
+    let sink = &mut *(this as *mut Sink);
+    sink.refs = sink.refs.saturating_sub(1);
+    let left = sink.refs;
+    if left == 0 {
+        let _ = Box::from_raw(this as *mut Sink);
+    }
+    left
+}
+
+fn same_guid(left: GUID, right: GUID) -> bool {
+    left.data1 == right.data1 && left.data2 == right.data2 && left.data3 == right.data3 && left.data4 == right.data4
+}
+
+unsafe fn release_sink(sink: *mut Sink) {
+    sink_release(sink.cast());
+}
+
+unsafe extern "system" fn sink_start(this: *mut c_void) -> i32 {
+    let _ = this;
+    S_OK
+}
+
+unsafe extern "system" fn sink_finish(this: *mut c_void, hr: i32) -> i32 {
+    let state = sink_state(this);
+    if hr < 0 {
+        state.rejected.get_or_insert(format!("FinishOperations {hr:#x}"));
+    }
+    S_OK
+}
+
+unsafe extern "system" fn sink_pre_delete(this: *mut c_void, flags: u32, item: *mut c_void) -> i32 {
+    let state = sink_state(this);
+    state.pre_count = state.pre_count.saturating_add(1);
+    state.pre_flags = flags;
+    if state.pre_count != 1 {
+        state.rejected = Some("回收回调出现多次 PreDeleteItem".to_string());
+        return E_FAIL;
+    }
+    if !pickpick_rules::pre_delete_declares_recycle(flags) {
+        state.rejected = Some(format!("PreDeleteItem 未声明可回收删除，标志 {flags:#x}"));
+        return E_FAIL;
+    }
+    if item.is_null() {
+        state.rejected = Some("PreDeleteItem 没有 Shell 项".to_string());
+        return E_FAIL;
+    }
+    match display_name(item) {
+        Ok(name) if normalize_path(&name) == state.expected_path => {}
+        Ok(name) => {
+            state.rejected = Some(format!("PreDeleteItem 的对象不是本次副本：{name}"));
+            return E_FAIL;
         }
-        let source = shell_item_from_path(recycle_path)?;
-        let destination = shell_item_from_path(&parent)?;
-        let wide_name = wide(new_name);
-        let move_hr = move_item(operation.0, source.0, destination.0, wide_name.as_ptr(), std::ptr::null_mut());
-        if move_hr < 0 {
-            return Err(format!("MoveItem {move_hr:#x}"));
-        }
-        let perform_hr = perform(operation.0);
-        if perform_hr < 0 {
-            return Err(format!("PerformOperations {perform_hr:#x}"));
+        Err(message) => {
+            state.rejected = Some(message);
+            return E_FAIL;
         }
     }
-    Ok(())
+    if verify_open_copy(&OwnedHandle(state.handle), &state.expected).is_err() {
+        state.rejected = Some("提交前副本身份已变化".to_string());
+        // 句柄由外层 OwnedHandle 关闭，这里不能把包装掉。
+        std::mem::forget(OwnedHandle(state.handle));
+        return E_FAIL;
+    }
+    std::mem::forget(OwnedHandle(state.handle));
+    S_OK
+}
+
+unsafe extern "system" fn sink_post_delete(
+    this: *mut c_void,
+    _flags: u32,
+    _item: *mut c_void,
+    hr: i32,
+    newly: *mut c_void,
+) -> i32 {
+    let state = sink_state(this);
+    state.post_count = state.post_count.saturating_add(1);
+    state.post_hr = hr;
+    if state.post_count != 1 {
+        state.rejected = Some("回收回调出现多次 PostDeleteItem".to_string());
+        return S_OK;
+    }
+    if !post_delete_succeeded(hr) {
+        state.rejected = Some(format!("PostDeleteItem {hr:#x}"));
+        return S_OK;
+    }
+    if newly.is_null() {
+        state.rejected = Some("PostDeleteItem 没有新的 Shell 项".to_string());
+        return S_OK;
+    }
+    match display_name(newly) {
+        Ok(name) => state.new_parsing = name,
+        Err(message) => {
+            state.rejected = Some(message);
+            return S_OK;
+        }
+    }
+    match owned_pidl(newly) {
+        Ok(bytes) => state.new_pidl = bytes,
+        Err(message) => state.rejected = Some(message),
+    }
+    S_OK
+}
+
+unsafe extern "system" fn sink_unexpected_rename(this: *mut c_void, _: u32, _: *mut c_void, _: *const u16) -> i32 {
+    note_other(this);
+    S_OK
+}
+unsafe extern "system" fn sink_unexpected_post_rename(
+    this: *mut c_void,
+    _: u32,
+    _: *mut c_void,
+    _: *const u16,
+    _: i32,
+    _: *mut c_void,
+) -> i32 {
+    note_other(this);
+    S_OK
+}
+unsafe extern "system" fn sink_unexpected_move(
+    this: *mut c_void,
+    _: u32,
+    _: *mut c_void,
+    _: *mut c_void,
+    _: *const u16,
+) -> i32 {
+    note_other(this);
+    S_OK
+}
+unsafe extern "system" fn sink_unexpected_post_move(
+    this: *mut c_void,
+    _: u32,
+    _: *mut c_void,
+    _: *mut c_void,
+    _: *const u16,
+    _: i32,
+    _: *mut c_void,
+) -> i32 {
+    note_other(this);
+    S_OK
+}
+unsafe extern "system" fn sink_unexpected_copy(
+    this: *mut c_void,
+    _: u32,
+    _: *mut c_void,
+    _: *mut c_void,
+    _: *const u16,
+) -> i32 {
+    note_other(this);
+    S_OK
+}
+unsafe extern "system" fn sink_unexpected_post_copy(
+    this: *mut c_void,
+    _: u32,
+    _: *mut c_void,
+    _: *mut c_void,
+    _: *const u16,
+    _: i32,
+    _: *mut c_void,
+) -> i32 {
+    note_other(this);
+    S_OK
+}
+unsafe extern "system" fn sink_unexpected_new(this: *mut c_void, _: u32, _: *mut c_void, _: *const u16) -> i32 {
+    note_other(this);
+    S_OK
+}
+unsafe extern "system" fn sink_unexpected_post_new(
+    this: *mut c_void,
+    _: u32,
+    _: *mut c_void,
+    _: *const u16,
+    _: *const u16,
+    _: u32,
+    _: i32,
+    _: *mut c_void,
+) -> i32 {
+    note_other(this);
+    S_OK
+}
+unsafe extern "system" fn sink_ok_progress(this: *mut c_void, _: u32, _: u32) -> i32 {
+    let _ = this;
+    S_OK
+}
+unsafe extern "system" fn sink_ok(this: *mut c_void) -> i32 {
+    let _ = this;
+    S_OK
+}
+
+unsafe fn note_other(this: *mut c_void) {
+    let state = sink_state(this);
+    state.other_callbacks = state.other_callbacks.saturating_add(1);
+    state.rejected = Some("回收过程中出现了删除以外的文件操作".to_string());
+}
+
+unsafe fn sink_state(this: *mut c_void) -> &'static mut SinkState {
+    let sink = &*(this as *const Sink);
+    &mut *sink.state
+}
+
+unsafe fn display_name(item: *mut c_void) -> Result<String, String> {
+    let get_name = vtable_fn::<unsafe extern "system" fn(*mut c_void, i32, *mut *mut u16) -> i32>(item, 5);
+    let mut name = std::ptr::null_mut();
+    let hr = get_name(item, SIGDN_DESKTOPABSOLUTEPARSING, &mut name);
+    if hr < 0 || name.is_null() {
+        return Err(format!("无法读取 Shell 解析名 {hr:#x}"));
+    }
+    let text = wide_to_string(name);
+    CoTaskMemFree(name.cast());
+    if text.is_empty() {
+        Err("Shell 解析名为空".to_string())
+    } else {
+        Ok(text)
+    }
+}
+
+unsafe fn owned_pidl(item: *mut c_void) -> Result<Vec<u8>, String> {
+    let mut pidl: *mut ITEMIDLIST = std::ptr::null_mut();
+    let hr = SHGetIDListFromObject(item, &mut pidl);
+    if hr < 0 || pidl.is_null() {
+        return Err(format!("无法取得回收项 PIDL {hr:#x}"));
+    }
+    let bytes = pidl_bytes(pidl);
+    ILFree(pidl);
+    if bytes.len() < 2 {
+        Err("回收项 PIDL 为空".to_string())
+    } else {
+        Ok(bytes)
+    }
+}
+
+unsafe fn pidl_bytes(pidl: *const ITEMIDLIST) -> Vec<u8> {
+    let mut size = 0usize;
+    let mut cursor = pidl as *const u8;
+    loop {
+        if size > 1_048_576 {
+            break;
+        }
+        let cb = std::ptr::read_unaligned(cursor as *const u16) as usize;
+        if cb == 0 {
+            size += 2;
+            break;
+        }
+        if cb < 2 {
+            break;
+        }
+        size += cb;
+        cursor = cursor.add(cb);
+    }
+    std::slice::from_raw_parts(pidl as *const u8, size).to_vec()
 }
 
 fn create_operation() -> Result<ComPtr, String> {
@@ -415,236 +744,151 @@ fn create_operation() -> Result<ComPtr, String> {
     Ok(ComPtr(operation))
 }
 
-fn shell_item_from_path(path: &str) -> Result<ComPtr, String> {
-    let wide_path = wide(path);
+fn shell_parsing_name(path: &str) -> String {
+    if let Some(rest) = path.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{rest}")
+    } else if let Some(rest) = path.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else {
+        path.to_string()
+    }
+}
+
+unsafe fn shell_item_from_path(path: &str) -> Result<ComPtr, String> {
+    let wide_path = wide(&shell_parsing_name(path));
     let mut item: *mut c_void = std::ptr::null_mut();
-    let hr = unsafe { SHCreateItemFromParsingName(wide_path.as_ptr(), std::ptr::null_mut(), &IID_SHELL_ITEM, &mut item) };
+    let hr = SHCreateItemFromParsingName(wide_path.as_ptr(), std::ptr::null_mut(), &IID_SHELL_ITEM, &mut item);
     if hr < 0 || item.is_null() {
         return Err(format!("无法打开壳项目：{hr:#x}"));
     }
     Ok(ComPtr(item))
 }
 
-fn list_recycle() -> Result<Vec<RecycleEntry>, String> {
-    unsafe {
-        let mut recycle_pidl: *mut ITEMIDLIST = std::ptr::null_mut();
-        let location_hr = SHGetSpecialFolderLocation(std::ptr::null_mut(), CSIDL_BITBUCKET as i32, &mut recycle_pidl);
-        if location_hr < 0 || recycle_pidl.is_null() {
-            return Err(format!("无法打开回收站：{location_hr:#x}"));
-        }
-        let mut desktop: *mut c_void = std::ptr::null_mut();
-        let desktop_hr = SHGetDesktopFolder(&mut desktop);
-        if desktop_hr < 0 || desktop.is_null() {
-            ILFree(recycle_pidl);
-            return Err(format!("无法打开桌面壳：{desktop_hr:#x}"));
-        }
-        let desktop = ComPtr(desktop);
-        let mut folder: *mut c_void = std::ptr::null_mut();
-        let bind = vtable_fn::<unsafe extern "system" fn(*mut c_void, *const ITEMIDLIST, *mut c_void, *const GUID, *mut *mut c_void) -> i32>(
-            desktop.0,
-            5,
-        );
-        let bind_hr = bind(desktop.0, recycle_pidl, std::ptr::null_mut(), &IID_SHELL_FOLDER, &mut folder);
-        if bind_hr < 0 || folder.is_null() {
-            let mut parent: *mut c_void = std::ptr::null_mut();
-            let mut child: *mut ITEMIDLIST = std::ptr::null_mut();
-            let parent_hr = SHBindToParent(recycle_pidl, &IID_SHELL_FOLDER, &mut parent, &mut child);
-            ILFree(recycle_pidl);
-            if parent_hr < 0 || parent.is_null() {
-                return Err(format!("无法绑定回收站：{bind_hr:#x}"));
-            }
-            if !child.is_null() {
-                ILFree(child);
-            }
-            return read_folder(ComPtr(parent), std::ptr::null());
-        }
-        let entries = read_folder(ComPtr(folder), recycle_pidl);
-        ILFree(recycle_pidl);
-        entries
+fn open_copy_handle(path: &str) -> Result<OwnedHandle, String> {
+    let wide_path = wide(path);
+    let handle = unsafe {
+        CreateFileW(
+            wide_path.as_ptr(),
+            FILE_GENERIC_READ,
+            FILE_SHARE_READ | FILE_SHARE_DELETE,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            FILE_FLAG_OPEN_REPARSE_POINT,
+            std::ptr::null_mut(),
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        return Err(format!("无法打开副本（{}）", unsafe { GetLastError() }));
     }
+    Ok(OwnedHandle(handle))
 }
 
-unsafe fn read_folder(folder: ComPtr, recycle_pidl: *const ITEMIDLIST) -> Result<Vec<RecycleEntry>, String> {
-    let enumerate = vtable_fn::<unsafe extern "system" fn(*mut c_void, *mut c_void, u32, *mut *mut c_void) -> i32>(folder.0, 4);
-    let mut enumerator: *mut c_void = std::ptr::null_mut();
-    let flags = (SHCONTF_FOLDERS | SHCONTF_NONFOLDERS | SHCONTF_INCLUDEHIDDEN) as u32;
-    let enum_hr = enumerate(folder.0, std::ptr::null_mut(), flags, &mut enumerator);
-    if enum_hr < 0 || enumerator.is_null() {
-        return Err(format!("无法枚举回收站：{enum_hr:#x}"));
-    }
-    let enumerator = ComPtr(enumerator);
-    let next = vtable_fn::<unsafe extern "system" fn(*mut c_void, u32, *mut *mut ITEMIDLIST, *mut u32) -> i32>(enumerator.0, 3);
-    let mut entries = Vec::new();
-    loop {
-        let mut child: *mut ITEMIDLIST = std::ptr::null_mut();
-        let mut fetched = 0u32;
-        let next_hr = next(enumerator.0, 1, &mut child, &mut fetched);
-        if next_hr != 0 || fetched == 0 || child.is_null() {
-            break;
-        }
-        if let Some(entry) = read_entry(folder.0, recycle_pidl, child) {
-            entries.push(entry);
-        }
-        ILFree(child);
-    }
-    Ok(entries)
+struct Facts {
+    volume: u64,
+    file_id: u128,
+    size: u64,
+    links: u32,
+    reparse: bool,
+    regular: bool,
 }
 
-unsafe fn read_entry(folder: *mut c_void, recycle_pidl: *const ITEMIDLIST, child: *const ITEMIDLIST) -> Option<RecycleEntry> {
-    let absolute = if recycle_pidl.is_null() {
-        std::ptr::null_mut()
-    } else {
-        ILCombine(recycle_pidl, child)
-    };
-    let parsing = if absolute.is_null() {
-        String::new()
-    } else {
-        shell_parsing_name(absolute)
-    };
-    if !absolute.is_null() {
-        ILFree(absolute);
+fn verify_open_copy(handle: &OwnedHandle, expected: &CopyExpectation) -> Result<(), String> {
+    let facts = read_facts(handle).map_err(|code| format!("无法复核副本（{code}）"))?;
+    if facts.reparse || !facts.regular || facts.links != 1 {
+        return Err("副本不是单链接普通文件".to_string());
     }
-    if parsing.is_empty() {
-        return None;
+    if facts.volume != expected.volume_serial || facts.file_id != expected.file_id || facts.size != expected.byte_size {
+        return Err("副本身份或大小已变化".to_string());
     }
-    let file_name = folder_display_name(folder, child).unwrap_or_default();
-    let folder_text = details_deleted_from(folder, child);
-    let original = original_from_deleted_from(&folder_text, &file_name);
-    Some(RecycleEntry {
-        parsing,
-        original,
-        file_name,
+    let parent = parent_identity(&expected.final_path).map_err(|message| message)?;
+    if parent.volume_serial != expected.parent_volume || parent.file_id != expected.parent_file_id {
+        return Err("副本父目录身份已变化".to_string());
+    }
+    Ok(())
+}
+
+fn read_facts(handle: &OwnedHandle) -> Result<Facts, u32> {
+    let basic = file_info::<FILE_BASIC_INFO>(handle, FileBasicInfo)?;
+    let standard = file_info::<FILE_STANDARD_INFO>(handle, FileStandardInfo)?;
+    let id = file_info::<FILE_ID_INFO>(handle, FileIdInfo)?;
+    Ok(Facts {
+        volume: id.VolumeSerialNumber,
+        file_id: u128::from_le_bytes(id.FileId.Identifier),
+        size: u64::try_from(standard.EndOfFile).unwrap_or(0),
+        links: standard.NumberOfLinks,
+        reparse: basic.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0,
+        regular: standard.Directory == 0,
     })
 }
 
-unsafe fn folder_display_name(folder: *mut c_void, child: *const ITEMIDLIST) -> Option<String> {
-    let get_name = vtable_fn::<unsafe extern "system" fn(*mut c_void, *const ITEMIDLIST, u32, *mut StrRet) -> i32>(folder, 11);
-    let mut value = StrRet {
-        kind: 0,
-        pad: 0,
-        pointer: std::ptr::null_mut(),
-        rest: [0; 252],
+fn parent_identity(path: &str) -> Result<FileIdentity, String> {
+    let Some(parent) = Path::new(path).parent().and_then(|path| path.to_str()) else {
+        return Err("副本没有父目录".to_string());
     };
-    let hr = get_name(folder, child, SHGDN_NORMAL | SHGDN_INFOLDER, &mut value);
-    if hr < 0 {
-        return None;
-    }
-    if value.kind == STRRET_WSTR && !value.pointer.is_null() {
-        return Some(take_wide(value.pointer));
-    }
-    if value.kind == STRRET_CSTR {
-        let bytes = std::slice::from_raw_parts((&value.pointer as *const *mut u16).cast::<u8>(), 260);
-        let end = bytes.iter().position(|byte| *byte == 0).unwrap_or(bytes.len());
-        return Some(String::from_utf8_lossy(&bytes[..end]).into_owned());
-    }
-    None
+    let handle = open_directory(parent)?;
+    let id = file_info::<FILE_ID_INFO>(&handle, FileIdInfo).map_err(|code| format!("无法读取父目录身份（{code}）"))?;
+    Ok(FileIdentity::from_bytes(id.VolumeSerialNumber, &id.FileId.Identifier))
 }
 
-unsafe fn details_deleted_from(folder: *mut c_void, child: *const ITEMIDLIST) -> String {
-    let mut query: *mut c_void = std::ptr::null_mut();
-    let qi = vtable_fn::<unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> i32>(folder, 0);
-    if qi(folder, &IID_SHELL_FOLDER2, &mut query) < 0 || query.is_null() {
-        return String::new();
-    }
-    let folder2 = ComPtr(query);
-    let get_details = vtable_fn::<unsafe extern "system" fn(*mut c_void, *const ITEMIDLIST, *const PropertyKey, *mut PropVariant) -> i32>(
-        folder2.0,
-        17,
-    );
-    let mut value = PropVariant {
-        vt: 0,
-        reserved1: 0,
-        reserved2: 0,
-        reserved3: 0,
-        blob: [0, 0],
-    };
-    let hr = get_details(folder2.0, child, &PKEY_RECYCLE_DELETED_FROM, &mut value);
-    if hr < 0 {
-        return String::new();
-    }
-    let text = prop_text(&value);
-    PropVariantClear(&mut value);
-    text
-}
-
-unsafe fn prop_text(value: &PropVariant) -> String {
-    if value.vt != VT_LPWSTR && value.vt != VT_BSTR {
-        return String::new();
-    }
-    let pointer = value.blob[0] as *const u16;
-    if pointer.is_null() {
-        String::new()
-    } else {
-        wide_to_string(pointer)
-    }
-}
-
-unsafe fn shell_parsing_name(pidl: *const ITEMIDLIST) -> String {
-    let mut name: *mut u16 = std::ptr::null_mut();
-    let hr = SHGetNameFromIDList(pidl, SIGDN_DESKTOPABSOLUTEPARSING, &mut name);
-    if hr < 0 || name.is_null() {
-        return String::new();
-    }
-    take_wide(name)
-}
-
-fn notify_deleted(path: &str) {
+fn open_directory(path: &str) -> Result<OwnedHandle, String> {
     let wide_path = wide(path);
-    unsafe {
-        SHChangeNotify(SHCNE_DELETE as i32, SHCNF_PATHW, wide_path.as_ptr().cast(), std::ptr::null());
-    }
-}
-
-fn match_new_recycle_item(
-    deleted_path: &str,
-    deleted_name: &str,
-    before: &BTreeSet<String>,
-    after: &[RecycleEntry],
-) -> Option<usize> {
-    let fresh: Vec<usize> = after
-        .iter()
-        .enumerate()
-        .filter(|(_, item)| !item.parsing.is_empty() && !before.contains(&item.parsing))
-        .map(|(index, _)| index)
-        .collect();
-    let wanted = normalize_path(deleted_path);
-    let path_hits: Vec<usize> = fresh
-        .iter()
-        .copied()
-        .filter(|&index| {
-            let original = &after[index].original;
-            !original.is_empty() && normalize_path(original) == wanted
-        })
-        .collect();
-    if path_hits.len() == 1 {
-        return Some(path_hits[0]);
-    }
-    if path_hits.len() > 1 {
-        return None;
-    }
-    let wanted_name = deleted_name.to_ascii_lowercase();
-    let name_hits: Vec<usize> = fresh
-        .iter()
-        .copied()
-        .filter(|&index| after[index].file_name.eq_ignore_ascii_case(&wanted_name))
-        .collect();
-    if fresh.len() == 1 && name_hits.len() == 1 {
-        return Some(name_hits[0]);
-    }
-    None
-}
-
-fn original_from_deleted_from(folder: &str, file_name: &str) -> String {
-    let folder = folder.trim().trim_matches('"').trim_end_matches(['\\', '/']);
-    if folder.is_empty() || file_name.is_empty() {
-        return String::new();
-    }
-    let tail = file_name_of(folder).unwrap_or("");
-    if tail.eq_ignore_ascii_case(file_name) {
-        folder.to_string()
+    let handle = unsafe {
+        CreateFileW(
+            wide_path.as_ptr(),
+            FILE_GENERIC_READ,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            FILE_FLAG_OPEN_REPARSE_POINT | 0x0200_0000,
+            std::ptr::null_mut(),
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        Err(format!("无法打开目录（{}）", unsafe { GetLastError() }))
     } else {
-        format!("{folder}\\{file_name}")
+        Ok(OwnedHandle(handle))
     }
+}
+
+fn file_info<T>(handle: &OwnedHandle, class: i32) -> Result<T, u32> {
+    let mut info = unsafe { std::mem::zeroed() };
+    let ok = unsafe {
+        GetFileInformationByHandleEx(handle.0, class, &mut info as *mut T as *mut _, std::mem::size_of::<T>() as u32)
+    };
+    if ok == 0 {
+        Err(unsafe { GetLastError() })
+    } else {
+        Ok(info)
+    }
+}
+
+fn hash_handle(handle: &OwnedHandle) -> Result<[u8; 32], u32> {
+    unsafe {
+        SetFilePointerEx(handle.0, 0, std::ptr::null_mut(), FILE_BEGIN);
+    }
+    let mut hasher = Sha256::new();
+    let mut buffer = vec![0u8; 1024 * 1024];
+    loop {
+        let mut read = 0u32;
+        let ok = unsafe { ReadFile(handle.0, buffer.as_mut_ptr(), buffer.len() as u32, &mut read, std::ptr::null_mut()) };
+        if ok == 0 {
+            return Err(unsafe { GetLastError() });
+        }
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read as usize]);
+    }
+    let digest = hasher.finalize();
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&digest);
+    Ok(out)
+}
+
+fn path_exists(path: &str) -> bool {
+    let wide_path = wide(path);
+    let attrs = unsafe { windows_sys::Win32::Storage::FileSystem::GetFileAttributesW(wide_path.as_ptr()) };
+    attrs != windows_sys::Win32::Storage::FileSystem::INVALID_FILE_ATTRIBUTES
 }
 
 fn normalize_path(path: &str) -> String {
@@ -654,52 +898,11 @@ fn normalize_path(path: &str) -> String {
     } else if let Some(rest) = text.strip_prefix("\\\\?\\") {
         text = rest.to_string();
     }
-    while text.len() > 3 && text.ends_with('\\') {
-        text.pop();
-    }
-    text.to_ascii_lowercase()
-}
-
-fn parent_dir(path: &str) -> Option<String> {
-    let trimmed = path.trim_end_matches(['\\', '/']);
-    let index = trimmed.rfind(['\\', '/'])?;
-    if index == 0 {
-        return None;
-    }
-    Some(trimmed[..index].to_string())
-}
-
-fn file_name_of(path: &str) -> Option<&str> {
-    let trimmed = path.trim_end_matches(['\\', '/']);
-    let name = trimmed.rsplit(['\\', '/']).next()?;
-    if name.is_empty() || name == "." || name == ".." {
-        None
-    } else {
-        Some(name)
-    }
-}
-
-fn path_exists(path: &str) -> Result<bool, String> {
-    let wide_path = wide(path);
-    let attributes = unsafe { GetFileAttributesW(wide_path.as_ptr()) };
-    if attributes != INVALID_FILE_ATTRIBUTES {
-        return Ok(true);
-    }
-    let error = unsafe { GetLastError() };
-    if error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND || error == ERROR_INVALID_NAME {
-        return Ok(false);
-    }
-    Err(format!("GetFileAttributes {error}"))
+    text.trim_end_matches('\\').to_ascii_lowercase()
 }
 
 fn wide(text: &str) -> Vec<u16> {
     Path::new(text).as_os_str().encode_wide().chain(std::iter::once(0)).collect()
-}
-
-unsafe fn take_wide(pointer: *mut u16) -> String {
-    let text = wide_to_string(pointer);
-    CoTaskMemFree(pointer.cast());
-    text
 }
 
 unsafe fn wide_to_string(pointer: *const u16) -> String {
@@ -721,74 +924,20 @@ unsafe fn vtable_fn<T>(object: *mut c_void, index: usize) -> T {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pickpick_rules::RECYCLE_DELETE_FLAGS;
-
-    fn entry(parsing: &str, original: &str, file_name: &str) -> RecycleEntry {
-        RecycleEntry {
-            parsing: parsing.to_string(),
-            original: original.to_string(),
-            file_name: file_name.to_string(),
-        }
-    }
 
     #[test]
-    fn delete_flags_are_exactly_allowundo_noconfirmation_and_silent() {
-        assert_eq!(SHELL_DELETE_FLAGS, RECYCLE_DELETE_FLAGS);
-        assert_eq!(SHELL_DELETE_FLAGS, FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT);
-        assert_eq!(
-            SHELL_DELETE_FLAGS,
-            windows_sys::Win32::UI::Shell::FOF_ALLOWUNDO
-                | windows_sys::Win32::UI::Shell::FOF_NOCONFIRMATION
-                | windows_sys::Win32::UI::Shell::FOF_SILENT
-        );
+    fn direct_path_recycle_and_bin_restore_are_refused() {
+        let effect = shell_recycle_move(&TrashMove {
+            path: r"C:\album\a.JPG",
+            relative_name: "a.JPG",
+            photo_id: "p",
+        });
+        assert!(matches!(effect, TrashMoveEffect::Failed(message) if message.contains("拒绝直接回收")));
+        let status = shell_restore_recorded("a.JPG", r"C:\album\a.JPG", Some("::{bin}"));
+        assert!(matches!(status, TrashRestoreFileStatus::Failed { message } if message.contains("保护目录")));
         assert!(recycle_operation_flags_valid(shell_delete_flags()));
-        assert_eq!(shell_delete_flags() & FOF_ALLOWUNDO, FOF_ALLOWUNDO);
-        assert_eq!(shell_delete_flags() & FOF_NOCONFIRMATION, FOF_NOCONFIRMATION);
-        assert_eq!(shell_delete_flags() & FOF_SILENT, FOF_SILENT);
-        assert_eq!(shell_delete_flags() & !(FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT), 0);
-        assert_eq!(shell_delete_flags() & FOF_RENAMEONCOLLISION, 0);
-        assert_eq!(shell_delete_flags() & FOF_WANTNUKEWARNING, 0);
-        assert_eq!(shell_delete_flags() & FOF_NOERRORUI, 0);
-        assert_eq!(SHELL_RESTORE_FLAGS & FOF_RENAMEONCOLLISION, 0);
-    }
-
-    #[test]
-    fn occupied_original_path_is_refused_without_overwrite() {
-        let message = restore_block_reason("a.JPG", r"C:\album\a.JPG", Some("::{recycle}\\item"), true).unwrap();
-        assert!(message.contains("未覆盖"));
-        assert!(message.contains("a.JPG"));
-        assert!(restore_block_reason("a.JPG", r"C:\album\a.JPG", None, false)
-            .unwrap()
-            .contains("没有记录到回收站项"));
-        assert!(restore_block_reason("a.JPG", r"C:\album\a.JPG", Some(""), false)
-            .unwrap()
-            .contains("没有记录到回收站项"));
-        assert!(restore_block_reason("a.JPG", r"C:\album\a.JPG", Some("::{recycle}\\item"), false).is_none());
-    }
-
-    #[test]
-    fn new_recycle_item_matches_original_path_and_does_not_guess() {
-        let before = BTreeSet::from(["old".to_string()]);
-        let after = vec![
-            entry("old", r"C:\album\old.JPG", "old.JPG"),
-            entry("new", r"C:\album\a.JPG", "a.JPG"),
-        ];
-        assert_eq!(match_new_recycle_item(r"C:\album\a.JPG", "a.JPG", &before, &after), Some(1));
-
-        let ambiguous = vec![
-            entry("one", r"C:\album\a.JPG", "a.JPG"),
-            entry("two", r"D:\album\a.JPG", "a.JPG"),
-        ];
-        let empty = BTreeSet::new();
-        let path_ambiguous = vec![
-            entry("one", r"C:\album\a.JPG", "a.JPG"),
-            entry("two", r"c:/album/a.JPG", "a.JPG"),
-        ];
-        assert_eq!(match_new_recycle_item(r"\\?\C:\album\a.JPG", "a.JPG", &empty, &path_ambiguous), None);
-
-        let only_name = vec![entry("solo", "", "a.JPG")];
-        assert_eq!(match_new_recycle_item(r"C:\album\a.JPG", "a.JPG", &empty, &only_name), Some(0));
-        assert_eq!(match_new_recycle_item(r"C:\album\a.JPG", "a.JPG", &empty, &ambiguous), Some(0));
-        assert_eq!(match_new_recycle_item(r"C:\album\missing.JPG", "missing.JPG", &before, &after), None);
+        assert_eq!(shell_delete_flags() & pickpick_rules::FOFX_RECYCLEONDELETE, pickpick_rules::FOFX_RECYCLEONDELETE);
+        assert_eq!(shell_delete_flags() & pickpick_rules::FOF_RENAMEONCOLLISION, 0);
+        assert_eq!(shell_delete_flags() & pickpick_rules::FOF_WANTNUKEWARNING, 0);
     }
 }

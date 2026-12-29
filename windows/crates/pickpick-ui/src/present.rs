@@ -88,12 +88,47 @@ pub struct DisplayList {
     pub photos: Vec<PhotoCmd>,
     pub histograms: Vec<HistogramCmd>,
     pub holes: Vec<RectCmd>,
+    pub overlay_rects: Vec<RectCmd>,
+    pub overlay_texts: Vec<TextCmd>,
+    pub overlay_hits: Vec<HitCmd>,
+    pub sheet_rects: Vec<RectCmd>,
+    pub sheet_texts: Vec<TextCmd>,
+    pub sheet_hits: Vec<HitCmd>,
+    pub review_thumb: Option<ReviewThumbCmd>,
+    pub modal: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct ReviewThumbCmd {
+    pub photo_id: String,
+    pub failure: String,
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+    pub source_width: u32,
+    pub source_height: u32,
+    pub rgba: Vec<u8>,
+}
+
+impl DisplayList {
+    pub fn active_hits(&self) -> &[HitCmd] {
+        if !self.sheet_hits.is_empty() {
+            &self.sheet_hits
+        } else if self.modal {
+            &self.overlay_hits
+        } else {
+            &self.hits
+        }
+    }
 }
 
 struct Pen<'a> {
     shell: &'a Shell,
     metrics: Metrics,
     list: DisplayList,
+    overlay: bool,
+    sheet: bool,
 }
 
 pub fn present(shell: &Shell, width: f64, height: f64) -> DisplayList {
@@ -109,10 +144,22 @@ pub fn present(shell: &Shell, width: f64, height: f64) -> DisplayList {
             photos: Vec::new(),
             histograms: Vec::new(),
             holes: Vec::new(),
+            overlay_rects: Vec::new(),
+            overlay_texts: Vec::new(),
+            overlay_hits: Vec::new(),
+            sheet_rects: Vec::new(),
+            sheet_texts: Vec::new(),
+            sheet_hits: Vec::new(),
+            review_thumb: None,
+            modal: false,
         },
+        overlay: false,
+        sheet: false,
     };
     pen.fill(0.0, 0.0, width, height, BACKGROUND);
-    for surface in pages::visible(shell) {
+    let surfaces = pages::visible(shell);
+    for (index, surface) in surfaces.iter().copied().enumerate() {
+        pen.overlay = index > 0;
         match surface {
             Surface::Home => pen.home(),
             Surface::OpenMode => pen.open_mode(),
@@ -122,37 +169,139 @@ pub fn present(shell: &Shell, width: f64, height: f64) -> DisplayList {
             Surface::Pick(part) if pages::is_pick(surface) => pen.pick(part),
             Surface::Pick(_) => {}
             Surface::Trash(phase) => pen.trash(phase),
+            Surface::Recovery => pen.recovery(),
         }
     }
-    if let Some(notice) = &shell.notice {
-        pen.text(28.0, height - 36.0, notice.clone(), 13.0, DELETE);
+    if shell.full_text.is_some() || shell.review.is_some() {
+        pen.overlay = false;
+        pen.sheet = true;
+        pen.fill(0.0, 0.0, width, height, SURFACE);
+        pen.hit(0.0, 0.0, width, height, ControlId::CancelDialog);
+        let mut text_top = 72.0;
+        if let Some(review) = &shell.review {
+            let title = if review.failure.is_empty() {
+                format!("复核 {} 已解码 {}x{}", review.photo_id, review.width, review.height)
+            } else {
+                format!("复核 {} 失败：{}", review.photo_id, review.failure)
+            };
+            pen.text(48.0, 28.0, title, 16.0, TEXT);
+            if !review.rgba.is_empty() && review.width > 0 && review.height > 0 {
+                let fitted = fit_thumb(review.width, review.height, 220.0, 140.0);
+                pen.list.review_thumb = Some(ReviewThumbCmd {
+                    photo_id: review.photo_id.clone(),
+                    failure: review.failure.clone(),
+                    x: 48.0,
+                    y: 56.0,
+                    width: fitted.0,
+                    height: fitted.1,
+                    source_width: review.width,
+                    source_height: review.height,
+                    rgba: review.rgba.clone(),
+                });
+                text_top = 64.0 + fitted.1 + 12.0;
+            }
+        } else {
+            pen.text(48.0, 28.0, "全文", 20.0, TEXT);
+        }
+        let lines = vec![shell.full_text.clone().unwrap_or_default()];
+        pen.scroll_lines(48.0, text_top, width - 96.0, height - 120.0, shell.full_offset, &lines);
+        pen.button(48.0, height - 72.0, 88.0, copy::CLOSE, ControlId::CancelDialog, false);
+        pen.button(148.0, height - 72.0, 72.0, "上", ControlId::TrashScroll(-1), false);
+        pen.button(228.0, height - 72.0, 72.0, "下", ControlId::TrashScroll(1), false);
+        if let Some(notice) = &shell.notice {
+            pen.text(320.0, height - 64.0, notice.clone(), 13.0, DELETE);
+        }
+    } else {
+        pen.sheet = false;
+        pen.overlay = shell.dialog.is_some();
+        if let Some(notice) = &shell.notice {
+            pen.text(28.0, height - 28.0, notice.clone(), 13.0, DELETE);
+        }
     }
+    pen.list.modal = shell.dialog.is_some() || shell.full_text.is_some() || shell.review.is_some();
     pen.list
+}
+
+fn fit_thumb(width: u32, height: u32, max_w: f64, max_h: f64) -> (f64, f64) {
+    let width = f64::from(width).max(1.0);
+    let height = f64::from(height).max(1.0);
+    let scale = (max_w / width).min(max_h / height).min(1.0);
+    (width * scale, height * scale)
+}
+
+fn wrap_lines(lines: &[String], width: f64) -> Vec<String> {
+    let columns = ((width / 8.0).floor() as usize).max(8);
+    let mut wrapped = Vec::new();
+    for line in lines {
+        let mut row = String::new();
+        let mut used = 0usize;
+        if line.is_empty() {
+            wrapped.push(String::new());
+            continue;
+        }
+        for ch in line.chars() {
+            let units = if ch.is_ascii() { 1 } else { 2 };
+            if used > 0 && used + units > columns {
+                wrapped.push(std::mem::take(&mut row));
+                used = 0;
+            }
+            row.push(ch);
+            used += units;
+        }
+        if !row.is_empty() {
+            wrapped.push(row);
+        }
+    }
+    wrapped
 }
 
 impl Pen<'_> {
     fn fill(&mut self, x: f64, y: f64, width: f64, height: f64, color: Srgb) {
-        self.list.rects.push(RectCmd { x, y, width, height, color });
+        let rect = RectCmd { x, y, width, height, color };
+        if self.sheet {
+            self.list.sheet_rects.push(rect);
+        } else if self.overlay {
+            self.list.overlay_rects.push(rect);
+        } else {
+            self.list.rects.push(rect);
+        }
     }
 
     fn text(&mut self, x: f64, y: f64, text: impl Into<String>, size: f32, color: Srgb) {
-        self.list.texts.push(TextCmd {
+        let text = TextCmd {
             x,
             y,
             text: text.into(),
             size,
             color,
-        });
+        };
+        if self.sheet {
+            self.list.sheet_texts.push(text);
+        } else if self.overlay {
+            self.list.overlay_texts.push(text);
+        } else {
+            self.list.texts.push(text);
+        }
     }
 
     fn hit(&mut self, x: f64, y: f64, width: f64, height: f64, id: ControlId) {
         self.fill(x, y, width, height, SURFACE);
-        self.list.hits.push(HitCmd { x, y, width, height, id });
+        self.push_hit(HitCmd { x, y, width, height, id });
+    }
+
+    fn push_hit(&mut self, hit: HitCmd) {
+        if self.sheet {
+            self.list.sheet_hits.push(hit);
+        } else if self.overlay {
+            self.list.overlay_hits.push(hit);
+        } else {
+            self.list.hits.push(hit);
+        }
     }
 
     fn button(&mut self, x: f64, y: f64, width: f64, label: &str, id: ControlId, prominent: bool) {
         self.fill(x, y, width, 36.0, if prominent { ACCENT } else { SURFACE });
-        self.list.hits.push(HitCmd {
+        self.push_hit(HitCmd {
             x,
             y,
             width,
@@ -483,84 +632,175 @@ impl Pen<'_> {
     }
 
     fn trash(&mut self, phase: TrashPhase) {
-        self.fill(120.0, 60.0, self.metrics.width - 240.0, self.metrics.height - 120.0, SURFACE);
+        let width = self.metrics.width - 240.0;
+        self.fill(120.0, 48.0, width, self.metrics.height - 96.0, SURFACE);
         let title = match phase {
             TrashPhase::Manifest => copy::TRASH_TITLE,
             TrashPhase::Confirm => copy::TRASH_CONFIRM_TITLE,
             TrashPhase::Executing => copy::TRASH_PROGRESS,
             TrashPhase::Result => copy::TRASH_RESULT_TITLE,
         };
-        self.text(148.0, 84.0, title, 20.0, TEXT);
+        self.text(148.0, 60.0, title, 20.0, TEXT);
+        let trash = self.shell.trash.clone();
+        let footer = self.metrics.height - 118.0;
         match phase {
             TrashPhase::Manifest => {
-                self.text(148.0, 120.0, copy::TRASH_RULE, 13.0, SECONDARY);
-                let rows = self.shell.trash.as_ref().map(|trash| trash.rows.clone()).unwrap_or_default();
+                self.text(148.0, 92.0, copy::TRASH_RULE, 12.0, SECONDARY);
+                let rows = trash.as_ref().map(|item| item.rows.clone()).unwrap_or_default();
+                let selected = trash.as_ref().map(|item| item.selected.clone()).unwrap_or_default();
+                let offset = trash.as_ref().map(|item| item.list_offset).unwrap_or(0);
                 if rows.is_empty() {
-                    self.text(148.0, 160.0, copy::TRASH_EMPTY, 14.0, TEXT);
+                    self.text(148.0, 140.0, copy::TRASH_EMPTY, 14.0, TEXT);
                 }
-                let mut y = 160.0;
-                for row in &rows {
-                    let label = if row.conflict {
-                        format!("{} · {} · {}", row.display_name, row.group_title, copy::TRASH_CONFLICT)
-                    } else if row.residual {
-                        format!("{} · {}", row.display_name, copy::TRASH_RESIDUAL)
+                self.scroll_block(148.0, 124.0, width - 56.0, footer - 8.0, offset, &rows.iter().map(|row| {
+                    let mark = if selected.contains(&row.photo_id) { "已勾选" } else { "未勾选" };
+                    let files = if row.relative_names.is_empty() {
+                        format!("{} 个文件", row.file_count)
                     } else {
-                        format!("{} · {} · {} 个文件", row.display_name, row.group_title, row.file_count)
+                        row.relative_names.join("、")
                     };
-                    self.button(148.0, y, 420.0, &label, ControlId::TrashToggle(row.photo_id.clone()), false);
-                    self.button(580.0, y, 140.0, copy::TRASH_CLEAR, ControlId::TrashClear(row.photo_id.clone()), false);
-                    y += 44.0;
-                }
+                    let mut label = format!("{mark} {} · {} · {files}", row.display_name, row.group_title);
+                    if row.conflict {
+                        label.push_str(" · ");
+                        label.push_str(copy::TRASH_CONFLICT);
+                    }
+                    if row.residual {
+                        label.push_str(" · ");
+                        label.push_str(copy::TRASH_RESIDUAL);
+                    }
+                    if row.image_blocked {
+                        label.push_str(" · 图像未通过复核");
+                    }
+                    if !row.other_side.is_empty() {
+                        label.push_str(" · 未显示的另一侧：");
+                        label.push_str(&row.other_side);
+                    }
+                    let mut full = format!("{label}\n{}", row.relative_names.join("\n"));
+                    if !row.other_side.is_empty() {
+                        full.push_str("\n未显示的另一侧：");
+                        full.push_str(&row.other_side);
+                    }
+                    (label, row.photo_id.clone(), full)
+                }).collect::<Vec<_>>(), true);
                 let (photos, files) = trash_counts(self.shell);
-                self.text(148.0, self.metrics.height - 150.0, copy::selected_trash(photos, files), 14.0, TEXT);
-                self.button(148.0, self.metrics.height - 110.0, 88.0, copy::CANCEL, ControlId::CancelDialog, false);
-                self.button(248.0, self.metrics.height - 110.0, 140.0, copy::TRASH_CLEAR, ControlId::TrashClearSelected, false);
-                self.button(400.0, self.metrics.height - 110.0, 180.0, "核对移入废纸篓…", ControlId::TrashConfirmRequest, true);
+                self.text(148.0, footer, copy::selected_trash(photos, files), 13.0, TEXT);
+                self.button(148.0, footer + 28.0, 72.0, copy::CANCEL, ControlId::CancelDialog, false);
+                self.button(228.0, footer + 28.0, 120.0, copy::TRASH_CLEAR, ControlId::TrashClearSelected, false);
+                self.button(356.0, footer + 28.0, 72.0, "上", ControlId::TrashScroll(-1), false);
+                self.button(436.0, footer + 28.0, 72.0, "下", ControlId::TrashScroll(1), false);
+                self.button(516.0, footer + 28.0, 180.0, "核对移入废纸篓…", ControlId::TrashConfirmRequest, true);
             }
             TrashPhase::Confirm => {
-                let (photos, files) = trash_counts(self.shell);
-                self.text(148.0, 140.0, copy::selected_trash(photos, files), 16.0, TEXT);
-                self.text(148.0, 176.0, copy::TRASH_CONFIRM_NOTE, 13.0, SECONDARY);
-                if !self.shell.can_recycle() {
-                    self.text(148.0, 230.0, copy::TRASH_DISABLED_MOVE, 13.0, DELETE);
+                let names = trash.as_ref().map(|item| item.frozen_names.clone()).unwrap_or_default();
+                let rows = trash.as_ref().map(|item| item.rows.clone()).unwrap_or_default();
+                let selected = trash.as_ref().map(|item| item.selected.clone()).unwrap_or_default();
+                let offset = trash.as_ref().map(|item| item.list_offset).unwrap_or(0);
+                let album = trash.as_ref().map(|item| item.album_name.clone()).unwrap_or_default();
+                let day = trash.as_ref().map(|item| item.day_key.clone()).unwrap_or_default();
+                let photos = trash.as_ref().map(|item| item.frozen_photos).unwrap_or(0);
+                let files = trash.as_ref().map(|item| item.frozen_files).unwrap_or(0);
+                let note = trash.as_ref().map(|item| item.space_note.clone()).unwrap_or_default();
+                let mut lines = vec![
+                    format!("{album} · {day} · {photos} 张照片 · {files} 个文件"),
+                    copy::TRASH_CONFIRM_NOTE.to_string(),
+                    note,
+                ];
+                lines.extend(names);
+                for row in rows {
+                    if !selected.contains(&row.photo_id) {
+                        continue;
+                    }
+                    lines.push(row.display_name);
+                    if !row.other_side.is_empty() {
+                        lines.push(format!("未显示的另一侧：{}", row.other_side));
+                    }
                 }
-                self.button(148.0, 280.0, 88.0, copy::CANCEL, ControlId::Back, false);
-                self.button(248.0, 280.0, 240.0, &copy::move_files(files), ControlId::TrashExecute, true);
+                self.scroll_lines(148.0, 100.0, width - 56.0, footer - 8.0, offset, &lines);
+                let operation = trash.as_ref().map(|item| item.operation_id).unwrap_or(pickpick_core::SessionId(0));
+                self.button(148.0, footer + 28.0, 88.0, copy::CANCEL, ControlId::TrashBackToManifest, false);
+                self.button(248.0, footer + 28.0, 72.0, "上", ControlId::TrashScroll(-1), false);
+                self.button(328.0, footer + 28.0, 72.0, "下", ControlId::TrashScroll(1), false);
+                self.button(412.0, footer + 28.0, 240.0, &copy::move_files(files), ControlId::TrashExecute(operation), true);
             }
             TrashPhase::Executing => {
-                self.text(148.0, 150.0, "正在后台串行处理", 14.0, SECONDARY);
+                self.text(148.0, 150.0, "正在逐项复制、核实回收并暂存原件", 14.0, SECONDARY);
             }
             TrashPhase::Result => {
-                let lines = self
-                    .shell
-                    .trash
-                    .as_ref()
-                    .map(|trash| trash.result_lines.clone())
-                    .unwrap_or_default();
-                let restore_lines = self
-                    .shell
-                    .trash
-                    .as_ref()
-                    .map(|trash| trash.restore_lines.clone())
-                    .unwrap_or_default();
+                let mut lines = trash.as_ref().map(|item| item.result_lines.clone()).unwrap_or_default();
+                lines.extend(trash.as_ref().map(|item| item.restore_lines.clone()).unwrap_or_default());
+                let offset = trash.as_ref().map(|item| item.list_offset).unwrap_or(0);
                 if lines.is_empty() {
-                    self.text(148.0, 130.0, copy::TRASH_MOVED_SECTION, 16.0, TEXT);
-                    self.text(148.0, 160.0, copy::TRASH_NONE_MOVED, 14.0, SECONDARY);
-                    self.text(148.0, 196.0, copy::TRASH_NOTHING_MOVED, 14.0, TEXT);
-                } else {
-                    let mut y = 120.0;
-                    for line in lines.iter().take(6) {
-                        self.text(148.0, y, line, 13.0, TEXT);
-                        y += 20.0;
-                    }
-                    for line in restore_lines.iter().take(4) {
-                        self.text(148.0, y, line, 13.0, SECONDARY);
-                        y += 20.0;
-                    }
+                    lines.push(copy::TRASH_NONE_MOVED.to_string());
+                    lines.push(copy::TRASH_NOTHING_MOVED.to_string());
                 }
-                self.button(148.0, self.metrics.height - 160.0, 120.0, copy::TRASH_RESTORE, ControlId::TrashRestore, false);
-                self.button(280.0, self.metrics.height - 160.0, 96.0, copy::TRASH_DONE, ControlId::TrashDismiss, true);
+                self.scroll_lines(148.0, 100.0, width - 56.0, footer - 8.0, offset, &lines);
+                self.button(148.0, footer + 28.0, 110.0, copy::TRASH_RESTORE, ControlId::TrashRestore, false);
+                self.button(266.0, footer + 28.0, 130.0, "打开保护目录", ControlId::TrashOpenProtect, false);
+                self.button(404.0, footer + 28.0, 72.0, "上", ControlId::TrashScroll(-1), false);
+                self.button(484.0, footer + 28.0, 72.0, "下", ControlId::TrashScroll(1), false);
+                self.button(564.0, footer + 28.0, 96.0, copy::TRASH_DONE, ControlId::TrashDismiss, true);
             }
+        }
+    }
+
+    fn recovery(&mut self) {
+        self.fill(120.0, 48.0, self.metrics.width - 240.0, self.metrics.height - 96.0, SURFACE);
+        self.text(148.0, 64.0, "未完成的保护记录", 20.0, TEXT);
+        self.text(148.0, 96.0, "启动时只对账，不自动续删。下面的按钮只放回下一份暂存原件，不消耗回收站副本。", 12.0, SECONDARY);
+        let lines = self.shell.recovery_lines.clone();
+        self.scroll_lines(148.0, 124.0, self.metrics.width - 296.0, self.metrics.height - 168.0, self.shell.recovery_offset, &lines);
+        let footer = self.metrics.height - 90.0;
+        self.button(148.0, footer, 88.0, copy::CLOSE, ControlId::CancelDialog, false);
+        self.button(248.0, footer, 72.0, "上", ControlId::TrashScroll(-1), false);
+        self.button(328.0, footer, 72.0, "下", ControlId::TrashScroll(1), false);
+        self.button(412.0, footer, 180.0, "放回下一份暂存原件", ControlId::TrashRetry, false);
+    }
+
+    fn scroll_lines(&mut self, x: f64, y: f64, width: f64, bottom: f64, offset: usize, lines: &[String]) {
+        let wrapped = wrap_lines(lines, width);
+        let row = 22.0;
+        let visible = ((bottom - y) / row).floor().max(1.0) as usize;
+        let offset = offset.min(wrapped.len().saturating_sub(1));
+        let mut cursor = y;
+        for line in wrapped.iter().skip(offset).take(visible) {
+            if cursor + row > bottom {
+                break;
+            }
+            self.text(x, cursor, line.clone(), 12.0, TEXT);
+            cursor += row;
+        }
+    }
+
+    fn scroll_block(
+        &mut self,
+        x: f64,
+        y: f64,
+        width: f64,
+        bottom: f64,
+        offset: usize,
+        rows: &[(String, String, String)],
+        actions: bool,
+    ) {
+        let row_h = 58.0;
+        let visible = ((bottom - y) / row_h).floor().max(1.0) as usize;
+        let offset = offset.min(rows.len().saturating_sub(1));
+        let mut cursor = y;
+        for (label, photo_id, full) in rows.iter().skip(offset).take(visible) {
+            if cursor + 36.0 > bottom {
+                break;
+            }
+            let shown = if label.chars().count() > 42 {
+                format!("{}…", label.chars().take(42).collect::<String>())
+            } else {
+                label.clone()
+            };
+            if actions {
+                self.button(x, cursor, (width - 210.0).max(180.0), &shown, ControlId::TrashToggle(photo_id.clone()), false);
+                self.button(x + width - 200.0, cursor, 64.0, "全文", ControlId::TrashShowFull(full.clone()), false);
+                self.button(x + width - 128.0, cursor, 64.0, "复核", ControlId::TrashReview(photo_id.clone()), false);
+                self.button(x + width - 56.0, cursor, 56.0, "取消", ControlId::TrashClear(photo_id.clone()), false);
+            }
+            cursor += row_h;
         }
     }
 
