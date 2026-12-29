@@ -7,13 +7,13 @@
 use pickpick_core::{AppRoute, GroupKind, GroupingSource};
 use pickpick_rules::{
     library_content_width, library_sidebar_width, normal_card_columns, normal_card_height, similar_card_width,
-    similar_collage_height,
+    similar_collage_height, similar_grid_gap,
 };
 
 use crate::canvas::{histogram_box, histogram_origin, placed_size, DisplaySource};
 use crate::copy::{self, grouping_note};
 use crate::pages::{self, PickPart, Surface};
-use crate::session::{ControlId, Shell, TrashPhase};
+use crate::session::{ControlId, GroupViewport, Shell, TrashPhase};
 use crate::theme::{Metrics, Srgb, ACCENT, BACKGROUND, CANVAS, DELETE, DIVIDER, KEEP, LIKE, SECONDARY, SELECTED, SURFACE, TEXT};
 
 #[derive(Clone, Debug)]
@@ -441,13 +441,15 @@ impl Pen<'_> {
         self.chrome(false);
         let narrow = self.metrics.narrow();
         let sidebar = library_sidebar_width(narrow);
-        self.fill(0.0, self.metrics.header_height(), sidebar, self.metrics.height, SURFACE);
+        self.fill(0.0, self.metrics.header_height(), sidebar, self.metrics.height - self.metrics.header_height(), SURFACE);
+        let view = GroupViewport::new(self.metrics);
         self.text(16.0, self.metrics.header_height() + 16.0, copy::DATES, 14.0, TEXT);
         let mut y = self.metrics.header_height() + 48.0;
         if let Some(snapshot) = &self.shell.snapshot {
-            self.text(16.0, y, format!("{} 天", snapshot.days.len()), 12.0, SECONDARY);
+            let offset = self.shell.date_offset.min(snapshot.days.len().saturating_sub(view.date_rows));
+            self.text(16.0, y, format!("{}–{} / {} 天", offset + 1, (offset + view.date_rows).min(snapshot.days.len()), snapshot.days.len()), 12.0, SECONDARY);
             y += 28.0;
-            for day in &snapshot.days {
+            for day in snapshot.days.iter().skip(offset).take(view.date_rows) {
                 let selected = self.shell.selected_day.as_deref() == Some(day.day_key.as_str());
                 self.fill(8.0, y, sidebar - 16.0, 44.0, if selected { SELECTED } else { SURFACE });
                 self.list.hits.push(HitCmd {
@@ -504,36 +506,28 @@ impl Pen<'_> {
                 if self.shell.is_sample() {
                     self.text(content_x, self.metrics.header_height() + 92.0, copy::SAMPLE_TRASH_DISABLED, 12.0, SECONDARY);
                 }
-                let mut card_y = self.metrics.header_height() + 120.0;
-                if let Some(normal) = &day.normal_group {
-                    let height = normal_card_height(self.metrics.height);
-                    let columns = normal_card_columns(content_w, normal.member_ids.len());
-                    self.text(
-                        content_x,
-                        card_y,
-                        format!(
-                            "{} · {} 张 · {} 列",
-                            pages::group_kind_label(GroupKind::Normal),
-                            normal.member_ids.len(),
-                            columns
-                        ),
-                        14.0,
-                        TEXT,
-                    );
-                    self.hit(content_x, card_y + 24.0, content_w, height, ControlId::OpenGroup(normal.group_id.clone()));
-                    card_y += height + 48.0;
+                let card_top = self.metrics.header_height() + 120.0;
+                let normal = day.normal_group.is_some();
+                let groups = day.groups();
+                let offset = self.shell.group_offset.min(view.rows(groups.len(), normal).saturating_sub(view.card_rows));
+                let card_w = similar_card_width(content_w, day.similar_groups.len(), narrow);
+                let collage = similar_collage_height(self.metrics.height);
+                for (index, group) in groups.iter().enumerate() {
+                    let row = view.row_for(index, normal);
+                    if row < offset || row >= offset + view.card_rows { continue; }
+                    let y = card_top + (row - offset) as f64 * view.row_height;
+                    let (x, width, height, label) = if normal && index == 0 {
+                        (content_x, content_w, normal_card_height(self.metrics.height), format!("{} · {} 张 · {} 列", pages::group_kind_label(GroupKind::Normal), group.member_ids.len(), normal_card_columns(content_w, group.member_ids.len())))
+                    } else {
+                        let similar = index - usize::from(normal);
+                        let x = content_x + (similar % view.columns) as f64 * (card_w + similar_grid_gap(narrow));
+                        (x, card_w, collage, format!("{} {:02} · {} 张", copy::SIMILAR_PHOTOS, similar + 1, group.member_ids.len()))
+                    };
+                    self.fill(x, y + 24.0, width, height, if self.shell.group_focus == Some(index) { SELECTED } else { SURFACE });
+                    self.push_hit(HitCmd { x, y: y + 24.0, width, height, id: ControlId::OpenGroup(group.group_id.clone()) });
+                    self.text(x + 8.0, y + 32.0, label, 13.0, TEXT);
                 }
-                if !day.similar_groups.is_empty() {
-                    let card_w = similar_card_width(content_w, day.similar_groups.len(), narrow);
-                    let collage = similar_collage_height(self.metrics.height);
-                    self.text(content_x, card_y, format!("{} · {} 组", copy::SIMILAR_PHOTOS, day.similar_groups.len()), 14.0, TEXT);
-                    let mut x = content_x;
-                    for (index, group) in day.similar_groups.iter().enumerate() {
-                        self.hit(x, card_y + 24.0, card_w, collage, ControlId::OpenGroup(group.group_id.clone()));
-                        self.text(x + 8.0, card_y + 32.0, format!("相似组 {:02}", index + 1), 13.0, TEXT);
-                        x += card_w + 18.0;
-                    }
-                }
+
             }
         }
     }

@@ -124,8 +124,19 @@ impl ApplicationHandler for App {
                         }
                     }
                 };
-                if lines != 0 && self.shell.dialog.is_some() {
-                    self.shell.scroll_trash(lines);
+                if lines != 0 {
+                    if self.shell.dialog.is_some() {
+                        self.shell.scroll_trash(lines);
+                    } else if self.shell.route == pickpick_core::AppRoute::Groups {
+                        if let Some(gpu) = &self.gpu {
+                            let scale = self.scale();
+                            let size = gpu.window.inner_size();
+                            let width = size.width as f64 / scale;
+                            self.shell.set_group_viewport(width, size.height as f64 / scale);
+                            let dates = self.cursor.x / scale < pickpick_rules::library_sidebar_width(pickpick_rules::library_is_narrow(width));
+                            self.shell.scroll_groups(dates, lines);
+                        }
+                    }
                 }
             }
             WindowEvent::CursorMoved { position, .. } => {
@@ -264,6 +275,7 @@ impl App {
         let scale = gpu.window.scale_factor();
         let dip_w = size.width as f64 / scale;
         let dip_h = size.height as f64 / scale;
+        self.shell.set_group_viewport(dip_w, dip_h);
         let list = present(&self.shell, dip_w, dip_h);
         let overlay = raster(&list, size.width, size.height, scale, &mut self.font_system, &mut self.swash);
         let mut uploads = [None, None];

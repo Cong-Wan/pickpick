@@ -24,7 +24,7 @@ use pickpick_platform::{
     scan_directory, system_folder_dialog, verify_library, DirectoryIdentity, ImportZone, ScanOptions, ScannedLibrary, TrackedSource,
 };
 use pickpick_rules::{
-    map_blank_click, map_key, DialogKind, InputAction, InputContext, LogicalKey, Modifiers, PressCommit, PressContext,
+    library_content_width, similar_collage_height, similar_grid_columns, map_blank_click, map_key, DialogKind, InputAction, InputContext, LogicalKey, Modifiers, PressCommit, PressContext,
     ReviewKeyDecision, Route, TemplateSide,
 };
 
@@ -33,6 +33,7 @@ use crate::canvas::{
 };
 use crate::copy::{DROP_EMPTY, DROP_FOLDER, DROP_ONE, DROP_UNREADABLE, RAW_DEVELOP_FAILED, SAMPLE_MARK_ONLY};
 use crate::samples::{self, accepted, preset_snapshot, request_for};
+use crate::theme::{Metrics, INITIAL_WIDTH, INITIAL_HEIGHT};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ControlId {
@@ -195,6 +196,41 @@ struct ArmedPointer {
     context: PressContext,
 }
 
+/// The header and each card row fit entirely inside the content viewport.
+#[derive(Clone, Copy)]
+pub struct GroupViewport {
+    pub columns: usize,
+    pub date_rows: usize,
+    pub card_rows: usize,
+    pub row_height: f64,
+}
+
+impl GroupViewport {
+    pub fn new(metrics: Metrics) -> Self {
+        let row_height = similar_collage_height(metrics.height) + 48.0;
+        Self {
+            columns: similar_grid_columns(library_content_width(metrics.width), metrics.narrow()),
+            date_rows: (((metrics.height - metrics.header_height() - 76.0) / 48.0).floor() as usize).max(1),
+            card_rows: (((metrics.height - metrics.header_height() - 120.0) / row_height).floor() as usize).max(1),
+            row_height,
+        }
+    }
+
+    pub fn row_for(self, group: usize, normal: bool) -> usize {
+        if normal && group == 0 { 0 } else {
+            usize::from(normal) + (group - usize::from(normal)) / self.columns
+        }
+    }
+
+    pub fn rows(self, count: usize, normal: bool) -> usize {
+        if count == 0 { 0 } else { self.row_for(count - 1, normal) + 1 }
+    }
+}
+
+fn reveal_row(offset: usize, row: usize, visible: usize, total: usize) -> usize {
+    offset.min(row).max((row + 1).saturating_sub(visible)).min(total.saturating_sub(visible))
+}
+
 pub struct Shell {
     pub route: AppRoute,
     pub dialog: Option<AppDialog>,
@@ -209,6 +245,10 @@ pub struct Shell {
     pub snapshot: Option<GroupingSnapshot>,
     pub selected_day: Option<String>,
     pub selected_group: Option<String>,
+    pub date_offset: usize,
+    pub group_offset: usize,
+    pub group_focus: Option<usize>,
+    group_metrics: Metrics,
     pub viewer: ViewerState,
     pub canvas: CanvasView,
     pub source: DisplaySource,
@@ -273,6 +313,10 @@ impl Shell {
             snapshot: None,
             selected_day: None,
             selected_group: None,
+            date_offset: 0,
+            group_offset: 0,
+            group_focus: None,
+            group_metrics: Metrics::new(INITIAL_WIDTH, INITIAL_HEIGHT),
             viewer: ViewerState::default(),
             canvas: CanvasView::default(),
             source: DisplaySource::Jpeg,
@@ -402,6 +446,10 @@ impl Shell {
     }
 
     pub fn on_key(&mut self, key: LogicalKey, modifiers: Modifiers, repeat: bool, pressed: bool) {
+        if self.route == AppRoute::Groups && self.dialog.is_none() && !modifiers.ctrl && !modifiers.alt && self.navigate_groups(key, pressed, repeat) {
+            self.press.cancel();
+            return;
+        }
         let context = self.input_context();
         let recorded = self.press_context();
         if pressed {
@@ -421,6 +469,98 @@ impl Shell {
         } else if let Some(action) = self.press.key_up(&recorded) {
             self.apply_input(action);
         }
+    }
+
+    pub fn set_group_viewport(&mut self, width: f64, height: f64) {
+        let metrics = Metrics::new(width, height);
+        if metrics == self.group_metrics { return; }
+        self.group_metrics = metrics;
+        self.reveal_group_focus();
+    }
+
+    pub fn scroll_groups(&mut self, dates: bool, delta: i32) {
+        if self.route != AppRoute::Groups || self.dialog.is_some() { return; }
+        let view = GroupViewport::new(self.group_metrics);
+        let Some(snapshot) = &self.snapshot else { return; };
+        if dates {
+            self.date_offset = self.date_offset.saturating_add_signed(delta as isize)
+                .min(snapshot.days.len().saturating_sub(view.date_rows));
+        } else if let Some(day) = snapshot.days.iter().find(|day| Some(&day.day_key) == self.selected_day.as_ref()) {
+            self.group_offset = self.group_offset.saturating_add_signed(delta as isize)
+                .min(view.rows(day.groups().len(), day.normal_group.is_some()).saturating_sub(view.card_rows));
+        }
+        self.cancel_pointer();
+    }
+
+    fn select_day(&mut self, day: String) {
+        if self.snapshot.as_ref().is_some_and(|snapshot| snapshot.days.iter().any(|entry| entry.day_key == day)) {
+            if self.selected_day.as_ref() != Some(&day) {
+                self.group_offset = 0;
+                self.selected_group = None;
+            }
+            self.selected_day = Some(day);
+            self.group_focus = None;
+            self.reveal_group_focus();
+        }
+    }
+
+    fn reveal_group_focus(&mut self) {
+        let view = GroupViewport::new(self.group_metrics);
+        let Some(snapshot) = &self.snapshot else { return; };
+        if let Some(index) = snapshot.days.iter().position(|day| Some(&day.day_key) == self.selected_day.as_ref()) {
+            self.date_offset = reveal_row(self.date_offset, index, view.date_rows, snapshot.days.len());
+            let day = &snapshot.days[index];
+            let count = day.groups().len();
+            if let Some(focus) = self.group_focus.filter(|_| count > 0) {
+                let focus = focus.min(count - 1);
+                self.group_focus = Some(focus);
+                self.group_offset = reveal_row(self.group_offset, view.row_for(focus, day.normal_group.is_some()), view.card_rows, view.rows(count, day.normal_group.is_some()));
+            } else {
+                self.group_focus = None;
+                self.group_offset = self.group_offset.min(view.rows(count, day.normal_group.is_some()).saturating_sub(view.card_rows));
+            }
+        }
+    }
+
+    fn navigate_groups(&mut self, key: LogicalKey, pressed: bool, repeat: bool) -> bool {
+        if !matches!(key, LogicalKey::Tab | LogicalKey::Up | LogicalKey::Down | LogicalKey::Left | LogicalKey::Right | LogicalKey::Enter) { return false; }
+        let Some(snapshot) = &self.snapshot else { return true; };
+        let Some(day_index) = snapshot.days.iter().position(|day| Some(&day.day_key) == self.selected_day.as_ref()) else { return true; };
+        let day = &snapshot.days[day_index];
+        let groups = day.groups();
+        if key == LogicalKey::Enter {
+            if !pressed {
+                if let Some(group) = self.group_focus.and_then(|index| groups.get(index)) {
+                    let id = group.group_id.clone();
+                    self.open_group(&id);
+                } else if !groups.is_empty() {
+                    self.group_focus = Some(0);
+                    self.reveal_group_focus();
+                }
+            }
+            return true;
+        }
+        if !pressed { return true; }
+        if key == LogicalKey::Tab && !repeat {
+            self.group_focus = if self.group_focus.is_some() || groups.is_empty() { None } else { Some(0) };
+        } else if let Some(focus) = self.group_focus {
+            let columns = GroupViewport::new(self.group_metrics).columns;
+            let delta = match key {
+                LogicalKey::Left => -1,
+                LogicalKey::Right => 1,
+                LogicalKey::Up => -(columns as isize),
+                LogicalKey::Down => columns as isize,
+                _ => 0,
+            };
+            self.group_focus = Some(focus.saturating_add_signed(delta).min(groups.len().saturating_sub(1)));
+        } else if matches!(key, LogicalKey::Up | LogicalKey::Down) {
+            let index = day_index.saturating_add_signed(if key == LogicalKey::Up { -1 } else { 1 }).min(snapshot.days.len() - 1);
+            self.select_day(snapshot.days[index].day_key.clone());
+        } else if key == LogicalKey::Right && !groups.is_empty() {
+            self.group_focus = Some(0);
+        }
+        self.reveal_group_focus();
+        true
     }
 
     pub fn on_blank(&mut self) {
@@ -689,12 +829,7 @@ impl Shell {
             ControlId::Back => self.apply_input(InputAction::Back),
             ControlId::SwitchPreview => self.switch_mode(LibraryMode::Preview),
             ControlId::SwitchPick => self.switch_mode(LibraryMode::Pick),
-            ControlId::SelectDay(day) => {
-                if self.snapshot.as_ref().map(|item| item.days.iter().any(|entry| entry.day_key == day)) == Some(true) {
-                    self.selected_day = Some(day);
-                    self.selected_group = None;
-                }
-            }
+            ControlId::SelectDay(day) => self.select_day(day),
             ControlId::OpenGroup(group_id) => self.open_group(&group_id),
             ControlId::TrashOpen => self.open_trash(),
             ControlId::Decide(decision) => self.apply_input(InputAction::Decide(decision)),
@@ -854,6 +989,9 @@ impl Shell {
         self.snapshot = None;
         self.selected_day = None;
         self.selected_group = None;
+        self.date_offset = 0;
+        self.group_offset = 0;
+        self.group_focus = None;
         self.viewer = ViewerState::default();
         self.canvas = CanvasView::default();
         self.source = DisplaySource::Jpeg;
@@ -1066,6 +1204,8 @@ impl Shell {
             return;
         };
         let review = group.to_review_group();
+        self.group_focus = day.groups().iter().position(|item| item.group_id == group_id);
+        self.reveal_group_focus();
         self.selected_group = Some(group_id.to_string());
         self.show_auto_kept = false;
         self.auto_kept_name = None;
