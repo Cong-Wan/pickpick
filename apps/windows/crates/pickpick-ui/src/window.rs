@@ -17,6 +17,7 @@ use winit::event_loop::{ActiveEventLoop, EventLoop};
 use winit::keyboard::{Key, ModifiersState, NamedKey};
 use winit::window::{Theme, Window, WindowId};
 
+use crate::canvas::{rgba_len, resize_rgba, OriginalRequestKey, TextureSlot};
 use crate::present::{present, DisplayList, IconKind};
 use crate::session::{Shell, ShellEffect};
 use crate::theme::{is_cjk, Srgb, FONT_CJK, FONT_LATIN, INITIAL_HEIGHT, INITIAL_WIDTH, MIN_HEIGHT, MIN_WIDTH};
@@ -44,7 +45,7 @@ struct App {
     dragging: bool,
     last_click: Option<(Instant, PhysicalPosition<f64>)>,
     photo_textures: [Option<wgpu::Texture>; 2],
-    photo_stamps: [String; 2],
+    photo_stamps: [Option<TextureStamp>; 2],
 }
 
 pub fn run() -> Result<(), String> {
@@ -60,7 +61,7 @@ pub fn run() -> Result<(), String> {
         dragging: false,
         last_click: None,
         photo_textures: [None, None],
-        photo_stamps: [String::new(), String::new()],
+        photo_stamps: [None, None],
     };
     event_loop.run_app(&mut app).map_err(|error| error.to_string())
 }
@@ -276,34 +277,30 @@ impl App {
         let dip_w = size.width as f64 / scale;
         let dip_h = size.height as f64 / scale;
         self.shell.set_group_viewport(dip_w, dip_h);
-        let list = present(&self.shell, dip_w, dip_h);
-        let overlay = raster(&list, size.width, size.height, scale, &mut self.font_system, &mut self.swash);
-        let mut uploads = [None, None];
-        for slot in 0..2 {
-            let stamp = texture_stamp(&self.shell.slots[slot]);
-            if self.shell.slots[slot].rgba.is_none() {
-                self.photo_textures[slot] = None;
-                self.photo_stamps[slot] = stamp;
+        let gpu = self.gpu.as_ref().expect("gpu");
+        for index in 0..2 {
+            let slot = &self.shell.slots[index];
+            let stamp = texture_stamp(slot);
+            if stamp.is_none() || !matches!(self.shell.route, pickpick_core::AppRoute::Preview | pickpick_core::AppRoute::Review) {
+                self.photo_textures[index] = None;
+                self.photo_stamps[index] = None;
                 continue;
             }
-            if self.photo_stamps[slot] != stamp || self.photo_textures[slot].is_none() {
-                if let Some(rgba) = &self.shell.slots[slot].rgba {
-                    uploads[slot] = Some((rgba.clone(), self.shell.slots[slot].width, self.shell.slots[slot].height, stamp));
+            if self.photo_stamps[index] == stamp && self.photo_textures[index].is_some() { continue; }
+            self.photo_textures[index] = None;
+            self.photo_stamps[index] = None;
+            match upload_photo(&gpu.device, &gpu.queue, slot.rgba.as_deref().unwrap_or_default(), slot.width, slot.height) {
+                Ok(texture) => {
+                    self.photo_textures[index] = Some(texture);
+                    self.photo_stamps[index] = stamp;
                 }
+                Err(message) => self.shell.fail_texture(index, message),
             }
         }
-        for slot in 0..2 {
-            if let Some((_, _, _, stamp)) = &uploads[slot] {
-                self.photo_stamps[slot] = stamp.clone();
-            }
-        }
-        let mut photos = std::mem::take(&mut self.photo_textures);
+        let list = present(&self.shell, dip_w, dip_h);
+        let overlay = raster(&list, size.width, size.height, scale, &mut self.font_system, &mut self.swash);
+        let photos = std::mem::take(&mut self.photo_textures);
         let gpu = self.gpu.as_mut().expect("gpu");
-        for slot in 0..2 {
-            if let Some((rgba, width, height, _)) = uploads[slot].take() {
-                photos[slot] = Some(upload_texture(gpu, &rgba, width, height));
-            }
-        }
         let frame = match gpu.surface.get_current_texture() {
             Ok(frame) => frame,
             Err(_) => {
@@ -384,7 +381,7 @@ impl Gpu {
             &wgpu::DeviceDescriptor {
                 label: Some("pickpick"),
                 required_features: wgpu::Features::empty(),
-                required_limits: wgpu::Limits::default(),
+                required_limits: wgpu::Limits { max_texture_dimension_2d: adapter.limits().max_texture_dimension_2d, ..wgpu::Limits::default() },
                 memory_hints: wgpu::MemoryHints::default(),
             },
             None,
@@ -547,20 +544,42 @@ fn f32_bytes(data: &[f32; 24]) -> Vec<u8> {
     bytes
 }
 
-fn texture_stamp(slot: &crate::canvas::TextureSlot) -> String {
-    let Some(key) = slot.key.as_ref() else {
-        return String::new();
-    };
-    format!(
-        "{}:{}:{:?}:{:?}:{}:{}:{}",
-        key.revision, key.photo_id, key.source, key.role, slot.width, slot.height, slot.decodes
-    )
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TextureStamp {
+    key: OriginalRequestKey,
+    pixel_version: u64,
 }
 
-fn upload_texture(gpu: &Gpu, rgba: &[u8], width: u32, height: u32) -> wgpu::Texture {
-    let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
+pub fn texture_stamp(slot: &TextureSlot) -> Option<TextureStamp> {
+    slot.rgba.as_ref()?;
+    Some(TextureStamp { key: slot.key.clone()?, pixel_version: slot.pixel_version })
+}
+
+pub fn upload_photo(device: &wgpu::Device, queue: &wgpu::Queue, rgba: &[u8], width: u32, height: u32) -> Result<wgpu::Texture, String> {
+    if rgba_len(width, height) != Some(rgba.len()) { return Err("图像像素尺寸无效".to_string()); }
+    let limit = device.limits().max_texture_dimension_2d;
+    let scaled;
+    let (rgba, width, height) = if width.max(height) > limit {
+        scaled = resize_rgba(rgba, width, height, limit)?;
+        (scaled.2.as_slice(), scaled.0, scaled.1)
+    } else {
+        (rgba, width, height)
+    };
+    device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+    device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let texture = upload_texture(device, queue, rgba, width, height);
+    let validation = pollster::block_on(device.pop_error_scope());
+    let memory = pollster::block_on(device.pop_error_scope());
+    if let Some(error) = validation.or(memory) {
+        return Err(format!("图像上传失败：{error}"));
+    }
+    Ok(texture)
+}
+
+fn upload_texture(device: &wgpu::Device, queue: &wgpu::Queue, rgba: &[u8], width: u32, height: u32) -> wgpu::Texture {
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("photo"),
-        size: wgpu::Extent3d { width: width.max(1), height: height.max(1), depth_or_array_layers: 1 },
+        size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
         mip_level_count: 1,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
@@ -568,26 +587,17 @@ fn upload_texture(gpu: &Gpu, rgba: &[u8], width: u32, height: u32) -> wgpu::Text
         usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
         view_formats: &[],
     });
-    gpu.queue.write_texture(
-        wgpu::ImageCopyTexture {
-            texture: &texture,
-            mip_level: 0,
-            origin: wgpu::Origin3d::ZERO,
-            aspect: wgpu::TextureAspect::All,
-        },
+    queue.write_texture(
+        wgpu::ImageCopyTexture { texture: &texture, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
         rgba,
-        wgpu::ImageDataLayout {
-            offset: 0,
-            bytes_per_row: Some(width.max(1) * 4),
-            rows_per_image: Some(height.max(1)),
-        },
-        wgpu::Extent3d { width: width.max(1), height: height.max(1), depth_or_array_layers: 1 },
+        wgpu::ImageDataLayout { offset: 0, bytes_per_row: Some(width * 4), rows_per_image: Some(height) },
+        wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
     );
     texture
 }
 
 fn rgba_texture(gpu: &Gpu, rgba: &[u8], width: u32, height: u32) -> wgpu::Texture {
-    upload_texture(gpu, rgba, width, height)
+    upload_texture(&gpu.device, &gpu.queue, rgba, width, height)
 }
 
 fn clip_rect(hole: &crate::present::RectCmd, width: u32, height: u32, scale: f64) -> (u32, u32, u32, u32) {

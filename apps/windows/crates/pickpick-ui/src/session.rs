@@ -58,6 +58,7 @@ pub enum ControlId {
     ZoomIn,
     ZoomOut,
     Fit,
+    RetryImage(usize),
     Rotate,
     SetSource(DisplaySource),
     ToggleLike,
@@ -837,6 +838,11 @@ impl Shell {
             ControlId::ZoomIn => self.apply_input(InputAction::ZoomIn),
             ControlId::ZoomOut => self.apply_input(InputAction::ZoomOut),
             ControlId::Fit => self.apply_input(InputAction::Fit),
+            ControlId::RetryImage(index) => {
+                if let Some(slot) = self.slots.get_mut(index) {
+                    if slot.failure.is_some() { slot.invalidate(); self.sync_slots(); }
+                }
+            }
             ControlId::Rotate => self.rotate(),
             ControlId::SetSource(source) => self.set_source(source),
             ControlId::ToggleLike => self.apply_input(InputAction::ToggleLike),
@@ -2056,7 +2062,9 @@ impl Shell {
         }) {
             return Some(format!("{} 的图像槽位顺序不一致，不能标记待删除", self.display_name(photo_id)));
         }
-        if key.revision != self.revision.0 || key.photo_id != photo_id || key.source != source || slot.rgba.is_none() || slot.failure.is_some() {
+        if key.library_id != photo.library_id || key.revision != self.revision.0 || key.photo_id != photo_id || key.source != source
+            || key.content_version != source_file(photo, source).map(|file| file.content_version).unwrap_or(0)
+            || slot.rgba.is_none() || slot.failure.is_some() {
             return Some(format!("{} 的图像槽位、来源或修订不一致，不能标记待删除", self.display_name(photo_id)));
         }
         None
@@ -2289,6 +2297,15 @@ impl Shell {
         }
     }
 
+    pub fn fail_texture(&mut self, index: usize, message: String) {
+        let Some(slot) = self.slots.get_mut(index) else { return; };
+        if let Some(key) = &slot.key {
+            self.image_blocked.insert(key.photo_id.clone());
+        }
+        slot.clear_pixels();
+        slot.failure = Some(message);
+    }
+
     fn sync_slots(&mut self) {
         let plan = self.slot_plan();
         for index in 0..2 {
@@ -2304,19 +2321,17 @@ impl Shell {
             if same {
                 continue;
             }
+            self.slots[index].clear_pixels();
             let photo_id = item.key.photo_id.clone();
             let loaded = load_requested(&item.photo, item.source, |path| {
                 fs::read(path).map_err(|_| format!("无法读取 JPG 原图：{path}"))
             });
-            match &loaded {
-                Ok(_) => {
-                    self.image_blocked.remove(&photo_id);
-                }
-                Err(_) => {
-                    self.image_blocked.insert(photo_id);
-                }
-            }
             self.slots[index].ensure(item.key, || loaded);
+            if self.slots[index].rgba.is_some() {
+                self.image_blocked.remove(&photo_id);
+            } else {
+                self.image_blocked.insert(photo_id);
+            }
         }
         self.apply_saved_rotation();
     }
@@ -2376,6 +2391,8 @@ impl Shell {
             };
             plan[index] = Some(SlotPlan {
                 key: OriginalRequestKey {
+                    library_id: photo.library_id.clone(),
+                    content_version: source_file(&photo, source).map(|file| file.content_version).unwrap_or(0),
                     revision: self.revision.0,
                     photo_id: id.clone(),
                     source,

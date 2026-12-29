@@ -6,6 +6,8 @@
 //! 换照片、换源、失效或移入回收站时先把纹理清掉，再解码。
 //! 指定 JPG 失败就停在 JPG，不打开 RAW。指定 RAW 失败不改用内嵌 JPEG 或配对 JPG。
 
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use pickpick_core::{compute_histogram, FileKind, PhotoAsset, SourceFile, RgbHistogram, SampleFrame, HISTOGRAM_BOX_HEIGHT, HISTOGRAM_BOX_WIDTH};
 use pickpick_ffi::{decode_jpeg_bytes, decode_still_bytes, develop_raw_display, JpegImage};
 use pickpick_rules::histogram_anchor;
@@ -16,6 +18,7 @@ pub const ZOOM_FIT: f64 = 1.0;
 pub const ZOOM_STEP: f64 = 0.5;
 pub const ZOOM_MAX: f64 = 5.0;
 const HISTOGRAM_LONG_EDGE: u32 = 512;
+static PIXEL_CLOCK: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DisplaySource {
@@ -32,6 +35,8 @@ pub enum DisplayRole {
 /// 不含窗口宽高，也不含缩放。同一张照片放大时键不变，因此不重新解码。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OriginalRequestKey {
+    pub library_id: String,
+    pub content_version: u64,
     pub revision: u128,
     pub photo_id: String,
     pub source: DisplaySource,
@@ -54,6 +59,7 @@ pub struct TextureSlot {
     pub failure: Option<String>,
     pub histogram: Option<RgbHistogram>,
     pub decodes: u32,
+    pub pixel_version: u64,
 }
 
 impl Default for TextureSlot {
@@ -66,6 +72,7 @@ impl Default for TextureSlot {
             failure: None,
             histogram: None,
             decodes: 0,
+            pixel_version: 0,
         }
     }
 }
@@ -77,6 +84,7 @@ impl TextureSlot {
         self.height = 0;
         self.failure = None;
         self.histogram = None;
+        self.pixel_version = 0;
     }
 
     pub fn invalidate(&mut self) {
@@ -94,9 +102,12 @@ impl TextureSlot {
         }
         self.clear_pixels();
         self.key = Some(key);
-        self.decodes += 1;
-        match load() {
+        self.decodes = self.decodes.saturating_add(1);
+        match load().and_then(|image| {
+            if rgba_len(image.width, image.height) == Some(image.rgba.len()) { Ok(image) } else { Err("图像像素尺寸无效".to_string()) }
+        }) {
             Ok(image) => {
+                self.pixel_version = PIXEL_CLOCK.fetch_add(1, Ordering::Relaxed);
                 self.histogram = Some(histogram_of(&image));
                 self.width = image.width;
                 self.height = image.height;
@@ -181,7 +192,7 @@ fn is_still_name(name: &str) -> bool {
 /// 显示显影的长边上限。0 表示不缩小；这里固定 2048，避免整幅传感器像素留在界面槽位。
 pub const RAW_DISPLAY_LONG_EDGE: i32 = 2048;
 
-/// 只打开请求的那一侧。JPG 失败不会去读 `raw_path`。
+/// 只打开请求的那一侧。JPG 失败不会读取 RAW。
 pub fn load_requested<F>(photo: &PhotoAsset, source: DisplaySource, mut open: F) -> Result<RgbaImage, String>
 where
     F: FnMut(&str) -> Result<Vec<u8>, String>,
@@ -216,7 +227,7 @@ where
                     format!("{RAW_DEVELOP_FAILED}：{message}")
                 }
             })?;
-            if image.rgba.len() != image.width as usize * image.height as usize * 4 {
+            if rgba_len(image.width, image.height) != Some(image.rgba.len()) {
                 return Err(RAW_DEVELOP_FAILED.to_string());
             }
             Ok(RgbaImage {
@@ -294,27 +305,40 @@ fn histogram_of(image: &RgbaImage) -> RgbHistogram {
     compute_histogram(&rgba, width, height)
 }
 
+pub fn rgba_len(width: u32, height: u32) -> Option<usize> {
+    if width == 0 || height == 0 { return None; }
+    (width as usize).checked_mul(height as usize)?.checked_mul(4)
+}
+
 pub fn downsample(image: &RgbaImage, long_edge: u32) -> (u32, u32, Vec<u8>) {
-    let source_long = image.width.max(image.height).max(1);
-    if source_long <= long_edge || image.width == 0 || image.height == 0 {
-        return (image.width, image.height, image.rgba.clone());
+    resize_rgba(&image.rgba, image.width, image.height, long_edge).unwrap_or_default()
+}
+
+pub fn resize_rgba(pixels: &[u8], source_width: u32, source_height: u32, long_edge: u32) -> Result<(u32, u32, Vec<u8>), String> {
+    if rgba_len(source_width, source_height) != Some(pixels.len()) || long_edge == 0 {
+        return Err("图像像素尺寸无效".to_string());
+    }
+    let source_long = source_width.max(source_height);
+    if source_long <= long_edge {
+        return Ok((source_width, source_height, pixels.to_vec()));
     }
     let scale = f64::from(long_edge) / f64::from(source_long);
-    let width = ((f64::from(image.width) * scale).round() as u32).max(1);
-    let height = ((f64::from(image.height) * scale).round() as u32).max(1);
-    let mut rgba = vec![0u8; width as usize * height as usize * 4];
+    let width = ((f64::from(source_width) * scale).round() as u32).clamp(1, long_edge);
+    let height = ((f64::from(source_height) * scale).round() as u32).clamp(1, long_edge);
+    let size = rgba_len(width, height).ok_or_else(|| "缩放图像尺寸过大".to_string())?;
+    let mut rgba = Vec::new();
+    rgba.try_reserve_exact(size).map_err(|_| "没有足够内存缩放图像".to_string())?;
+    rgba.resize(size, 0);
     for y in 0..height {
-        let source_y = ((u64::from(y) * u64::from(image.height)) / u64::from(height)) as u32;
+        let source_y = ((u64::from(y) * u64::from(source_height)) / u64::from(height)) as usize;
         for x in 0..width {
-            let source_x = ((u64::from(x) * u64::from(image.width)) / u64::from(width)) as u32;
-            let from = ((source_y as usize * image.width as usize) + source_x as usize) * 4;
-            let to = ((y as usize * width as usize) + x as usize) * 4;
-            if from + 3 < image.rgba.len() && to + 3 < rgba.len() {
-                rgba[to..to + 4].copy_from_slice(&image.rgba[from..from + 4]);
-            }
+            let source_x = ((u64::from(x) * u64::from(source_width)) / u64::from(width)) as usize;
+            let from = (source_y * source_width as usize + source_x) * 4;
+            let to = (y as usize * width as usize + x as usize) * 4;
+            rgba[to..to + 4].copy_from_slice(&pixels[from..from + 4]);
         }
     }
-    (width, height, rgba)
+    Ok((width, height, rgba))
 }
 
 #[cfg(test)]
@@ -366,6 +390,8 @@ mod tests {
     #[test]
     fn zoom_does_not_change_the_request_key_or_decode_again() {
         let key = OriginalRequestKey {
+            library_id: "lib".to_string(),
+            content_version: 3,
             revision: 7,
             photo_id: "4138".to_string(),
             source: DisplaySource::Jpeg,
@@ -396,6 +422,8 @@ mod tests {
     fn changing_photo_clears_the_previous_texture_before_load() {
         let mut slot = TextureSlot::default();
         let first = OriginalRequestKey {
+            library_id: "lib".to_string(),
+            content_version: 3,
             revision: 1,
             photo_id: "4138".to_string(),
             source: DisplaySource::Jpeg,
@@ -409,6 +437,8 @@ mod tests {
             })
         });
         let second = OriginalRequestKey {
+            library_id: "lib".to_string(),
+            content_version: 3,
             revision: 1,
             photo_id: "4139".to_string(),
             source: DisplaySource::Jpeg,

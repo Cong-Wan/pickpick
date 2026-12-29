@@ -906,7 +906,7 @@ impl Pen<'_> {
         }
         if let Some(message) = &texture.failure {
             self.text(rect.0 + 24.0, rect.1 + rect.3 / 2.0, message.clone(), 13.0, SECONDARY);
-            self.text(rect.0 + 24.0, rect.1 + rect.3 / 2.0 + 24.0, "重试", 13.0, ACCENT);
+            self.button(rect.0 + 24.0, rect.1 + rect.3 / 2.0 + 24.0, 88.0, "重试", ControlId::RetryImage(slot), false);
         }
         if let Some(histogram) = &texture.histogram {
             let (x, y) = histogram_origin(rect.0, rect.1);
