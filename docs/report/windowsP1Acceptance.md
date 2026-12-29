@@ -158,3 +158,11 @@ Release `scripts/windows/build.ps1 -Configuration Release` 通过，`c_api.cpp` 
 Debug 原生与 Rust 构建、`verify.ps1 -Configuration Debug` 均通过。`.tmp/p1-24-sol/run.ps1`（`run3.log`）运行独立副本，进程峰值工作集 630505472 字节（含分析、驱动、扫描及显示）。9504×6336 JPEG 解码估算 482433179 字节，实际可见 240869376 字节。30000×30000 声明尺寸的独立 JPEG 头在解码前被拒，预计 6867 MiB。双图仅驻留两幅共 53895168 字节。八张副本快速往返 42 次，43 次解码且第二槽始终为空。1000 张同日副本，预计 2428 MiB，选择选片后约 91 ms 停在失败页，已分析为 0，无快照发布；两张真实分析仍产生相似组。
 
 未测：真实相机 RAW 的实际工作集与显存、各阶段实际分配器峰值、超额双图实机、大图库长时间反复打开。GPU 与 CPU 是独立估算，驱动隐式分配和后台系统内存不在这些计数中。当前仍为同步翻页，后台排队见 19。
+
+提交 `3e7e9a1`。
+
+## 22　回收凭据拥有的 PIDL 与句柄各释放一次
+
+状态：正常 Shell 路径通过。当前实现只接收 `SHGetIDListFromObject` 新分配的绝对 PIDL，使用作用域所有者与 `CoTaskMemFree`。由 `ILGetSize` 取大小并验证字节边界、子项长度和唯一末尾终止符，重绑定前再次验证，空项或截断均停止。审核还发现 PreDeleteItem 对借入的副本句柄临时构造拥有者，原临时值析构会提前关闭句柄。改为在 STA 调用存续期间借用外层句柄，核对结束后只由外层关闭。
+
+`build.ps1 -Configuration Debug`、`verify.ps1 -Configuration Debug -ShellCopies` 返回 0，日志 `.tmp/p1-22-build.log`、`.tmp/p1-22-check.log`。本轮新建 `trashDrill/0b26472f7b92265bdd8325b906a49684/index`，真实回调 Pre 0x282、Post 0x270008，回收凭据重绑定和原件归位通过。成对、单侧、同名冲突、硬链接拒绝、重启显式放回、根目录变化拒绝均通过。没有枚举或清空历史回收项。未实测系统强制绑定失败、空回收站和回调丢失；重解析点创建报 1314，权限所限。

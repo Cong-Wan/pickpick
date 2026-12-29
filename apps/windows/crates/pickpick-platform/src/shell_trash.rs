@@ -25,7 +25,7 @@ use windows_sys::Win32::System::Com::{
 };
 use windows_sys::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows_sys::Win32::UI::Shell::{
-    ILFree, SHCreateItemFromIDList, SHCreateItemFromParsingName, SHGetIDListFromObject, SIGDN_DESKTOPABSOLUTEPARSING,
+    ILGetSize, SHCreateItemFromIDList, SHCreateItemFromParsingName, SHGetIDListFromObject, SIGDN_DESKTOPABSOLUTEPARSING,
 };
 
 use crate::identity::FileIdentity;
@@ -151,7 +151,7 @@ impl Drop for OwnedHandle {
 struct SinkState {
     expected_path: String,
     expected: CopyExpectation,
-    handle: HANDLE,
+    handle: *const OwnedHandle,
     pre_count: u32,
     post_count: u32,
     pre_flags: u32,
@@ -270,7 +270,7 @@ fn recycle_on_sta(expected: CopyExpectation) -> ShellCopyOutcome {
     let mut state = SinkState {
         expected_path: normalize_path(&expected.final_path),
         expected: expected.clone(),
-        handle: handle.0,
+        handle: &handle,
         pre_count: 0,
         post_count: 0,
         pre_flags: 0,
@@ -302,8 +302,6 @@ fn recycle_on_sta(expected: CopyExpectation) -> ShellCopyOutcome {
         }
         Err(message) => {
             if copy_gone || state.new_pidl.is_empty() && state.post_count > 0 {
-                ShellCopyOutcome::Unverified(message)
-            } else if copy_gone {
                 ShellCopyOutcome::Unverified(message)
             } else {
                 ShellCopyOutcome::Untouched(message)
@@ -422,9 +420,7 @@ fn rebind_and_verify(state: &SinkState) -> Result<(), String> {
 }
 
 unsafe fn rebind_pidl(bytes: &[u8]) -> Result<ComPtr, String> {
-    if bytes.len() < 2 {
-        return Err("回收项 PIDL 为空".to_string());
-    }
+    validate_pidl(bytes)?;
     let mut item: *mut c_void = std::ptr::null_mut();
     let hr = SHCreateItemFromIDList(bytes.as_ptr().cast(), &IID_SHELL_ITEM, &mut item);
     if hr < 0 || item.is_null() {
@@ -533,13 +529,11 @@ unsafe extern "system" fn sink_pre_delete(this: *mut c_void, flags: u32, item: *
             return E_FAIL;
         }
     }
-    if verify_open_copy(&OwnedHandle(state.handle), &state.expected).is_err() {
+    // The STA call owns this handle until perform_delete returns.
+    if verify_open_copy(&*state.handle, &state.expected).is_err() {
         state.rejected = Some("提交前副本身份已变化".to_string());
-        // 句柄由外层 OwnedHandle 关闭，这里不能把包装掉。
-        std::mem::forget(OwnedHandle(state.handle));
         return E_FAIL;
     }
-    std::mem::forget(OwnedHandle(state.handle));
     S_OK
 }
 
@@ -692,39 +686,37 @@ unsafe fn display_name(item: *mut c_void) -> Result<String, String> {
 }
 
 unsafe fn owned_pidl(item: *mut c_void) -> Result<Vec<u8>, String> {
-    let mut pidl: *mut ITEMIDLIST = std::ptr::null_mut();
-    let hr = SHGetIDListFromObject(item, &mut pidl);
-    if hr < 0 || pidl.is_null() {
+    // SHGetIDListFromObject returns an owned absolute PIDL. The callback's
+    // IShellItem and the individual SHITEMIDs inside that allocation are borrowed.
+    struct OwnedPidl(*mut ITEMIDLIST);
+    impl Drop for OwnedPidl {
+        fn drop(&mut self) { unsafe { CoTaskMemFree(self.0.cast()) }; }
+    }
+    let mut pidl = OwnedPidl(std::ptr::null_mut());
+    let hr = SHGetIDListFromObject(item, &mut pidl.0);
+    if hr < 0 || pidl.0.is_null() {
         return Err(format!("无法取得回收项 PIDL {hr:#x}"));
     }
-    let bytes = pidl_bytes(pidl);
-    ILFree(pidl);
-    if bytes.len() < 2 {
-        Err("回收项 PIDL 为空".to_string())
-    } else {
-        Ok(bytes)
+    let size = ILGetSize(pidl.0) as usize;
+    if !(4..=1_048_576).contains(&size) {
+        return Err("回收项 PIDL 长度无效".to_string());
     }
+    let bytes = std::slice::from_raw_parts(pidl.0.cast::<u8>(), size);
+    validate_pidl(bytes)?;
+    Ok(bytes.to_vec())
 }
 
-unsafe fn pidl_bytes(pidl: *const ITEMIDLIST) -> Vec<u8> {
-    let mut size = 0usize;
-    let mut cursor = pidl as *const u8;
-    loop {
-        if size > 1_048_576 {
-            break;
-        }
-        let cb = std::ptr::read_unaligned(cursor as *const u16) as usize;
-        if cb == 0 {
-            size += 2;
-            break;
-        }
-        if cb < 2 {
-            break;
-        }
-        size += cb;
-        cursor = cursor.add(cb);
+fn validate_pidl(mut bytes: &[u8]) -> Result<(), String> {
+    if !(4..=1_048_576).contains(&bytes.len()) {
+        return Err("回收项 PIDL 为空或过长".to_string());
     }
-    std::slice::from_raw_parts(pidl as *const u8, size).to_vec()
+    while bytes.len() >= 2 {
+        let size = u16::from_le_bytes([bytes[0], bytes[1]]) as usize;
+        if size == 0 && bytes.len() == 2 { return Ok(()); }
+        if size < 2 || size > bytes.len() - 2 { break; }
+        bytes = &bytes[size..];
+    }
+    Err("回收项 PIDL 不完整，无法核实".to_string())
 }
 
 fn create_operation() -> Result<ComPtr, String> {
