@@ -740,7 +740,7 @@ fn raster_into(
         fill_rect(pixels, width, height, scale, rect.x, rect.y, rect.width, rect.height, rect.color);
     }
     for hole in &list.holes {
-        fill_rect(pixels, width, height, scale, hole.x, hole.y, hole.width, hole.height, Srgb { red: 0, green: 0, blue: 0, alpha: 0 });
+        clear_canvas_hole(pixels, width, height, scale, hole);
     }
     for thumb in &list.thumbnails {
         if let Some(Ok(image)) = &thumb.value {
@@ -848,13 +848,25 @@ fn fill_rect(pixels: &mut [u8], width: u32, height: u32, scale: f64, x: f64, y: 
     }
 }
 
+// Only photo canvases cut through the overlay. Zero glyph coverage must leave its background intact.
+fn clear_canvas_hole(pixels: &mut [u8], width: u32, height: u32, scale: f64, hole: &crate::present::RectCmd) {
+    let left = ((hole.x * scale).floor() as u32).min(width);
+    let top = ((hole.y * scale).floor() as u32).min(height);
+    let right = (((hole.x + hole.width) * scale).ceil() as u32).min(width);
+    let bottom = (((hole.y + hole.height) * scale).ceil() as u32).min(height);
+    for y in top..bottom {
+        for x in left..right {
+            pixels[(y as usize * width as usize + x as usize) * 4 + 3] = 0;
+        }
+    }
+}
+
 fn blend(pixels: &mut [u8], width: u32, x: u32, y: u32, color: Srgb) {
-    let index = ((y as usize * width as usize) + x as usize) * 4;
-    if index + 3 >= pixels.len() {
+    if color.alpha == 0 {
         return;
     }
-    if color.alpha == 0 {
-        pixels[index + 3] = 0;
+    let index = ((y as usize * width as usize) + x as usize) * 4;
+    if index + 3 >= pixels.len() {
         return;
     }
     if color.alpha == 255 {
