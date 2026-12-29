@@ -52,6 +52,7 @@ set(PICKPICK_LIBJPEG_LIB "${PICKPICK_OPENCV_WIN}/x64/vc17/staticlib/libjpeg-turb
 set(PICKPICK_BRIDGE_SOURCES
     bridge/c_api.cpp
     bridge/win_image_source.cpp
+    bridge/wic_still.cpp
 )
 
 function(pickpick_configure_bridge target)
@@ -59,7 +60,7 @@ function(pickpick_configure_bridge target)
         PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/bridge"
         PRIVATE "${PICKPICK_LIBJPEG_INCLUDE}" "${PICKPICK_LIBJPEG_SRC}"
     )
-    target_link_libraries(${target} PUBLIC similarityCore "${PICKPICK_LIBJPEG_LIB}")
+    target_link_libraries(${target} PUBLIC similarityCore "${PICKPICK_LIBJPEG_LIB}" windowscodecs ole32 shlwapi)
     if(MSVC)
         target_compile_options(${target} PRIVATE $<$<COMPILE_LANGUAGE:CXX>:/W4>)
     endif()

@@ -25,6 +25,10 @@
 #include <utility>
 #include <vector>
 
+extern "C" int pickpick_wic_decode(const std::uint8_t* data, std::size_t size, std::uint8_t** outRgb, int* outWidth, int* outHeight,
+                               int* outAlpha);
+extern "C" void pickpick_wic_free(std::uint8_t* rgb);
+
 namespace pickpick::win {
 namespace {
 
@@ -421,6 +425,11 @@ similarity::pixelBuffer deliverRgb(std::vector<std::uint8_t> rgb, int fullWidth,
     return buffer;
 }
 
+bool isStillPath(const std::string& path) {
+    return endsWithFold(path, ".png") || endsWithFold(path, ".webp") || endsWithFold(path, ".avif") || endsWithFold(path, ".heic") ||
+           endsWithFold(path, ".heif");
+}
+
 const similarity::sourceFile* jpegFile(const similarity::photoAsset& asset) {
     for (const similarity::sourceFile& file : asset.files) {
         if (!file.raw && (endsWithFold(file.path, ".jpg") || endsWithFold(file.path, ".jpeg"))) {
@@ -428,6 +437,30 @@ const similarity::sourceFile* jpegFile(const similarity::photoAsset& asset) {
         }
     }
     return nullptr;
+}
+
+const similarity::sourceFile* stillFile(const similarity::photoAsset& asset) {
+    for (const similarity::sourceFile& file : asset.files) {
+        if (!file.raw && isStillPath(file.path)) {
+            return &file;
+        }
+    }
+    return nullptr;
+}
+
+std::vector<std::uint8_t> decodeStill(const std::uint8_t* data, std::size_t size, int& width, int& height) {
+    std::uint8_t* rgb = nullptr;
+    int alpha = 0;
+    const int code = pickpick_wic_decode(data, size, &rgb, &width, &height, &alpha);
+    if (code == 2) {
+        throw similarity::sourceError("此电脑不能解码这种图片");
+    }
+    if (code != 0 || rgb == nullptr || width <= 0 || height <= 0) {
+        throw similarity::sourceError("无法解码图片");
+    }
+    std::vector<std::uint8_t> owned(rgb, rgb + static_cast<std::size_t>(width) * static_cast<std::size_t>(height) * 3);
+    pickpick_wic_free(rgb);
+    return owned;
 }
 
 const similarity::sourceFile* rawFile(const similarity::photoAsset& asset) {
@@ -509,7 +542,7 @@ std::vector<std::uint8_t> encodeRgbJpeg(const std::uint8_t* rgb, int width, int 
 
 bool winImageSource::supports(const similarity::photoAsset& asset, similarity::sourceKind kind) const {
     if (kind == similarity::sourceKind::jpeg) {
-        return jpegFile(asset) != nullptr;
+        return jpegFile(asset) != nullptr || stillFile(asset) != nullptr;
     }
     if (kind == similarity::sourceKind::rawPreview) {
         const similarity::sourceFile* file = rawFile(asset);
@@ -531,16 +564,23 @@ bool winImageSource::supports(const similarity::photoAsset& asset, similarity::s
 similarity::pixelBuffer winImageSource::fetch(const similarity::photoAsset& asset, similarity::sourceKind kind, int maxLongEdge,
                                               int& sourceWidth, int& sourceHeight) {
     if (kind == similarity::sourceKind::jpeg) {
-        const similarity::sourceFile* file = jpegFile(asset);
+        const similarity::sourceFile* jpeg = jpegFile(asset);
+        const similarity::sourceFile* still = jpeg == nullptr ? stillFile(asset) : nullptr;
+        const similarity::sourceFile* file = jpeg != nullptr ? jpeg : still;
         if (file == nullptr) {
             throw similarity::sourceError("来源不存在");
         }
         const std::vector<std::uint8_t> bytes = readFile(file->path);
         int width = 0;
         int height = 0;
-        std::optional<int> exifOrientation;
-        std::vector<std::uint8_t> rgb = decodeJpeg(bytes.data(), bytes.size(), width, height, exifOrientation);
-        rgb = orientRgb(std::move(rgb), width, height, exifOrientation.value_or(1));
+        std::vector<std::uint8_t> rgb;
+        if (still != nullptr) {
+            rgb = decodeStill(bytes.data(), bytes.size(), width, height);
+        } else {
+            std::optional<int> exifOrientation;
+            rgb = decodeJpeg(bytes.data(), bytes.size(), width, height, exifOrientation);
+            rgb = orientRgb(std::move(rgb), width, height, exifOrientation.value_or(1));
+        }
         return deliverRgb(std::move(rgb), width, height, maxLongEdge, sourceWidth, sourceHeight);
     }
     if (kind == similarity::sourceKind::rawPreview) {

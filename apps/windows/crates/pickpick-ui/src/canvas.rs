@@ -7,7 +7,7 @@
 //! 指定 JPG 失败就停在 JPG，不打开 RAW。指定 RAW 失败不改用内嵌 JPEG 或配对 JPG。
 
 use pickpick_core::{compute_histogram, FileKind, PhotoAsset, RgbHistogram, SampleFrame, HISTOGRAM_BOX_HEIGHT, HISTOGRAM_BOX_WIDTH};
-use pickpick_ffi::{decode_jpeg_bytes, JpegImage};
+use pickpick_ffi::{decode_jpeg_bytes, decode_still_bytes, JpegImage};
 use pickpick_rules::histogram_anchor;
 
 use crate::copy::{JPG_MISSING, RAW_DEVELOP_FAILED};
@@ -171,6 +171,21 @@ pub fn jpeg_path(photo: &PhotoAsset) -> Option<&str> {
         .map(|file| file.path.as_str())
 }
 
+pub fn still_path(photo: &PhotoAsset) -> Option<&str> {
+    photo
+        .files
+        .iter()
+        .find(|file| is_still_name(&file.relative_name))
+        .map(|file| file.path.as_str())
+}
+
+fn is_still_name(name: &str) -> bool {
+    matches!(
+        name.rsplit('.').next().map(|extension| extension.to_ascii_lowercase()).as_deref(),
+        Some("png" | "webp" | "avif" | "heic" | "heif")
+    )
+}
+
 pub fn raw_path(photo: &PhotoAsset) -> Option<&str> {
     photo
         .files
@@ -193,9 +208,16 @@ where
     }
     match source {
         DisplaySource::Jpeg => {
-            let path = jpeg_path(photo).ok_or_else(|| JPG_MISSING.to_string())?;
+            if let Some(path) = jpeg_path(photo) {
+                let bytes = open(path)?;
+                let image = decode_jpeg_bytes(&bytes)?;
+                return Ok(rgb_to_rgba(image));
+            }
+            let Some(path) = still_path(photo) else {
+                return Err(JPG_MISSING.to_string());
+            };
             let bytes = open(path)?;
-            let image = decode_jpeg_bytes(&bytes)?;
+            let (image, _alpha) = decode_still_bytes(&bytes).map_err(|message| format!("{message}：{path}"))?;
             Ok(rgb_to_rgba(image))
         }
         DisplaySource::Raw => {

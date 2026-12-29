@@ -7,6 +7,8 @@
 
 mod analyze;
 mod jpeg;
+mod still;
 
 pub use analyze::{native_analyze_status, start_analysis, AnalysisProgress, AnalyzeStatus, NativeAnalysis, NATIVE_ANALYZE_LINKED};
 pub use jpeg::{decode_jpeg_bytes, decode_jpeg_file, jpeg_linked, JpegImage};
+pub use still::decode_still_bytes;

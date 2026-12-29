@@ -1,6 +1,6 @@
 # Windows P1 修复验收
 
-版本 1.0。分支 `fix/windows-p1`，基线 `434ed7d`。对应 [修复计划](../plan/windowsP1Repair.md) 与 [审查报告](../codeReview/windowsPortAudit.md) 06–26。样本和验收入口只在本轮新建的隔离目录，未加入提交：`.tmp/p1-06-orient/`、`.tmp/p1-16-session/`、`.tmp/p1-11-scan/`、`.tmp/p1-10-identity/`、`.tmp/p1-26-start/`、`.tmp/p1-25-counts/`。没有使用真实图库、既有保护索引、测试框架或 Mock。
+版本 1.0。分支 `fix/windows-p1`，基线 `434ed7d`。对应 [修复计划](../plan/windowsP1Repair.md) 与 [审查报告](../codeReview/windowsPortAudit.md) 06–26。样本和验收入口只在本轮新建的隔离目录，未加入提交：`.tmp/p1-06-orient/`、`.tmp/p1-16-session/`、`.tmp/p1-11-scan/`、`.tmp/p1-10-identity/`、`.tmp/p1-26-start/`、`.tmp/p1-25-counts/`、`.tmp/p1-07-still/`。没有使用真实图库、既有保护索引、测试框架或 Mock。
 
 ## 06　JPEG 方向
 
@@ -75,3 +75,17 @@ Release `scripts/windows/build.ps1 -Configuration Release` 通过，`c_api.cpp` 
 | 两张损坏 | 不发布分组，文案为「全部照片分析失败」，失败页有重试 |
 
 未测：核心返回互相矛盾的计数时的拒绝路径只存在于代码，没有人为改坏 DLL。低分辨率 48×32 会整组失败，已用放大图避开。
+
+## 07　PNG 与其它静图走 WIC，不再当成缺少 JPG
+
+状态：通过。没有 JPEG 时，PNG、WebP、AVIF、HEIC、HEIF 走同一条 WIC 解码，显示和复核都不再报「缺少 JPG」。透明通道合成到白底。分析在没有 JPEG 时也把这些静图交给 WIC；本机没有解码器时，导入警告和显示都写「此电脑不能解码这种图片」。JPEG 失败仍不改走这条路径。
+
+隔离目录 `.tmp/p1-07-still/`。
+
+| 样本 | 结果 |
+|---|---|
+| 8×8 红色 PNG | 预览 256 字节，左上角为红；分析失败原因是「分辨率不足 8x8」，不是缺少 JPG |
+| 8×8 WebP | 本机 WIC 能解，预览 256 字节，无警告 |
+| 伪造 HEIC | 导入警告与显示都是「此电脑不能解码这种图片」，不含「缺少 JPG」 |
+
+未测：AVIF 样本、带透明通道的合成像素、以及长边达到 1600 的 PNG 是否能完成分组。Release `build.ps1` 通过。

@@ -17,7 +17,7 @@ use pickpick_core::{
     GroupingSnapshot, GroupingSource, LibraryManifest, LibraryMode, ModeContext, PhotoAsset, ReviewBook, ReviewGroup,
     SessionId, SessionTokens, TrashPublishInput, TrashPublishPlan, TrashRestoreInput, TrashRestorePlan, ViewerState,
 };
-use pickpick_ffi::{decode_jpeg_bytes, start_analysis, NativeAnalysis};
+use pickpick_ffi::{decode_jpeg_bytes, decode_still_bytes, start_analysis, NativeAnalysis};
 use pickpick_platform::{
     scan_directory, system_folder_dialog, verify_library, DirectoryIdentity, ImportZone, ScanOptions, ScannedLibrary, TrackedSource,
 };
@@ -595,7 +595,9 @@ impl Shell {
                     root: library.root.clone(),
                     sources: library.sources,
                 });
-                self.present_candidate(library.manifest);
+                let mut manifest = library.manifest;
+                note_undecodable_stills(&mut manifest);
+                self.present_candidate(manifest);
             }
             Err(error) => {
                 self.notice = Some(if error.code == 2 {
@@ -1709,7 +1711,13 @@ impl Shell {
             lines.push(format!("{} {}", file.relative_name, file.path));
         }
         let jpeg = photo.files.iter().find(|file| file.kind == pickpick_core::FileKind::Jpeg);
-        let Some(file) = jpeg else {
+        let still = photo.files.iter().find(|file| {
+            matches!(
+                file.relative_name.rsplit('.').next().map(|extension| extension.to_ascii_lowercase()).as_deref(),
+                Some("png" | "webp" | "avif" | "heic" | "heif")
+            )
+        });
+        let Some(file) = jpeg.or(still) else {
             lines.push("没有可解码的 JPG 原图".to_string());
             self.fail_review(&photo.id, "没有可解码的 JPG 原图".to_string(), lines);
             return;
@@ -1720,8 +1728,14 @@ impl Shell {
             return;
         }
         match fs::read(&file.path) {
-            Ok(bytes) => match decode_jpeg_bytes(&bytes) {
-                Ok(image) => {
+            Ok(bytes) => {
+                let decoded = if file.kind == pickpick_core::FileKind::Jpeg {
+                    decode_jpeg_bytes(&bytes).map(|image| (image, false))
+                } else {
+                    decode_still_bytes(&bytes)
+                };
+                match decoded {
+                Ok((image, _alpha)) => {
                     let thumb = thumbnail_rgba(&image.rgb, image.width, image.height, 160);
                     lines.push(format!("已解码 {} {}x{}", file.relative_name, image.width, image.height));
                     self.image_blocked.remove(&photo.id);
@@ -1741,9 +1755,10 @@ impl Shell {
                     lines.push(format!("解码失败：{message}"));
                     self.fail_review(&photo.id, message, lines);
                 }
-            },
+                }
+            }
             Err(_) => {
-                let message = format!("无法读取 JPG 原图：{}", file.path);
+                let message = format!("无法读取原图：{}", file.path);
                 lines.push(message.clone());
                 self.fail_review(&photo.id, message, lines);
             }
@@ -2124,7 +2139,19 @@ impl Shell {
         if photo.sample.is_some() || self.imported.is_none() || source != DisplaySource::Jpeg {
             return false;
         }
-        let Some(file) = photo.files.iter().find(|file| file.kind == pickpick_core::FileKind::Jpeg) else {
+        let Some(file) = photo
+            .files
+            .iter()
+            .find(|file| file.kind == pickpick_core::FileKind::Jpeg)
+            .or_else(|| {
+                photo.files.iter().find(|file| {
+                    matches!(
+                        file.relative_name.rsplit('.').next().map(|extension| extension.to_ascii_lowercase()).as_deref(),
+                        Some("png" | "webp" | "avif" | "heic" | "heif")
+                    )
+                })
+            })
+        else {
             return false;
         };
         if let Err(message) = self.jpeg_still_matches(photo, file) {
@@ -2406,6 +2433,33 @@ fn fixed_source(photo: &PhotoAsset) -> Option<DisplaySource> {
 
 fn effective_source(photo: &PhotoAsset, requested: DisplaySource) -> DisplaySource {
     fixed_source(photo).unwrap_or(requested)
+}
+
+fn note_undecodable_stills(manifest: &mut LibraryManifest) {
+    let mut notes = Vec::new();
+    for photo in &manifest.photos {
+        for file in &photo.files {
+            let extension = file.relative_name.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
+            if !matches!(extension.as_str(), "png" | "webp" | "avif" | "heic" | "heif") {
+                continue;
+            }
+            if file.version.byte_size > 8 * 1024 * 1024 {
+                notes.push((file.relative_name.clone(), format!("导入时未解码 {extension}")));
+                continue;
+            }
+            match fs::read(&file.path) {
+                Ok(bytes) => {
+                    if let Err(message) = decode_still_bytes(&bytes) {
+                        notes.push((file.relative_name.clone(), format!("{extension}：{message}")));
+                    }
+                }
+                Err(_) => notes.push((file.relative_name.clone(), format!("无法读取 {extension}"))),
+            }
+        }
+    }
+    for (name, reason) in notes {
+        manifest.warnings.push(pickpick_core::ScanWarning { name, reason });
+    }
 }
 
 fn snapshot_all_failed(snapshot: &GroupingSnapshot) -> bool {

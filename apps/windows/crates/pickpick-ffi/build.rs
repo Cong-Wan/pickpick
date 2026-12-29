@@ -20,6 +20,7 @@ fn main() {
     println!("cargo::rustc-check-cfg=cfg(pickpick_jpeg)");
     println!("cargo::rustc-check-cfg=cfg(pickpick_native)");
     println!("cargo:rerun-if-changed=native/jpeg_decode.c");
+    println!("cargo:rerun-if-changed=../../native/bridge/wic_still.cpp");
     println!("cargo:rerun-if-env-changed=INCLUDE");
     assert!(env::var_os("INCLUDE").is_some(), "run vcvars64.bat first");
     let lib = requiredPath("PICKPICK_LIBJPEG_LIB");
@@ -41,6 +42,18 @@ fn main() {
         .debug(false)
         .opt_level(2);
     bridge.compile("pickpick_jpeg");
+    let mut wic = cc::Build::new();
+    wic.cpp(true)
+        .file("../../native/bridge/wic_still.cpp")
+        .flag("/std:c++17")
+        .flag("/utf-8")
+        .flag("/MD")
+        .debug(false)
+        .opt_level(2);
+    wic.compile("pickpick_wic");
+    println!("cargo:rustc-link-lib=windowscodecs");
+    println!("cargo:rustc-link-lib=ole32");
+    println!("cargo:rustc-link-lib=shlwapi");
 
     let dir = lib.parent().expect("JPEG library directory");
     println!("cargo:rustc-link-search=native={}", dir.display());
