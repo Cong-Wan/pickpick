@@ -69,6 +69,8 @@ struct Shared {
     latest_drop: AtomicU64,
     overflow: AtomicBool,
     cancel_through: AtomicU64,
+    input_through: AtomicU64,
+    input_reset: AtomicBool,
     cancel_analysis: AtomicBool,
     cancel: Mutex<Option<Arc<AtomicBool>>>,
 }
@@ -108,15 +110,32 @@ impl Desktop {
     }
 
     pub fn drop_folder(&self, path: std::path::PathBuf) {
+        self.drop_folders(vec![path]);
+    }
+
+    pub fn drop_folders(&self, paths: Vec<std::path::PathBuf>) {
         if self.frame.as_ref().is_some_and(|frame| frame.modal && !frame.busy) { return; }
+        if paths.len() != 1 {
+            self.send(move |shell| shell.accept_drop(&paths));
+            return;
+        }
         self.cancel_active();
         self.enqueue(None, Box::new(move |shell| {
+            if !paths[0].is_dir() {
+                shell.accept_drop(&paths);
+                return;
+            }
             if shell.route == AppRoute::Analysis {
                 shell.cancel_analysis_request();
                 if shell.dialog.is_some() { shell.on_control(crate::session::ControlId::CancelDialog, u128::MAX); }
             }
-            shell.accept_drop(&[path]);
+            shell.accept_drop(&paths);
         }));
+    }
+
+    pub fn invalidate_input(&self) {
+        self.shared.input_through.store(self.shared.serial.load(Ordering::Acquire), Ordering::Release);
+        self.shared.input_reset.store(true, Ordering::Release);
     }
 
     fn enqueue(&self, scope: Option<Scope>, apply: Apply) -> bool {
@@ -211,6 +230,9 @@ fn drive(shared: Arc<Shared>, events: Receiver<Event>) {
             shell.set_group_viewport(size.0, size.1);
             dirty = true;
         }
+        if shared.input_reset.swap(false, Ordering::AcqRel) {
+            shell.cancel_pointer();
+        }
         if shared.overflow.swap(false, Ordering::AcqRel) {
             shell.cancel_pointer();
             shell.notice = Some("输入队列已满，未接收后续动作，请重新操作".to_string());
@@ -231,13 +253,17 @@ fn drive(shared: Arc<Shared>, events: Receiver<Event>) {
         };
         if shared.stopped.load(Ordering::Acquire) { break; }
         if let Some(event) = event {
+            if shared.input_reset.swap(false, Ordering::AcqRel) {
+                shell.cancel_pointer();
+            }
             let stale = event.scope.as_ref().is_some_and(|scope| {
                 let mut current = Scope::capture(&shell);
                 if scope.route == AppRoute::Preview && scope.focus == [None, None] { current.focus = [None, None]; }
                 *scope != current
             });
+            let invalid_input = event.scope.is_some() && event.serial <= shared.input_through.load(Ordering::Acquire);
             if event.serial <= shared.cancel_through.load(Ordering::Acquire)
-                || event.serial < shared.latest_drop.load(Ordering::Acquire) || stale {
+                || event.serial < shared.latest_drop.load(Ordering::Acquire) || stale || invalid_input {
                 serial = event.serial;
                 shell.cancel_pointer();
                 dirty = true;
@@ -248,7 +274,8 @@ fn drive(shared: Arc<Shared>, events: Receiver<Event>) {
             *shared.cancel.lock().expect("cancel") = Some(cancel.clone());
             shell.work_cancel = Some(cancel.clone());
             if shared.stopped.load(Ordering::Acquire) { break; }
-            if serial <= shared.cancel_through.load(Ordering::Acquire) || serial < shared.latest_drop.load(Ordering::Acquire) {
+            if serial <= shared.cancel_through.load(Ordering::Acquire) || serial < shared.latest_drop.load(Ordering::Acquire)
+                || (event.scope.is_some() && serial <= shared.input_through.load(Ordering::Acquire)) {
                 shell.cancel_pointer();
                 shell.work_cancel = None;
                 *shared.cancel.lock().expect("cancel") = None;

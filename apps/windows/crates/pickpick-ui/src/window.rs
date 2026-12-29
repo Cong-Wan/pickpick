@@ -14,7 +14,7 @@ use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition};
 use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, EventLoop};
-use winit::keyboard::{Key, ModifiersState, NamedKey};
+use winit::keyboard::{Key, ModifiersState, NamedKey, PhysicalKey};
 use winit::window::{Theme, Window, WindowId};
 
 use crate::canvas::{rgba_len, resize_rgba, OriginalRequestKey, TextureSlot};
@@ -36,6 +36,13 @@ struct Gpu {
     bind_layout: wgpu::BindGroupLayout,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum PointerTarget {
+    Control(crate::session::ControlId),
+    Photo(OriginalRequestKey),
+    Blank,
+}
+
 struct App {
     desktop: Desktop,
     gpu: Option<Gpu>,
@@ -44,8 +51,11 @@ struct App {
     modifiers: ModifiersState,
     cursor: PhysicalPosition<f64>,
     press: Option<PhysicalPosition<f64>>,
+    pressed_target: Option<PointerTarget>,
+    pressed_key: Option<(PhysicalKey, LogicalKey)>,
+    dropped_paths: Vec<std::path::PathBuf>,
     dragging: bool,
-    last_click: Option<(Instant, PhysicalPosition<f64>)>,
+    last_click: Option<(Instant, PhysicalPosition<f64>, OriginalRequestKey)>,
     photo_textures: [Option<wgpu::Texture>; 2],
     photo_stamps: [Option<TextureStamp>; 2],
 }
@@ -60,6 +70,9 @@ pub fn run() -> Result<(), String> {
         modifiers: ModifiersState::empty(),
         cursor: PhysicalPosition::new(0.0, 0.0),
         press: None,
+        pressed_target: None,
+        pressed_key: None,
+        dropped_paths: Vec::new(),
         dragging: false,
         last_click: None,
         photo_textures: [None, None],
@@ -93,14 +106,29 @@ impl ApplicationHandler for App {
             WindowEvent::ModifiersChanged(modifiers) => {
                 self.modifiers = modifiers.state();
             }
-            WindowEvent::KeyboardInput { event, .. } => {
-                let logical = logical_key(&event.logical_key);
+            WindowEvent::KeyboardInput { event, is_synthetic, .. } => {
+                if is_synthetic { return; }
+                let pressed = event.state == ElementState::Pressed;
+                let physical = event.physical_key;
+                let logical = if pressed && !event.repeat {
+                    let logical = logical_key(&event.logical_key);
+                    self.pressed_key = Some((physical, logical));
+                    self.press = None;
+                    self.pressed_target = None;
+                    self.dragging = false;
+                    self.last_click = None;
+                    logical
+                } else {
+                    let Some((held, logical)) = self.pressed_key else { return; };
+                    if held != physical { return; }
+                    if !pressed { self.pressed_key = None; }
+                    logical
+                };
                 let modifiers = Modifiers {
                     ctrl: self.modifiers.control_key(),
                     alt: self.modifiers.alt_key(),
                     shift: self.modifiers.shift_key(),
                 };
-                let pressed = event.state == ElementState::Pressed;
                 if logical == LogicalKey::Escape && pressed {
                     self.desktop.cancel();
                     if self.desktop.frame.as_ref().is_some_and(|frame| frame.busy || frame.waiting_for_present) { return; }
@@ -114,8 +142,12 @@ impl ApplicationHandler for App {
             }
             WindowEvent::Focused(false) => {
                 self.press = None;
+                self.pressed_target = None;
+                self.pressed_key = None;
+                self.last_click = None;
+                self.modifiers = ModifiersState::empty();
                 self.dragging = false;
-                self.desktop.send(|shell| shell.cancel_pointer());
+                self.desktop.invalidate_input();
             }
             WindowEvent::MouseWheel { delta, .. } => {
                 let lines = match delta {
@@ -139,6 +171,11 @@ impl ApplicationHandler for App {
                     }
                 };
                 if lines != 0 {
+                    self.press = None;
+                    self.pressed_target = None;
+                    self.last_click = None;
+                    self.dragging = false;
+                    self.desktop.send(|shell| shell.cancel_pointer());
                     if self.desktop.frame.as_ref().is_some_and(|frame| frame.modal) {
                         self.desktop.send(move |shell| shell.scroll_trash(lines));
                     } else if self.desktop.frame.as_ref().is_some_and(|frame| frame.route == pickpick_core::AppRoute::Groups) {
@@ -154,17 +191,15 @@ impl ApplicationHandler for App {
                 }
             }
             WindowEvent::CursorMoved { position, .. } => {
-                if self.desktop.frame.as_ref().is_some_and(|frame| frame.modal) {
-                    self.cursor = position;
-                } else if self.press.is_some() && self.desktop.frame.as_ref().is_some_and(|frame| frame.zoom > 1.0) {
-                    let previous = self.cursor;
-                    let scale = self.scale();
-                    let dx = (position.x - previous.x) / scale;
-                    let dy = (position.y - previous.y) / scale;
-                    if self.dragging || dx.hypot(dy) >= 3.0 {
-                        self.dragging = true;
-                        self.desktop.send(move |shell| { shell.canvas.pan_x += dx; shell.canvas.pan_y += dy; });
-                    }
+                let scale = self.scale();
+                if let Some(start) = self.press {
+                    self.dragging |= (position.x - start.x).hypot(position.y - start.y) >= 6.0 * scale;
+                }
+                if self.dragging && !matches!(self.pressed_target, Some(PointerTarget::Control(_)))
+                    && self.desktop.frame.as_ref().is_some_and(|frame| !frame.modal && frame.zoom > 1.0) {
+                    let dx = (position.x - self.cursor.x) / scale;
+                    let dy = (position.y - self.cursor.y) / scale;
+                    self.desktop.send(move |shell| { shell.canvas.pan_x += dx; shell.canvas.pan_y += dy; });
                 }
                 self.cursor = position;
             }
@@ -172,7 +207,9 @@ impl ApplicationHandler for App {
                 if button == MouseButton::Left && state == ElementState::Pressed {
                     self.press = Some(self.cursor);
                     self.dragging = false;
-                    if let Some(id) = self.hit_at(self.cursor) {
+                    self.pressed_key = None;
+                    self.pressed_target = self.target_at(self.cursor);
+                    if let Some(PointerTarget::Control(id)) = self.pressed_target.clone() {
                         self.desktop.send(move |shell| shell.arm_pointer(id));
                     } else {
                         self.desktop.send(|shell| shell.cancel_pointer());
@@ -180,17 +217,18 @@ impl ApplicationHandler for App {
                 }
                 if button == MouseButton::Left && state == ElementState::Released {
                     let cursor = self.cursor;
-                    let dragged = self.dragging && self.desktop.frame.as_ref().is_some_and(|frame| !frame.modal);
-                    self.press = None;
+                    let target = self.pressed_target.take();
+                    let valid = self.press.take().is_some() && !self.dragging && target.is_some() && target == self.target_at(cursor);
                     self.dragging = false;
-                    if !dragged {
-                        self.finish_click(cursor);
+                    if valid {
+                        self.finish_click(cursor, target.expect("matched pointer target"));
                     } else {
+                        self.last_click = None;
                         self.desktop.send(|shell| shell.cancel_pointer());
                     }
                 }
             }
-            WindowEvent::DroppedFile(path) => self.desktop.drop_folder(path),
+            WindowEvent::DroppedFile(path) => self.dropped_paths.push(path),
             WindowEvent::RedrawRequested => self.redraw(),
             WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => {
                 if let Some(gpu) = &mut self.gpu {
@@ -208,6 +246,13 @@ impl ApplicationHandler for App {
     }
 
     fn about_to_wait(&mut self, _event_loop: &ActiveEventLoop) {
+        // Winit emits one DroppedFile per item within the Windows OLE Drop callback.
+        // The event loop's wait boundary follows the whole callback.
+        match self.dropped_paths.len() {
+            0 => {},
+            1 => self.desktop.drop_folder(self.dropped_paths.pop().expect("one dropped path")),
+            _ => self.desktop.drop_folders(std::mem::take(&mut self.dropped_paths)),
+        }
         if let Some(gpu) = &self.gpu {
             gpu.window.request_redraw();
         }
@@ -219,51 +264,48 @@ impl App {
         self.gpu.as_ref().map(|gpu| gpu.window.scale_factor()).unwrap_or(1.0)
     }
 
-    fn hit_at(&self, position: PhysicalPosition<f64>) -> Option<crate::session::ControlId> {
+    fn target_at(&self, position: PhysicalPosition<f64>) -> Option<PointerTarget> {
         let scale = self.scale();
         let x = position.x / scale;
         let y = position.y / scale;
-        let render = self.desktop.frame.as_ref()?;
-        if render.size != (self.desktop.width(), self.desktop.height()) { return None; }
-        let list = &render.list;
-        list.active_hits()
-            .iter()
-            .rev()
-            .find(|hit| contains(hit.x, hit.y, hit.width, hit.height, x, y))
-            .map(|hit| hit.id.clone())
-    }
-
-    fn finish_click(&mut self, position: PhysicalPosition<f64>) {
-        let scale = self.scale();
-        let x = position.x / scale;
-        let y = position.y / scale;
-        let Some(frame) = self.desktop.frame.as_ref() else { return; };
-        if frame.size != (self.desktop.width(), self.desktop.height()) { return; }
+        let frame = self.desktop.frame.as_ref()?;
+        if frame.size != (self.desktop.width(), self.desktop.height()) || frame.busy || frame.waiting_for_present { return None; }
         let list = &frame.list;
-        let now = Instant::now();
+        if let Some(hit) = list.active_hits().iter().rev().find(|hit| contains(hit.x, hit.y, hit.width, hit.height, x, y)) {
+            return Some(PointerTarget::Control(hit.id.clone()));
+        }
         if !frame.modal {
-            if let Some((when, where_at)) = self.last_click {
-                let near = (position.x - where_at.x).hypot(position.y - where_at.y) < 6.0 * scale;
-                if near && now.duration_since(when).as_millis() < 400 {
-                    if let Some(photo) = photo_at(frame, list, x, y) {
-                        self.desktop.send(|shell| shell.cancel_pointer());
-                        self.desktop.send(move |shell| shell.on_canvas_double_click(&photo));
-                        self.last_click = None;
-                        return;
-                    }
-                }
+            if let Some(key) = photo_at(frame, list, x, y) {
+                return Some(PointerTarget::Photo(key));
             }
         }
-        self.last_click = Some((now, position));
-        let release = list
-            .active_hits()
-            .iter()
-            .rev()
-            .find(|hit| contains(hit.x, hit.y, hit.width, hit.height, x, y))
-            .map(|hit| hit.id.clone());
-        self.desktop.send(move |shell| {
-            if !shell.release_pointer(release) && shell.dialog.is_none() { shell.on_blank(); }
-        });
+        Some(PointerTarget::Blank)
+    }
+
+    fn finish_click(&mut self, position: PhysicalPosition<f64>, target: PointerTarget) {
+        match target {
+            PointerTarget::Control(id) => {
+                self.last_click = None;
+                self.desktop.send(move |shell| { shell.release_pointer(Some(id)); });
+            }
+            PointerTarget::Photo(key) => {
+                let scale = self.scale();
+                let now = Instant::now();
+                if self.last_click.as_ref().is_some_and(|(when, where_at, previous)| {
+                    previous == &key && (position.x - where_at.x).hypot(position.y - where_at.y) < 6.0 * scale
+                        && now.duration_since(*when).as_millis() < 400
+                }) {
+                    self.last_click = None;
+                    self.desktop.send(move |shell| shell.on_canvas_double_click(&key.photo_id));
+                } else {
+                    self.last_click = Some((now, position, key));
+                }
+            }
+            PointerTarget::Blank => {
+                self.last_click = None;
+                self.desktop.send(|shell| shell.on_blank());
+            }
+        }
     }
 
     fn redraw(&mut self) {
@@ -967,9 +1009,12 @@ fn contains(x: f64, y: f64, width: f64, height: f64, px: f64, py: f64) -> bool {
     px >= x && py >= y && px < x + width && py < y + height
 }
 
-fn photo_at(frame: &Frame, list: &DisplayList, x: f64, y: f64) -> Option<String> {
-    let photo = list.photos.iter().rev().find(|photo| contains(photo.x, photo.y, photo.width, photo.height, x, y))?;
-    frame.slots[photo.slot].key.as_ref().map(|key| key.photo_id.clone())
+fn photo_at(frame: &Frame, list: &DisplayList, x: f64, y: f64) -> Option<OriginalRequestKey> {
+    let (photo, _) = list.photos.iter().zip(&list.holes).rev().find(|(photo, hole)| {
+        contains(hole.x, hole.y, hole.width, hole.height, x, y)
+            && contains(photo.x, photo.y, photo.width, photo.height, x, y)
+    })?;
+    frame.slots[photo.slot].key.clone()
 }
 
 const SHADER: &str = r#"

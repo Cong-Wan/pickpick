@@ -281,6 +281,8 @@ pub struct Shell {
     pub analysis_pairs: u64,
     pub analysis_compared: u64,
     press: PressCommit,
+    held_key: Option<LogicalKey>,
+    group_enter: Option<PressContext>,
     effect: ShellEffect,
     id_clock: u128,
     last_control: Option<(ControlId, u128)>,
@@ -351,6 +353,8 @@ impl Shell {
             analysis_pairs: 0,
             analysis_compared: 0,
             press: PressCommit::default(),
+            held_key: None,
+            group_enter: None,
             effect: ShellEffect::None,
             id_clock: 0,
             last_control: None,
@@ -379,6 +383,7 @@ impl Shell {
     }
 
     pub fn arm_pointer(&mut self, control: ControlId) {
+        self.cancel_pointer();
         self.armed = Some(ArmedPointer {
             control,
             context: self.press_context(),
@@ -387,6 +392,8 @@ impl Shell {
 
     pub fn cancel_pointer(&mut self) {
         self.armed = None;
+        self.held_key = None;
+        self.group_enter = None;
         self.press.cancel();
     }
 
@@ -463,9 +470,26 @@ impl Shell {
     }
 
     pub fn on_key(&mut self, key: LogicalKey, modifiers: Modifiers, repeat: bool, pressed: bool) {
-        if self.route == AppRoute::Groups && self.dialog.is_none() && !modifiers.ctrl && !modifiers.alt && self.navigate_groups(key, pressed, repeat) {
-            self.press.cancel();
+        if pressed && !repeat {
+            self.cancel_pointer();
+            self.held_key = Some(key);
+        } else if self.held_key != Some(key) {
             return;
+        } else if !pressed {
+            self.held_key = None;
+        }
+        if self.route == AppRoute::Groups && self.dialog.is_none() && !modifiers.ctrl && !modifiers.alt {
+            if key == LogicalKey::Enter {
+                if pressed && !repeat {
+                    self.group_enter = Some(self.press_context());
+                } else if !pressed && self.group_enter.take().as_ref() != Some(&self.press_context()) {
+                    return;
+                }
+            }
+            if self.navigate_groups(key, pressed, repeat) {
+                self.press.cancel();
+                return;
+            }
         }
         let context = self.input_context();
         let recorded = self.press_context();
@@ -473,6 +497,7 @@ impl Shell {
             if repeat {
                 if let Some(action) = self.press.key_repeat(&recorded) {
                     self.apply_input(action);
+                    self.press.key_down(self.press_context(), action);
                 }
                 return;
             }
@@ -482,6 +507,7 @@ impl Shell {
             };
             if let Some(commit) = self.press.key_down(recorded, action) {
                 self.apply_input(commit);
+                self.press.key_down(self.press_context(), action);
             }
         } else if let Some(action) = self.press.key_up(&recorded) {
             self.apply_input(action);
@@ -2347,7 +2373,11 @@ impl Shell {
             library_id: self.manifest.as_ref().map(|item| item.library_id.clone()),
             revision: Some(self.revision.0.to_string()),
             group_id: self.selected_group.clone(),
-            head_ids: self.head_ids(),
+            head_ids: match self.route {
+                AppRoute::Preview => self.viewer.photo_id.clone().into_iter().collect(),
+                AppRoute::Groups => self.selected_day.iter().cloned().chain(self.group_focus.map(|index| index.to_string())).collect(),
+                _ => self.head_ids(),
+            },
         }
     }
 
