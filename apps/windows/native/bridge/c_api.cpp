@@ -21,11 +21,13 @@
 #include <cctype>
 #include <cstdio>
 #include <cstring>
+#include <memory>
 #include <mutex>
 #include <new>
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <system_error>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -378,18 +380,29 @@ pickpick_matcher_probe_result pickpick_matcher_probe(void) {
 }
 
 pickpick_analyze_handle* pickpick_analyze_start(const std::uint8_t* photo_list, std::size_t photo_list_bytes, const char* library_id) {
+    std::unique_ptr<pickpick_analyze_handle> handle(new (std::nothrow) pickpick_analyze_handle());
+    if (!handle) {
+        return nullptr;
+    }
     try {
-        auto* handle = new pickpick_analyze_handle();
         std::vector<std::uint8_t> list;
         if (photo_list != nullptr && photo_list_bytes > 0) {
             list.assign(photo_list, photo_list + photo_list_bytes);
         }
-        std::string library = library_id == nullptr ? "" : library_id;
-        handle->worker = std::thread(runAnalysis, handle, std::move(list), std::move(library));
-        return handle;
+        std::string library = library_id == nullptr ? std::string() : library_id;
+        handle->worker = std::thread(runAnalysis, handle.get(), std::move(list), std::move(library));
     } catch (const std::bad_alloc&) {
         return nullptr;
+    } catch (const std::system_error&) {
+        return nullptr;
+    } catch (...) {
+        if (handle->worker.joinable()) {
+            handle->cancel.cancel();
+            handle->worker.join();
+        }
+        return nullptr;
     }
+    return handle.release();
 }
 
 void pickpick_analyze_cancel(pickpick_analyze_handle* handle) {

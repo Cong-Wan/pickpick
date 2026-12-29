@@ -1,6 +1,6 @@
 # Windows P1 修复验收
 
-版本 1.0。分支 `fix/windows-p1`，基线 `434ed7d`。对应 [修复计划](../plan/windowsP1Repair.md) 与 [审查报告](../codeReview/windowsPortAudit.md) 06–26。样本和验收入口只在本轮新建的隔离目录，未加入提交：`.tmp/p1-06-orient/`、`.tmp/p1-16-session/`、`.tmp/p1-11-scan/`、`.tmp/p1-10-identity/`。没有使用真实图库、既有保护索引、测试框架或 Mock。
+版本 1.0。分支 `fix/windows-p1`，基线 `434ed7d`。对应 [修复计划](../plan/windowsP1Repair.md) 与 [审查报告](../codeReview/windowsPortAudit.md) 06–26。样本和验收入口只在本轮新建的隔离目录，未加入提交：`.tmp/p1-06-orient/`、`.tmp/p1-16-session/`、`.tmp/p1-11-scan/`、`.tmp/p1-10-identity/`、`.tmp/p1-26-start/`。没有使用真实图库、既有保护索引、测试框架或 Mock。
 
 ## 06　JPEG 方向
 
@@ -54,4 +54,10 @@ Release 复跑样本目录 `.tmp/p1-06-orient/samples-20261229023328`。`scripts
 | 预览已显示后追加当前 JPEG | 像素和分组清空 | 文案点名该文件，有重新导入 |
 | 进入分析后、第一次泵送前追加 `a.jpg` | 不发布分组 | 文案点名 `a.jpg`，有重新导入 |
 
-Release `scripts/windows/build.ps1 -Configuration Release` 通过，`c_api.cpp` 已链进 `pickpick_bridge.dll`。未测：分析线程已经开始读像素之后才改文件；原生字节数预检没有单独驱动，因为上述分析在启动前就被拒绝。
+Release `scripts/windows/build.ps1 -Configuration Release` 通过，`c_api.cpp` 已链进 `pickpick_bridge.dll`。未测：分析线程已经开始读像素之后才改文件；原生字节数预检没有单独驱动，因为上述分析在启动前就被拒绝。提交 `b1951ed`。
+
+## 26　分析启动失败不泄漏句柄
+
+状态：通过。`pickpick_analyze_start` 用 `unique_ptr` 持有句柄。线程构造成功后才 `release`。`bad_alloc` 和 `system_error` 返回空指针，其它异常在线程已启动时先取消并汇合。空指针在 Rust 里是「分析没有启动」，与结果里的取消不是同一句。
+
+隔离目录 `.tmp/p1-26-start/`。空清单结果是「照片清单为空」，不是取消，也不是启动失败。取消后可以再次启动。预热后连续 8 次启动再释放，工作集保持 121 MiB，增加 0 MiB。未测真实线程资源耗尽。Release `build.ps1` 通过。
