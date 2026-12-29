@@ -20,6 +20,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <stdexcept>
 #include <utility>
@@ -31,6 +32,9 @@ extern "C" void pickpick_wic_free(std::uint8_t* rgb);
 
 namespace pickpick::win {
 namespace {
+
+// Bound concurrent full-size source buffers independently of the feature pool.
+std::mutex analysisDecode;
 
 struct jpegFailure : jpeg_error_mgr {
     jmp_buf jump;
@@ -60,7 +64,7 @@ std::vector<std::uint8_t> readFile(const std::string& path) {
         throw similarity::sourceError("无法读取此文件");
     }
     const long length = std::ftell(file);
-    if (length < 0) {
+    if (length < 0 || length > (1280ll << 20)) {
         throw similarity::sourceError("无法读取此文件");
     }
     if (std::fseek(file, 0, SEEK_SET) != 0) {
@@ -377,6 +381,10 @@ std::vector<std::uint8_t> decodeJpeg(const std::uint8_t* data, std::size_t size,
     jpeg_create_decompress(&info);
     jpeg_mem_src(&info, const_cast<unsigned char*>(data), static_cast<unsigned long>(size));
     jpeg_read_header(&info, TRUE);
+    if (static_cast<std::uint64_t>(info.image_width) * info.image_height * 8 + size > (1280ull << 20)) {
+        jpeg_destroy_decompress(&info);
+        throw similarity::sourceError("JPEG 解码超过 1280 MiB 在途额度");
+    }
     info.out_color_space = JCS_RGB;
     jpeg_start_decompress(&info);
     width = static_cast<int>(info.output_width);
@@ -550,6 +558,7 @@ bool winImageSource::supports(const similarity::photoAsset& asset, similarity::s
             return false;
         }
         try {
+            std::lock_guard<std::mutex> lock(analysisDecode);
             return locateRawPreview(readFile(file->path)).has_value();
         } catch (const similarity::sourceError&) {
             return false;
@@ -563,6 +572,7 @@ bool winImageSource::supports(const similarity::photoAsset& asset, similarity::s
 
 similarity::pixelBuffer winImageSource::fetch(const similarity::photoAsset& asset, similarity::sourceKind kind, int maxLongEdge,
                                               int& sourceWidth, int& sourceHeight) {
+    std::lock_guard<std::mutex> lock(analysisDecode);
     if (kind == similarity::sourceKind::jpeg) {
         const similarity::sourceFile* jpeg = jpegFile(asset);
         const similarity::sourceFile* still = jpeg == nullptr ? stillFile(asset) : nullptr;

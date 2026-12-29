@@ -21,6 +21,7 @@ fn decode_linked(bytes: &[u8]) -> Result<(JpegImage, bool), String> {
         let mut height = 0;
         let mut alpha = 0;
         let code = pickpick_wic_decode(bytes.as_ptr(), bytes.len(), &mut rgb, &mut width, &mut height, &mut alpha);
+        if code == 3 { return Err("静图解码超过 1280 MiB 在途额度".to_string()); }
         if code == 2 {
             return Err("此电脑不能解码这种图片".to_string());
         }

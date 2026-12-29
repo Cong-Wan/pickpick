@@ -23,6 +23,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <map>
+#include <tuple>
 #include <memory>
 #include <mutex>
 #include <new>
@@ -119,7 +121,13 @@ std::vector<pickpick::similarity::photoAsset> parsePhotos(const std::uint8_t* by
         throw std::invalid_argument("照片清单为空");
     }
     std::vector<pickpick::similarity::photoAsset> photos;
+    constexpr std::uint64_t budget = 1536ull << 20;
+    const auto perPhoto = 8192ull + 2ull * std::strlen(libraryId);
+    if (photoCount > size / 48 || photoCount > budget / perPhoto) {
+        throw std::bad_alloc();
+    }
     photos.reserve(photoCount);
+    std::uint64_t inputBytes = size * 2 + photoCount * perPhoto;
     for (std::uint32_t index = 0; index < photoCount; ++index) {
         pickpick::similarity::photoAsset photo;
         photo.id = input.text();
@@ -141,6 +149,8 @@ std::vector<pickpick::similarity::photoAsset> parsePhotos(const std::uint8_t* by
         if (fileCount == 0) {
             throw std::invalid_argument("照片没有源文件");
         }
+        inputBytes += static_cast<std::uint64_t>(fileCount) * (sizeof(pickpick::similarity::sourceFile) * 2 + 256);
+        if (inputBytes > budget) { throw std::bad_alloc(); }
         for (std::uint32_t fileIndex = 0; fileIndex < fileCount; ++fileIndex) {
             pickpick::similarity::sourceFile file;
             file.path = input.text();
@@ -208,11 +218,68 @@ std::string listedInputDrift(const std::vector<pickpick::similarity::photoAsset>
     return {};
 }
 
+// Bound the retained results, scratch space and phase-local copies before analyze.
+// GPU allocations and full-size source decodes have independent limits.
+std::uint64_t analysisPeak(const pickpick::similarity::analysisRequest& request, std::size_t listBytes) {
+    using namespace pickpick::similarity;
+    constexpr std::uint64_t mib = 1ull << 20;
+    const auto& config = request.config;
+    const std::uint64_t budget = config.execution.memoryBudgetBytes;
+    std::map<std::tuple<int, int, int>, std::uint64_t> days;
+    std::uint64_t longestId = 0;
+    for (const auto& photo : request.photos) {
+        const auto& stamp = photo.captured;
+        if (stamp.hasDate()) {
+            ++days[{stamp.year, stamp.month, stamp.day}];
+        }
+        longestId = std::max(longestId, static_cast<std::uint64_t>(photo.id.size()));
+    }
+    // Copies of the serialized list, parsed input, daily batches and output summaries.
+    std::uint64_t retained = 4 * listBytes + request.photos.size() * (8192 + request.photos.front().libraryId.size() * 2);
+    for (const auto& photo : request.photos) {
+        retained += photo.files.size() * (sizeof(sourceFile) * 2 + 256);
+    }
+    const std::uint64_t perPair = sizeof(pairRecord) + 2 * (longestId + 32) + evidenceFingerprint(config).size() + 352;
+    const std::uint64_t feature = static_cast<std::uint64_t>(config.feature.maxKeypoints) * (128 * sizeof(float) + 32)
+        + static_cast<std::uint64_t>(config.preprocess.registerLongEdge) * config.preprocess.registerLongEdge + 96 * 1024;
+    std::uint64_t peak = retained;
+    for (const auto& [date, count] : days) {
+        // All subsequent products fit u64 even with adversarial counts and ID lengths.
+        if (count > 65535 || retained > budget) {
+            return budget + 1;
+        }
+        const auto pairs = count * (count - 1) / 2;
+        const auto records = pairs * (perPair + 32);
+        // Candidate retrieval may switch to full comparison, so keep the full pair bound.
+        const auto features = count * feature;
+        const auto activeFeatures = std::min(count, static_cast<std::uint64_t>(config.retrieval.featureWindow)) * feature;
+        const auto tile = std::min<std::uint64_t>(count, config.execution.tilePhotos);
+        const auto workers = std::min<std::uint64_t>(count, config.execution.featureThreads);
+        const auto comparisons = std::min<std::uint64_t>(pairs, config.execution.pairThreads);
+        const auto featureStage = retained + records + features + activeFeatures + tile * tile * 16 + workers * (32 * mib + 24 * mib)
+            + comparisons * 12 * mib + count * (64 * 128 * sizeof(float) + 128);
+        const auto clusterStage = retained + records + count * count * (sizeof(double) + sizeof(char)) + count * 64;
+        const auto assembleStage = retained + 2 * records;
+        peak = std::max({peak, featureStage, clusterStage, assembleStage});
+        retained += records;
+    }
+    const auto conversion = retained + request.photos.size() * 4096;
+    peak = std::max(peak, conversion);
+    return peak + peak / 8 + 32 * mib;
+}
+
 void runAnalysis(pickpick_analyze_handle* handle, std::vector<std::uint8_t> list, std::string libraryId) {
     try {
         pickpick::similarity::analysisRequest request;
         request.config = pickpick::win::coreDefaultConfig();
         request.photos = parsePhotos(list.data(), list.size(), libraryId.c_str());
+        const auto estimate = analysisPeak(request, list.size());
+        const auto budget = request.config.execution.memoryBudgetBytes;
+        if (estimate > budget) {
+            finish(handle, 4, "分析预计峰值 " + std::to_string((estimate + (1 << 20) - 1) >> 20) +
+                " MiB，超过 1536 MiB 预算，请减少单日照片数量后重试", std::nullopt);
+            return;
+        }
         request.source = std::make_shared<pickpick::win::winImageSource>();
         request.matcher = pickpick::bridge::selectCudaNeighborMatcherFromEnvironment();
         request.cancel = &handle->cancel;
@@ -388,6 +455,10 @@ pickpick_analyze_handle* pickpick_analyze_start(const std::uint8_t* photo_list, 
     }
     try {
         std::vector<std::uint8_t> list;
+        if (photo_list_bytes > (1536ull << 20) / 4) {
+            finish(handle.get(), 4, "分析清单副本超过 1536 MiB 预算", std::nullopt);
+            return handle.release();
+        }
         if (photo_list != nullptr && photo_list_bytes > 0) {
             list.assign(photo_list, photo_list + photo_list_bytes);
         }

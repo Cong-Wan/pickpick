@@ -103,6 +103,9 @@ extern "C" int pickpick_wic_decode(const std::uint8_t* data, std::size_t size, s
     if (FAILED(result) || width == 0 || height == 0 || width > 20000 || height > 20000) {
         return 1;
     }
+    if (static_cast<std::uint64_t>(width) * height * 12 + size * 2 > (1280ull << 20)) {
+        return 3;
+    }
     WICPixelFormatGUID sourceFormat = {};
     frame.get()->GetPixelFormat(&sourceFormat);
     ComPtr<IWICFormatConverter> converter;

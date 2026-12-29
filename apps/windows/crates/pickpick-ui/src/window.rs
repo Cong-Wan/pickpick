@@ -278,6 +278,8 @@ impl App {
         let dip_h = size.height as f64 / scale;
         self.shell.set_group_viewport(dip_w, dip_h);
         let gpu = self.gpu.as_ref().expect("gpu");
+        let mut resident = 0u64;
+        let mut upload = 0u64;
         for index in 0..2 {
             let slot = &self.shell.slots[index];
             let stamp = texture_stamp(slot);
@@ -286,7 +288,22 @@ impl App {
                 self.photo_stamps[index] = None;
                 continue;
             }
+            let bytes = slot.rgba.as_ref().map_or(0, |pixels| pixels.len() as u64);
+            resident = resident.saturating_add(bytes);
+            if resident > pickpick_rules::BudgetLimits::current().visible_bytes {
+                self.photo_textures[index] = None;
+                self.photo_stamps[index] = None;
+                self.shell.fail_texture(index, "可见纹理超过 1024 MiB 显存额度".to_string());
+                continue;
+            }
             if self.photo_stamps[index] == stamp && self.photo_textures[index].is_some() { continue; }
+            upload = upload.saturating_add(bytes);
+            if upload > pickpick_rules::BudgetLimits::current().main_bytes {
+                self.photo_textures[index] = None;
+                self.photo_stamps[index] = None;
+                self.shell.fail_texture(index, "本帧上传超过 1024 MiB 额度".to_string());
+                continue;
+            }
             self.photo_textures[index] = None;
             self.photo_stamps[index] = None;
             match upload_photo(&gpu.device, &gpu.queue, slot.rgba.as_deref().unwrap_or_default(), slot.width, slot.height) {

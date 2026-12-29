@@ -1040,6 +1040,7 @@ impl Shell {
             return;
         }
         self.stop_analysis();
+        self.slots.iter_mut().for_each(TextureSlot::invalidate);
         self.analysis_days = 0;
         self.analysis_photos = 0;
         self.analysis_pairs = 0;
@@ -1916,12 +1917,12 @@ impl Shell {
         }
         let decoded = (|| {
             // Keep the selected file open without write/delete sharing during decoding.
-            let mut locked = fs::OpenOptions::new().read(true).share_mode(1).open(&file.path)
+            let locked = fs::OpenOptions::new().read(true).share_mode(1).open(&file.path)
                 .map_err(|error| format!("无法读取原图：{}（{error}）", file.relative_name))?;
             self.source_matches(&photo, file)?;
             let image = load_requested(&photo, source, |_| {
                 let mut bytes = Vec::new();
-                locked.read_to_end(&mut bytes).map_err(|error| format!("无法读取原图：{error}"))?;
+                (&locked).take(file.version.byte_size.saturating_add(1)).read_to_end(&mut bytes).map_err(|error| format!("无法读取原图：{error}"))?;
                 Ok(bytes)
             })?;
             self.source_matches(&photo, file)?;
@@ -2308,6 +2309,9 @@ impl Shell {
 
     fn sync_slots(&mut self) {
         let plan = self.slot_plan();
+        for (slot, target) in self.slots.iter_mut().zip(&plan) {
+            if slot.key.as_ref() != target.as_ref().map(|item| &item.key) { slot.invalidate(); }
+        }
         for index in 0..2 {
             let Some(item) = plan[index].clone() else {
                 self.slots[index].invalidate();
@@ -2321,10 +2325,22 @@ impl Shell {
             if same {
                 continue;
             }
-            self.slots[index].clear_pixels();
             let photo_id = item.key.photo_id.clone();
+            let other_bytes = self.slots[1 - index].rgba.as_ref().map_or(0, |rgba| rgba.len() as u64);
+            let remaining = pickpick_rules::BudgetLimits::current().visible_bytes.saturating_sub(other_bytes);
             let loaded = load_requested(&item.photo, item.source, |path| {
-                fs::read(path).map_err(|_| format!("无法读取 JPG 原图：{path}"))
+                let file = source_file(&item.photo, item.source).ok_or_else(|| "没有匹配的源文件".to_string())?;
+                let input = fs::OpenOptions::new().read(true).share_mode(1).open(path)
+                    .map_err(|_| format!("无法读取原图：{path}"))?;
+                self.source_matches(&item.photo, file)?;
+                let mut bytes = Vec::new();
+                bytes.try_reserve_exact(file.version.byte_size as usize).map_err(|_| "没有足够内存读取原图".to_string())?;
+                input.take(file.version.byte_size).read_to_end(&mut bytes).map_err(|error| format!("无法读取原图：{error}"))?;
+                Ok(bytes)
+            }).and_then(|image| {
+                if image.rgba.len() as u64 > remaining {
+                    Err("可见图像合计超出 1024 MiB，无法显示此侧".to_string())
+                } else { Ok(image) }
             });
             self.slots[index].ensure(item.key, || loaded);
             if self.slots[index].rgba.is_some() {
@@ -2379,7 +2395,8 @@ impl Shell {
             self.head_ids()
         };
         let mut plan = [None, None];
-        for (index, id) in ids.iter().take(2).enumerate() {
+        let visible = if self.route == AppRoute::Review && self.is_comparing() { 2 } else { 1 };
+        for (index, id) in ids.iter().take(visible).enumerate() {
             let Some(photo) = self.photo(id).cloned() else {
                 continue;
             };
@@ -2617,6 +2634,10 @@ fn note_undecodable_stills(manifest: &mut LibraryManifest) {
             }
             if file.version.byte_size > 8 * 1024 * 1024 {
                 notes.push((file.relative_name.clone(), format!("导入时未解码 {extension}")));
+                continue;
+            }
+            if let Err(message) = crate::canvas::check_decode_budget(file) {
+                notes.push((file.relative_name.clone(), message));
                 continue;
             }
             match fs::read(&file.path) {

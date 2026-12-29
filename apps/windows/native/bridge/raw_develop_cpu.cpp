@@ -156,6 +156,12 @@ bayerFrame unpackRaw(const std::wstring& path, std::vector<std::uint16_t>& sampl
     if (opened != 0) {
         throw similarity::sourceError("无法读取此 RAW");
     }
+    const auto pixels = static_cast<std::uint64_t>(raw.imgdata.sizes.raw_width) * raw.imgdata.sizes.raw_height;
+    WIN32_FILE_ATTRIBUTE_DATA attributes{};
+    if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &attributes) || attributes.nFileSizeHigh != 0 ||
+        pixels * 24 + attributes.nFileSizeLow > (1280ull << 20)) {
+        throw similarity::sourceError("RAW 显影超过 1280 MiB 在途额度或无法核对大小");
+    }
     int unpacked = 0;
     try {
         unpacked = raw.unpack();

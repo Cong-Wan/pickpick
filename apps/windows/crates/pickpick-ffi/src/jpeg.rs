@@ -44,6 +44,7 @@ fn decode_linked(bytes: &[u8]) -> Result<JpegImage, String> {
         let mut width = 0;
         let mut height = 0;
         let code = pickpick_jpeg_decode(bytes.as_ptr(), bytes.len(), &mut rgb, &mut width, &mut height);
+        if code == 2 { return Err("JPEG 解码超过 1280 MiB 在途额度".to_string()); }
         if code != 0 || rgb.is_null() || width <= 0 || height <= 0 {
             return Err("无法解码 JPEG".to_string());
         }

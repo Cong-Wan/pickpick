@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use pickpick_core::{compute_histogram, FileKind, PhotoAsset, SourceFile, RgbHistogram, SampleFrame, HISTOGRAM_BOX_HEIGHT, HISTOGRAM_BOX_WIDTH};
 use pickpick_ffi::{decode_jpeg_bytes, decode_still_bytes, develop_raw_display, JpegImage};
-use pickpick_rules::histogram_anchor;
+use pickpick_rules::{histogram_anchor, BudgetLimits};
 
 use crate::copy::{JPG_MISSING, RAW_DEVELOP_FAILED};
 
@@ -192,6 +192,22 @@ fn is_still_name(name: &str) -> bool {
 /// 显示显影的长边上限。0 表示不缩小；这里固定 2048，避免整幅传感器像素留在界面槽位。
 pub const RAW_DISPLAY_LONG_EDGE: i32 = 2048;
 
+// JPEG/WIC carry compressed bytes and RGB/RGBA conversion copies. RAW holds
+// Bayer, float RGB, oriented output and the deliverable during development.
+pub fn check_decode_budget(file: &SourceFile) -> Result<(), String> {
+    let limits = BudgetLimits::current();
+    let pixels = (file.pixel_width.max(0) as u64).saturating_mul(file.pixel_height.max(0) as u64);
+    let raw = file.kind == FileKind::Raw;
+    let input = file.version.byte_size;
+    let workspace = if raw { 24 } else if file.kind == FileKind::Jpeg { 8 } else { 12 };
+    let estimate = input.saturating_mul(if file.kind == FileKind::Other { 2 } else { 1 })
+        .saturating_add(pixels.saturating_mul(workspace));
+    if estimate > limits.decode_bytes || (!raw && pixels.saturating_mul(4) > limits.main_bytes) {
+        return Err(format!("{} 解码预计 {} MiB，超过 1280 MiB 解码或 1024 MiB 主图额度", file.relative_name, estimate.div_ceil(1 << 20)));
+    }
+    Ok(())
+}
+
 /// 只打开请求的那一侧。JPG 失败不会读取 RAW。
 pub fn load_requested<F>(photo: &PhotoAsset, source: DisplaySource, mut open: F) -> Result<RgbaImage, String>
 where
@@ -203,6 +219,9 @@ where
         } else {
             Err(RAW_DEVELOP_FAILED.to_string())
         };
+    }
+    if let Some(file) = source_file(photo, source) {
+        check_decode_budget(file)?;
     }
     match source {
         DisplaySource::Jpeg => {

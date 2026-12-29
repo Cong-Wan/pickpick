@@ -104,6 +104,18 @@ mod linked {
     use super::*;
 
     pub fn start(manifest: &LibraryManifest) -> Result<NativeAnalysis, String> {
+        let limit = pickpick_rules::BudgetLimits::current().analysis_bytes;
+        let mut reserved = 12u64;
+        for photo in &manifest.photos {
+            reserved = reserved.saturating_add(8192).saturating_add(photo.id.len() as u64)
+                .saturating_add(2 * manifest.library_id.len() as u64);
+            for file in &photo.files {
+                reserved = reserved.saturating_add(4 * (36 + file.path.len() as u64));
+            }
+            if reserved > limit {
+                return Err("分析清单超过 1536 MiB 预算，请减少输入数量".to_string());
+            }
+        }
         let bytes = photo_list(manifest);
         let library = std::ffi::CString::new(manifest.library_id.as_str()).map_err(|_| "图库标识含有空字节".to_string())?;
         let handle = unsafe { pickpick_analyze_start(bytes.as_ptr(), bytes.len(), library.as_ptr()) };

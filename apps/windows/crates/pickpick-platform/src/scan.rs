@@ -34,7 +34,9 @@ const VOLUME_NAME_DOS: u32 = 0;
 const VOLUME_NAME_GUID: u32 = 1;
 const FULL_READ_LIMIT: u64 = 128 << 20;
 const PREFIX_READ: u64 = 16 << 20;
-const METADATA_READERS: usize = 4;
+// Each metadata worker may hold the input and one Exiv2 copy.
+const SCAN_INPUT_BYTES: u64 = 1024 << 20;
+const METADATA_READERS: usize = (SCAN_INPUT_BYTES / (2 * FULL_READ_LIMIT)) as usize;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EntryClass {
@@ -382,8 +384,8 @@ fn build_photo(
             kind,
             version,
             content_version: content,
-            pixel_width: 0,
-            pixel_height: 0,
+            pixel_width: i32::try_from(opened.clock.width).unwrap_or(i32::MAX),
+            pixel_height: i32::try_from(opened.clock.height).unwrap_or(i32::MAX),
             exif_orientation: 0,
         });
     }
@@ -698,7 +700,9 @@ fn read_for_metadata(handle: &OwnedHandle, byte_size: u64) -> Result<Vec<u8>, u3
     if wanted == 0 {
         return Ok(Vec::new());
     }
-    let mut out = vec![0u8; wanted as usize];
+    let mut out = Vec::new();
+    out.try_reserve_exact(wanted as usize).map_err(|_| 8u32)?;
+    out.resize(wanted as usize, 0);
     let mut filled = 0usize;
     while filled < out.len() {
         let chunk = (out.len() - filled).min(1 << 20);

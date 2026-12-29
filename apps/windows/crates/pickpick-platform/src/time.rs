@@ -34,6 +34,8 @@ struct ExifText {
     tiff: [u8; 32],
     tiff_sub: [u8; 16],
     tiff_offset: [u8; 16],
+    width: u32,
+    height: u32,
 }
 
 extern "C" {
@@ -100,6 +102,8 @@ pub struct WallStamp {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SourceClock {
     pub kind: FileKind,
+    pub width: u32,
+    pub height: u32,
     pub original: Option<WallStamp>,
     pub digitized: Option<WallStamp>,
     pub tiff: Option<WallStamp>,
@@ -109,6 +113,8 @@ pub struct SourceClock {
 pub fn read_source_clock(bytes: &[u8], kind: FileKind, extension: &str, modified: Option<FileInstant>) -> SourceClock {
     let mut clock = SourceClock {
         kind,
+        width: 0,
+        height: 0,
         original: None,
         digitized: None,
         tiff: None,
@@ -127,6 +133,8 @@ pub fn read_source_clock(bytes: &[u8], kind: FileKind, extension: &str, modified
         tiff: [0; 32],
         tiff_sub: [0; 16],
         tiff_offset: [0; 16],
+        width: 0,
+        height: 0,
     };
     let extension = std::ffi::CString::new(extension.to_ascii_lowercase()).unwrap_or_else(|_| std::ffi::CString::new("").unwrap());
     let kind_code = match kind {
@@ -138,6 +146,8 @@ pub fn read_source_clock(bytes: &[u8], kind: FileKind, extension: &str, modified
     if read == 0 {
         return clock;
     }
+    clock.width = text.width;
+    clock.height = text.height;
     clock.original = stamp_from(&text.original, &text.original_sub, &text.original_offset);
     clock.digitized = stamp_from(&text.digitized, &text.digitized_sub, &text.digitized_offset);
     clock.tiff = stamp_from(&text.tiff, &text.tiff_sub, &text.tiff_offset);
@@ -566,6 +576,8 @@ mod tests {
     fn clock(kind: FileKind, original: Option<WallStamp>, modified: Option<FileInstant>) -> SourceClock {
         SourceClock {
             kind,
+            width: 0,
+            height: 0,
             original,
             digitized: None,
             tiff: None,

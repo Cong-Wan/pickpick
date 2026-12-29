@@ -199,6 +199,10 @@ int pickpick_jpeg_decode(const uint8_t* data, size_t size, uint8_t** out_rgb, in
     jpeg_create_decompress(&info);
     jpeg_mem_src(&info, (unsigned char*)data, (unsigned long)size);
     jpeg_read_header(&info, TRUE);
+    if ((uint64_t)info.image_width * info.image_height * 8 + size > (1280ull << 20)) {
+        jpeg_destroy_decompress(&info);
+        return 2;
+    }
     info.out_color_space = JCS_RGB;
     jpeg_start_decompress(&info);
     width = (int)info.output_width;

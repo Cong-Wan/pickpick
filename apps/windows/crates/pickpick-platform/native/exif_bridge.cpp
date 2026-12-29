@@ -30,6 +30,8 @@ struct ExifText {
     char tiff[32];
     char tiffSub[16];
     char tiffOffset[16];
+    uint32_t width;
+    uint32_t height;
 };
 
 void copyText(char* dest, size_t capacity, const std::string& text) {
@@ -89,7 +91,7 @@ bool extensionIs(const char* extension, const char* expected) {
     return extension != nullptr && std::strcmp(extension, expected) == 0;
 }
 
-bool readExif(const uint8_t* data, size_t size, int kind, const char* extension, Exiv2::ExifData& exif) {
+bool readExif(const uint8_t* data, size_t size, int kind, const char* extension, Exiv2::ExifData& exif, ExifText* out) {
     Exiv2::IptcData iptc;
     Exiv2::XmpData xmp;
     if (kind == kKindRaw && extensionIs(extension, "rw2")) {
@@ -109,6 +111,8 @@ bool readExif(const uint8_t* data, size_t size, int kind, const char* extension,
         return false;
     }
     image->readMetadata();
+    out->width = image->pixelWidth();
+    out->height = image->pixelHeight();
     exif = image->exifData();
     return true;
 }
@@ -122,7 +126,7 @@ extern "C" int pickpick_exif_read(
     }
     try {
         Exiv2::ExifData exif;
-        if (!readExif(data, size, kind, extension, exif)) {
+        if (!readExif(data, size, kind, extension, exif, out)) {
             return 0;
         }
         fill(exif, out);
