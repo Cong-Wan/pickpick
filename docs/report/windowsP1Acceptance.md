@@ -210,3 +210,62 @@ Release `build.ps1 -RustBin ../third_party/rust-stable-msvc/bin -Configuration R
 最终 `.tmp/p1-final-19-sol/run.ps1 -ShellCopies`（`.tmp/p1-final-sol/p19-safety4.log`，`85bc322d72c342bd956f3759a4872d7c/`）通过。排队后 Esc 未进入执行帧，确认退回清单，索引为空。等待执行帧时取消无文件移动；排入重复执行、未回执时关闭，回调 0.2 微秒、回收 3.7 ms，索引仍为空。对独立 20 张副本确认全部后回执，在第一份原件暂存时关闭，回调 2.3 微秒、回收约 8.3 ms，19 份未移动，唯一日志与缺失原件相符（`b7ecd290be48282f8d2936b31c0c8b93`）。另一组 20 张在第一份移动时取消，回调 2.9 微秒，100 ms 后仍只有一份暂存。两组均按本轮唯一日志令牌和实际缺失文件名称显式放回，全部 40 份逐字节一致。该入口为真实后台会话、Shell、日志及保护路径，执行帧由入口显式回执，排队竞态使用事件边界延迟，未替换生产实现。
 
 原 19 的扫描、翻页、取消分析、重复提交、归位、关窗入口复跑通过（`.tmp/p1-final-general-sol/run.ps1 -ShellCopies`，`p19-general2.log`，`6bd30c3c6cb04f05a9561db8a867b696/`）。500 张扫描派发 32 微秒，8 ms 内取帧 73299 次，最新图库生效；两次导航 11.1 微秒入队，约 147.5 ms 到达；重复提交 6.1 微秒，执行帧回执前磁盘不动，放回与重扫约 19 ms。扫描中关窗入口 0.4 微秒、工作线程约 0.47 ms 退出。Debug 构建通过（`p19-build-Debug.log`）。
+
+提交 `f28b7d2`。
+
+## 最终回归（代码截至 `f28b7d2`）
+
+Windows x64 本机，PowerShell 5.1、Rust 1.101.0、MSVC 14.44.35207、SDK 10.0.26100.0、CUDA 13.5、RTX 4060 Ti。仓库根执行以下四条命令，全部返回 0：
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/windows/build.ps1 -RustBin ../third_party/rust-stable-msvc/bin -Configuration Debug
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/windows/verify.ps1 -RustBin ../third_party/rust-stable-msvc/bin -Configuration Debug -ShellCopies
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/windows/build.ps1 -RustBin ../third_party/rust-stable-msvc/bin -Configuration Release
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/windows/verify.ps1 -RustBin ../third_party/rust-stable-msvc/bin -Configuration Release -ShellCopies
+```
+
+记录集中在 `.tmp/p1-final-sol/`，最终通过的入口与证据如下。
+
+| 回归入口 | 实测结果 | 记录 |
+|---|---|---|
+| Debug、Release `build.ps1` | 原生与 Rust 工作区配套构建、EXE/DLL 配对成功 | `final-build-Debug.log` / `final-build-Release.log` |
+| 两配置 `verify.ps1 -ShellCopies` | clusteringCheck、ABI、真实 CUDA 近邻、两份 JPEG 照片形成一相似组且失败 0；真实回收回调、成对与单侧、凭据重绑定、重启放回、硬链接拒绝、整批预检、重命名后日志对账、换根拒绝均通过 | `final-verify-Debug.log`、`final-verify-Release.log`，隔离 `trashDrill/5e7810d04104705ed8c6baaec5cf0f35/index`、`67aed5237f99280e4591954a64dd3991/index` |
+| P0 会话、布局和中断专项 | 从原 P0 入口复制到新目录，坏图按 P1-09 的全部失败入口检查；以足够分辨率的独立 JPEG 复验 30 行滚动、复核和顶层命中、过期确认及同数换选、失焦、真实单项回收/归位、双槽错位和失效、中文配对原片及清单锁定。另复验 `AfterIntent`、`AfterCopied`、`BeforeShell`、`AfterShell`、`BeforeOriginalRename`、`AfterStagedFiles(1)`、`BeforeRestore`、空间预检与目录联接。均通过 | `.tmp/p1-final-p0-sol/run.ps1 -ShellCopies`、`final-p0.log`，新目录 `91eff4ead7d5666f24d3ff06db7a0a02`、`852fb5d8d1504bb144d5e12cf6caa1d2` |
+| 20/21 再验 | 以最终 `session.rs` 加独立停点调用首项真实暂存，配对单侧、同名占位、换根、核对重试、空库及再次放回均通过。三次当轮操作的原件归位逐字节核对 | `.tmp/p1-final-reconcile-sol/run.ps1 -ShellCopies`、`final-reconcile.log`、`715c0843f6224e90b656107873c9d8d3/index` |
+| 19 后台专项 | 排队取消、活动分析取消、快速翻页、重复提交、执行帧前关窗、实际第一项暂存后的取消和关窗、显式逐项放回通过 | `p19-safety4.log`、`p19-general2.log`，详见 19 补验 |
+| 23 最终 Release 暂存 | 使用最终 EXE、桥及 CUDA/CRT，生产打包脚本递归导入和 `checkLayout.cmake` 核验通过。精简 PATH 下再次实际启动、JPEG 预览、RAW 显式加载和失败清像素、分析、进程 DLL 来源及原件散列通过 | `final-stage.log`、`final-package-smoke.log`，最终暂存 `.build/windows/x64/stage/0.1.0-p1-707a0740791545898fd754ba0d9ea2b0`，截图 `.tmp/p1-23-sol/67784c95e05248b4bd739205e2f50af2/` |
+| 19 真实窗口响应 | 最终 Release 窗口实际导入 300 张 JPEG 副本并分析（44850 对），Win32 `SendMessageTimeout(WM_NULL)` 12 次最大往返 15.81 ms；Esc 后回到模式选择且未发布分组，再次分析期间关窗到进程退出约 502.5 ms。300 份逐字节核对通过，空索引。截图确认开始、取消和重试三个状态 | `.tmp/p1-23-sol/window-response.ps1`、`window-response.log`，截图和副本 `24166d0d4c8c46519f8436bf8f090e15/` |
+
+两配置的真实回收演练均因 Windows 错误 1314 未能创建文件级重解析点，独立目录联接拒绝路径已实测。实窗截图观察到部分中文标签及数字字形间距或叠字问题，未做专项字体渲染修复。实际窗口分析响应已测，文件移动期间的取消和关闭使用生产 Desktop 和显式呈现回执入口，未测真实交换链呈现回执期间的长期鼠标压力。未进行强制断电、回收站系统策略变更或操作历史恢复记录。
+
+## 06–26 逐项最终状态
+
+「通过」限表内实际样本或入口，「部分通过」表示功能已修复且具备实际证据、仍有原验收矩阵场景未测。21 项都有对应实现提交和验收证据。8 项在已验收范围通过，13 项部分通过，尚无完全缺少证据的项。
+
+| P1 | 实现提交 | 最终状态 | 已测证据 | 未测或限制 |
+|---|---|---|---|---|
+| 06 | `92128c5` | 通过 | 48×32 四角色块 JPEG 方向 1–8、原生及界面逐像素；RW2/CR2 合成预览 | 真实相机 RAW 元数据组合 |
+| 07 | `65a5838` | 部分通过 | PNG 红色/透明白底、WebP、损坏 HEIC 拒绝、PNG 两副本真实分析 | AVIF、HEIF/HEIC 成功解码环境及真实样本 |
+| 08 | `e05dd8f`、`05e705b` | 部分通过 | 双图独立切源，合成 RAW 失败清槽与锁行，JPEG 160×107 复核，版本变化拒绝，Release 实窗显式加载 CUDA | 真实相机 RAW 成功显影及 CPU/CUDA 像素一致性 |
+| 09 | `a64fec0` | 通过 | 正常、部分失败与全部失败，P0 回归坏图留失败页 | 未人为破坏 ABI 返回值 |
+| 10 | `b1951ed` | 部分通过 | 导入前、预览打开、分析启动前修改副本拒绝；P0 复核改写锁行 | 原生分析已进入读取过程时并发改写 |
+| 11 | `3aec6af` | 通过 | 100/500/1000 张 256 KiB 扫描、配对与顺序；峰值 6/7/8 MiB | 30 MiB 真实尺寸原片、长期扫描 |
+| 12 | `f736fa0` | 通过 | 多类顶层弹窗与底层操作/命中隔离，P0 双 Esc | 实窗长时间拖动和高 DPI |
+| 13 | `8c4f835` | 部分通过 | 30 日×20 组，两种 DIP 尺寸、首尾、键盘定位 | 实际系统高 DPI 指针命中 |
+| 14 | `f736fa0` | 通过 | 帮助、清单、结果 50 行可滚到末项，P0 30 行 | 实际高 DPI 排版 |
+| 15 | `8d2bcb0` | 部分通过 | 红蓝两库真实 Vulkan 上传和像素回读、缓存与像素版本 | 跨图库实窗交换链首帧重复读回 |
+| 16 | `321b720` | 通过 | A/B 换图旋转、对比组角度与撤回 | 实窗高 DPI 交互 |
+| 17 | `321b720` | 通过 | 空收藏释放槽及禁用，离开重入、恢复全部 | 实窗高 DPI 交互 |
+| 18 | `8d2bcb0` | 通过 | 8192/8193/9504 两种真实 GPU 设备限制、双图缩放上传、错误尺寸与重试 | 实际显存耗尽与超大高宽组合 |
+| 19 | `250363e`、`f28b7d2` | 部分通过 | 500 张后台切库、快速翻页，Esc 队列取消、重复执行、呈现回执前无移动，处理中关窗/取消及全部放回；300 张真实窗口响应/分析取消/关窗 | 真窗口中的长期文件操作压力、系统对话框/驱动长期阻塞、强杀 |
+| 20 | `0f7012e` | 部分通过 | 首份暂存，配对新 ID 及残留锁定、未选字节一致，最终重跑通过 | 真实相机 RAW 成功复核解锁、多轮混合结果 |
+| 21 | `0f7012e` | 部分通过 | 同名占位、换根、核对失败使旧库失效，显式重试、空库、多次归位 | 多项跨轮混合失败、长期权限异常 |
+| 22 | `e1e122c` | 部分通过 | 真实 Shell Pre/Post 回调、PIDL 重绑定、保护原件及重启归位 | 真实绑定失败、空回收站、策略阻止和回调丢失，文件重解析点权限 1314 |
+| 23 | `a844869` | 部分通过 | 最终暂存七项 PE 闭包、清单散列、精简 PATH 下实际 DLL 来源、JPEG 实窗、RAW 显式加载及分析 | 无开发环境干净机器、无 NVIDIA 驱动、非零延迟导入 PE 工具链 |
+| 24 | `3e7e9a1` | 部分通过 | 9504×6336、超限头部拒绝、42 次翻页、双图；1000 同日 2428 MiB 拒绝且核心进度 0；峰值工作集 630505472 字节 | 真 RAW、长期压力和各分配阶段峰值 |
+| 25 | `a64fec0` | 部分通过 | 正常、部分失败及全部失败的原始计数，Debug/Release 原生相似组回归 | 矛盾 ABI 计数拒绝及保护原有效快照仅代码审查 |
+| 26 | `52019d7` | 部分通过 | 空清单、取消重启、连续启动释放和工作集稳定 | 真实线程/内存资源耗尽 |
+
+## Git 与数据边界
+
+工作树 `C:/Users/wilbur/Documents/pickpick-layout`，分支 `fix/windows-p1`。本轮接手基点 `f736fa0`，9 笔有代码变化的后续中文提交为 `05e705b`、`8c4f835`、`8d2bcb0`、`3e7e9a1`、`e1e122c`、`0f7012e`、`250363e`、`a844869`、`f28b7d2`。之前 9 笔修复按上表保留，未重复实现。最终报告独立本地提交，代码截至 `f28b7d2`；`origin/master=434ed7d` 已是当前分支祖先。`git diff --check f736fa0..HEAD` 通过，报告提交前的跟踪工作树与暂存区为空，根目录 `vc140.pdb` 单独未跟踪。没有推送、合并、变基、历史改写、删除或清理样本/保护/恢复目录。所有真实文件移动使用本轮生成隔离副本和各自的 `PICKPICK_PROTECT_INDEX`，回收副本、测试停点和恢复记录保留。未修改 macOS 或共享核心算法。
