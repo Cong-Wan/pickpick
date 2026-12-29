@@ -1191,13 +1191,8 @@ impl Shell {
         if !matches!(self.route, AppRoute::Preview | AppRoute::Review) {
             return;
         }
-        let Some(id) = self.canvas_photo_id() else {
-            return;
-        };
-        let Some(photo) = self.photo(&id).cloned() else {
-            return;
-        };
-        if fixed_source(&photo).is_some() {
+        let visible = self.visible_photos();
+        if visible.is_empty() || visible.iter().all(|item| fixed_source(item).is_some()) {
             return;
         }
         self.source = source;
@@ -2135,23 +2130,31 @@ impl Shell {
         self.apply_saved_rotation();
     }
 
+    fn visible_photos(&self) -> Vec<PhotoAsset> {
+        let ids = if self.route == AppRoute::Preview {
+            self.viewer.photo_id.clone().into_iter().collect::<Vec<_>>()
+        } else {
+            self.head_ids()
+        };
+        ids.iter().filter_map(|id| self.photo(id).cloned()).collect()
+    }
+
     fn reject_changed_source(&mut self, photo: &PhotoAsset, source: DisplaySource) -> bool {
-        if photo.sample.is_some() || self.imported.is_none() || source != DisplaySource::Jpeg {
+        if photo.sample.is_some() || self.imported.is_none() {
             return false;
         }
-        let Some(file) = photo
-            .files
-            .iter()
-            .find(|file| file.kind == pickpick_core::FileKind::Jpeg)
-            .or_else(|| {
+        let file = match source {
+            DisplaySource::Raw => photo.files.iter().find(|file| file.kind == pickpick_core::FileKind::Raw),
+            DisplaySource::Jpeg => photo.files.iter().find(|file| file.kind == pickpick_core::FileKind::Jpeg).or_else(|| {
                 photo.files.iter().find(|file| {
                     matches!(
                         file.relative_name.rsplit('.').next().map(|extension| extension.to_ascii_lowercase()).as_deref(),
                         Some("png" | "webp" | "avif" | "heic" | "heif")
                     )
                 })
-            })
-        else {
+            }),
+        };
+        let Some(file) = file else {
             return false;
         };
         if let Err(message) = self.jpeg_still_matches(photo, file) {
@@ -2672,7 +2675,9 @@ mod tests {
         shell.sync_slots();
         assert_eq!(shell.slots[0].key.as_ref().map(|key| key.source), Some(DisplaySource::Raw));
         assert!(shell.slots[0].rgba.is_none());
-        assert_eq!(shell.slots[0].failure.as_deref(), Some(crate::copy::RAW_DEVELOP_FAILED));
+        let raw_failure = shell.slots[0].failure.clone().unwrap_or_default();
+        assert!(raw_failure.starts_with(crate::copy::RAW_DEVELOP_FAILED), "{raw_failure}");
+        assert!(!raw_failure.contains("内嵌"));
     }
 
     #[test]

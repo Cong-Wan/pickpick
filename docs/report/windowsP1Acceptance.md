@@ -1,6 +1,6 @@
 # Windows P1 修复验收
 
-版本 1.0。分支 `fix/windows-p1`，基线 `434ed7d`。对应 [修复计划](../plan/windowsP1Repair.md) 与 [审查报告](../codeReview/windowsPortAudit.md) 06–26。样本和验收入口只在本轮新建的隔离目录，未加入提交：`.tmp/p1-06-orient/`、`.tmp/p1-16-session/`、`.tmp/p1-11-scan/`、`.tmp/p1-10-identity/`、`.tmp/p1-26-start/`、`.tmp/p1-25-counts/`、`.tmp/p1-07-still/`。没有使用真实图库、既有保护索引、测试框架或 Mock。
+版本 1.0。分支 `fix/windows-p1`，基线 `434ed7d`。对应 [修复计划](../plan/windowsP1Repair.md) 与 [审查报告](../codeReview/windowsPortAudit.md) 06–26。样本和验收入口只在本轮新建的隔离目录，未加入提交：`.tmp/p1-06-orient/`、`.tmp/p1-16-session/`、`.tmp/p1-11-scan/`、`.tmp/p1-10-identity/`、`.tmp/p1-26-start/`、`.tmp/p1-25-counts/`、`.tmp/p1-07-still/`、`.tmp/p1-07-recheck/`、`.tmp/p1-08-raw/`。没有使用真实图库、既有保护索引、测试框架或 Mock。
 
 ## 06　JPEG 方向
 
@@ -74,7 +74,7 @@ Release `scripts/windows/build.ps1 -Configuration Release` 通过，`c_api.cpp` 
 | 一张可分析、一张损坏 | 进入分组，失败 1，计数仍自洽 |
 | 两张损坏 | 不发布分组，文案为「全部照片分析失败」，失败页有重试 |
 
-未测：核心返回互相矛盾的计数时的拒绝路径只存在于代码，没有人为改坏 DLL。低分辨率 48×32 会整组失败，已用放大图避开。
+未测：核心返回互相矛盾的计数时的拒绝路径只存在于代码，没有人为改坏 DLL。低分辨率 48×32 会整组失败，已用放大图避开。提交 `a64fec0`。
 
 ## 07　PNG 与其它静图走 WIC，不再当成缺少 JPG
 
@@ -88,4 +88,19 @@ Release `scripts/windows/build.ps1 -Configuration Release` 通过，`c_api.cpp` 
 | 8×8 WebP | 本机 WIC 能解，预览 256 字节，无警告 |
 | 伪造 HEIC | 导入警告与显示都是「此电脑不能解码这种图片」，不含「缺少 JPG」 |
 
-未测：AVIF 样本、带透明通道的合成像素、以及长边达到 1600 的 PNG 是否能完成分组。Release `build.ps1` 通过。
+提交 `65a5838`。复验目录 `.tmp/p1-07-recheck/`：由既有 48×32 JPEG 放大的 1600×1067 PNG 两张副本进入分组，照片 2、组 1。全透明 8×8 PNG 左上角合成为 255,255,255,255。AVIF 仍没有可用样本，未测。
+
+## 08　RAW 显影显示，混合双图按侧切源
+
+状态：部分通过。显示 RAW 走 `pickpick_raw_display_develop`，输出约定为顶行在上的 RGBA8、`pickpick-raw-cuda-v1` 相机矩阵、方向在显影内应用、长边不超过 2048。调用方复制后释放 C 缓冲。这条路径不读内嵌 JPEG。每侧按自己的文件决定来源：只有 JPG 的一侧在请求 RAW 时保持 JPG，成对的一侧才进入显影。显影失败不保留 JPG 像素，切回 JPG 恢复原像素。标签写「RAW 显影」，不写「内嵌预览」。
+
+隔离目录 `.tmp/p1-08-raw/`。RAW 样本是既有的 1282 字节合成 RW2，不是相机原片。
+
+| 样本 | 结果 |
+|---|---|
+| 纯 RW2 | 来源固定 RAW，无像素，文案「无法显影此 RAW 原图：无法读取此 RAW」，标签为 RAW 显影失败 |
+| JPG+RW2 | JPG 像素 6828800；切 RAW 后像素清空；切回 JPG 像素恢复 |
+| 双图，RAW 配在 pair | 只有 JPG 的 only 留在槽 0，pair 在槽 1 显影失败 |
+| 双图对调，RAW 配在 only | only 在槽 0 显影失败，只有 JPG 的 pair 留在槽 1 |
+
+未测：真实相机 RAW 的显影像素、CUDA 与 CPU 路径差异、内嵌预览与显影成功像素的对照。合成 RW2 被 LibRaw 拒绝，不能当作显影成功。Release `build.ps1` 通过。

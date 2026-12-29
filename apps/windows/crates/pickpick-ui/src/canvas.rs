@@ -7,7 +7,7 @@
 //! 指定 JPG 失败就停在 JPG，不打开 RAW。指定 RAW 失败不改用内嵌 JPEG 或配对 JPG。
 
 use pickpick_core::{compute_histogram, FileKind, PhotoAsset, RgbHistogram, SampleFrame, HISTOGRAM_BOX_HEIGHT, HISTOGRAM_BOX_WIDTH};
-use pickpick_ffi::{decode_jpeg_bytes, decode_still_bytes, JpegImage};
+use pickpick_ffi::{decode_jpeg_bytes, decode_still_bytes, develop_raw_display, JpegImage};
 use pickpick_rules::histogram_anchor;
 
 use crate::copy::{JPG_MISSING, RAW_DEVELOP_FAILED};
@@ -186,6 +186,9 @@ fn is_still_name(name: &str) -> bool {
     )
 }
 
+/// 显示显影的长边上限。0 表示不缩小；这里固定 2048，避免整幅传感器像素留在界面槽位。
+pub const RAW_DISPLAY_LONG_EDGE: i32 = 2048;
+
 pub fn raw_path(photo: &PhotoAsset) -> Option<&str> {
     photo
         .files
@@ -221,10 +224,25 @@ where
             Ok(rgb_to_rgba(image))
         }
         DisplaySource::Raw => {
-            if raw_path(photo).is_none() {
+            let Some(path) = raw_path(photo) else {
+                return Err(RAW_DEVELOP_FAILED.to_string());
+            };
+            let _ = &mut open;
+            let image = develop_raw_display(path, RAW_DISPLAY_LONG_EDGE).map_err(|message| {
+                if message.starts_with(RAW_DEVELOP_FAILED) {
+                    message
+                } else {
+                    format!("{RAW_DEVELOP_FAILED}：{message}")
+                }
+            })?;
+            if image.rgba.len() != image.width as usize * image.height as usize * 4 {
                 return Err(RAW_DEVELOP_FAILED.to_string());
             }
-            Err(RAW_DEVELOP_FAILED.to_string())
+            Ok(RgbaImage {
+                width: image.width,
+                height: image.height,
+                rgba: image.rgba,
+            })
         }
     }
 }
@@ -439,7 +457,8 @@ mod tests {
             Ok(vec![1, 2, 3])
         })
         .unwrap_err();
-        assert_eq!(raw, RAW_DEVELOP_FAILED);
+        assert!(raw.starts_with(RAW_DEVELOP_FAILED), "{raw}");
+        assert!(!raw.contains("内嵌"));
         assert_eq!(opened.len(), 1);
     }
 

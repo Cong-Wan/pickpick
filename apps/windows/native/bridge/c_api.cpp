@@ -5,6 +5,7 @@
 #include "c_api.h"
 
 #include "cuda_neighbor_matcher.h"
+#include "raw_develop.h"
 #include "win_image_source.h"
 
 #include "similarityCore/similarityAnalyzer.h"
@@ -20,6 +21,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <mutex>
@@ -708,5 +710,63 @@ int pickpick_result_copy_similar_pair(const pickpick_analyze_handle* handle, int
     const int secondCode = copyText(item.minPairSecond, second, secondCapacity);
     return firstCode != 0 ? firstCode : secondCode;
 }
+
+int pickpick_raw_display_develop(const char* utf8Path, int maxLongEdge, std::uint8_t** outRgba, int* outWidth, int* outHeight,
+                                 int* outSourceWidth, int* outSourceHeight, int* outPath, char* error, std::size_t errorCapacity) {
+    if (outRgba != nullptr) {
+        *outRgba = nullptr;
+    }
+    if (outWidth != nullptr) {
+        *outWidth = 0;
+    }
+    if (outHeight != nullptr) {
+        *outHeight = 0;
+    }
+    if (utf8Path == nullptr || utf8Path[0] == '\0' || outRgba == nullptr || outWidth == nullptr || outHeight == nullptr) {
+        copyText("显影参数不合法", error, errorCapacity);
+        return 2;
+    }
+    try {
+        const pickpick::win::developedImage image = pickpick::win::developRawFile(utf8Path, maxLongEdge);
+        if (image.rgba.empty() || image.width <= 0 || image.height <= 0) {
+            copyText("无法显影此 RAW 原图", error, errorCapacity);
+            return 1;
+        }
+        const std::size_t bytes = image.rgba.size();
+        auto* copy = static_cast<std::uint8_t*>(std::malloc(bytes));
+        if (copy == nullptr) {
+            copyText("显影结果无法分配", error, errorCapacity);
+            return 4;
+        }
+        std::memcpy(copy, image.rgba.data(), bytes);
+        *outRgba = copy;
+        *outWidth = image.width;
+        *outHeight = image.height;
+        if (outSourceWidth != nullptr) {
+            *outSourceWidth = image.sourceWidth;
+        }
+        if (outSourceHeight != nullptr) {
+            *outSourceHeight = image.sourceHeight;
+        }
+        if (outPath != nullptr) {
+            *outPath = image.path == pickpick::win::rawDevelopPath::cuda ? 1 : 0;
+        }
+        return 0;
+    } catch (const pickpick::similarity::sourceError& failure) {
+        copyText(failure.what(), error, errorCapacity);
+        return 1;
+    } catch (const std::bad_alloc&) {
+        copyText("显影内存不足", error, errorCapacity);
+        return 4;
+    } catch (const std::exception& failure) {
+        copyText(failure.what(), error, errorCapacity);
+        return 1;
+    } catch (...) {
+        copyText("无法显影此 RAW 原图", error, errorCapacity);
+        return 6;
+    }
+}
+
+void pickpick_raw_display_free(std::uint8_t* rgba) { std::free(rgba); }
 
 }

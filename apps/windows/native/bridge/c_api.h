@@ -125,6 +125,23 @@ PICKPICK_API int pickpick_result_copy_failure(const pickpick_analyze_handle* han
                                               size_t photo_id_capacity, char* reason, size_t reason_capacity);
 PICKPICK_API int pickpick_result_copy_fingerprint(const pickpick_analyze_handle* handle, int which, char* buffer, size_t capacity);
 
+/*
+ * 显示用的真实 RAW 显影。不读内嵌 JPEG 预览。
+ * 输出是顶行在上的 RGBA8，R、G、B、A 顺序，A 为 255。
+ * 色彩是 pickpick-raw-cuda-v1 的相机矩阵结果，不是显示 ICC。
+ * 方向由 LibRaw flip 在显影内部应用一次。
+ * width/height 是按 max_long_edge 缩小后的交付尺寸；source_* 是缩小前的传感器尺寸。
+ * max_long_edge <= 0 表示不缩小。
+ * 成功时 *out_rgba 由调用方用 pickpick_raw_display_free 释放。
+ * out_path：0 为 CPU，1 为 CUDA。
+ * 返回 0 成功，1 显影失败，2 参数不合法，4 内存不足，6 未知失败。
+ * error 可空；非空时写入失败原因，不含“内嵌预览”。
+ */
+PICKPICK_API int pickpick_raw_display_develop(const char* utf8_path, int max_long_edge, uint8_t** out_rgba, int* out_width,
+                                              int* out_height, int* out_source_width, int* out_source_height, int* out_path,
+                                              char* error, size_t error_capacity);
+PICKPICK_API void pickpick_raw_display_free(uint8_t* rgba);
+
 #ifdef __cplusplus
 }
 #endif

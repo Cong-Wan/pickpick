@@ -946,17 +946,27 @@ impl Pen<'_> {
         let state = if self.shell.slots[slot].failure.is_some() {
             "失败"
         } else if self.shell.slots[slot].rgba.is_some() {
-            if self.shell.photo(key.map(|item| item.photo_id.as_str()).unwrap_or("")).and_then(|photo| photo.sample.as_ref()).is_some() {
-                "示例主图"
-            } else {
-                "JPG 主图"
+            match source {
+                DisplaySource::Raw => "真实显影",
+                DisplaySource::Jpeg => {
+                    if self
+                        .shell
+                        .photo(key.map(|item| item.photo_id.as_str()).unwrap_or(""))
+                        .and_then(|photo| photo.sample.as_ref())
+                        .is_some()
+                    {
+                        "示例主图"
+                    } else {
+                        "JPG 主图"
+                    }
+                }
             }
         } else {
             "等待载入原图"
         };
         let mark = match source {
             DisplaySource::Jpeg => "JPG",
-            DisplaySource::Raw => "RAW",
+            DisplaySource::Raw => "RAW 显影",
         };
         format!("{name} · {mark} · {state}")
     }
