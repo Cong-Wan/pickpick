@@ -13,11 +13,14 @@
 //! 7. 都没有则日期未知
 //!
 //! RAW 的时间来自主 IFD，不读预览 JPEG。`day_key` 直接用拍摄地墙上的年月日，
-//! 不先换成 UTC。文件修改时间用导入时记下的一个偏移，整批共用。
+//! 不先换成 UTC。文件修改时间按导入时固定的 Windows 时区身份查询历史偏移。
 
 use pickpick_core::{CaptureTime, FileInstant, FileKind, TimeSource};
+use windows_sys::Win32::Foundation::{FILETIME, SYSTEMTIME, ERROR_SUCCESS};
 use windows_sys::Win32::System::SystemServices::TIME_ZONE_ID_DAYLIGHT;
-use windows_sys::Win32::System::Time::{GetTimeZoneInformation, GetTimeZoneInformationForYear};
+use windows_sys::Win32::System::Time::{DYNAMIC_TIME_ZONE_INFORMATION, EnumDynamicTimeZoneInformation,
+    GetDynamicTimeZoneInformation, GetTimeZoneInformation, GetTimeZoneInformationForYear, SystemTimeToFileTime,
+    SystemTimeToTzSpecificLocalTimeEx, TIME_ZONE_ID_INVALID};
 
 const KIND_JPEG: i32 = 1;
 const KIND_RAW: i32 = 2;
@@ -48,14 +51,29 @@ extern "C" {
     ) -> i32;
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy)]
 pub struct ImportZone {
+    /// Offset captured at import, used if the historical rule cannot be resolved.
     pub offset_minutes: i32,
+    dynamic: Option<DYNAMIC_TIME_ZONE_INFORMATION>,
 }
+
+impl std::fmt::Debug for ImportZone {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ImportZone").field("id", &self.format_id()).field("offset_minutes", &self.offset_minutes).finish()
+    }
+}
+
+impl PartialEq for ImportZone {
+    fn eq(&self, other: &Self) -> bool {
+        self.offset_minutes == other.offset_minutes && self.format_id() == other.format_id()
+    }
+}
+impl Eq for ImportZone {}
 
 impl ImportZone {
     pub fn fixed(offset_minutes: i32) -> Self {
-        Self { offset_minutes }
+        Self { offset_minutes, dynamic: None }
     }
 
     /// 导入开始时记一次。不要每张照片再读“现在”的时区。
@@ -63,27 +81,76 @@ impl ImportZone {
         capture_zone()
     }
 
+    /// Resolve an explicit Windows time zone without changing the system zone.
+    pub fn from_windows_key(key: &str) -> Option<Self> {
+        let mut index = 0;
+        loop {
+            let mut zone: DYNAMIC_TIME_ZONE_INFORMATION = unsafe { std::mem::zeroed() };
+            if unsafe { EnumDynamicTimeZoneInformation(index, &mut zone) } != ERROR_SUCCESS { return None; }
+            if zone_name(&zone) == key {
+                return Some(Self { offset_minutes: -(zone.Bias + zone.StandardBias), dynamic: Some(zone) });
+            }
+            index += 1;
+        }
+    }
+
     pub fn format_id(self) -> String {
+        if let Some(zone) = self.dynamic {
+            let name = zone_name(&zone);
+            if !name.is_empty() {
+                return if zone.DynamicDaylightTimeDisabled != 0 { format!("{name} (DST disabled)") } else { name };
+            }
+        }
         let sign = if self.offset_minutes < 0 { '-' } else { '+' };
-        let total = self.offset_minutes.abs();
+        let total = i64::from(self.offset_minutes).abs();
         format!("{sign}{:02}:{:02}", total / 60, total % 60)
     }
+
+    fn offset_at(self, instant: FileInstant) -> i32 {
+        self.dynamic.and_then(|zone| historical_offset(&zone, instant)).unwrap_or(self.offset_minutes)
+    }
+}
+
+fn zone_name(zone: &DYNAMIC_TIME_ZONE_INFORMATION) -> String {
+    let end = zone.TimeZoneKeyName.iter().position(|unit| *unit == 0).unwrap_or(zone.TimeZoneKeyName.len());
+    String::from_utf16_lossy(&zone.TimeZoneKeyName[..end])
 }
 
 fn capture_zone() -> ImportZone {
     unsafe {
-        let mut utc = std::mem::zeroed();
-        windows_sys::Win32::System::SystemInformation::GetSystemTime(&mut utc);
-        let mut yearly = std::mem::zeroed();
-        let yearly_ok = GetTimeZoneInformationForYear(utc.wYear, std::ptr::null(), &mut yearly);
+        let mut zone: DYNAMIC_TIME_ZONE_INFORMATION = std::mem::zeroed();
+        let kind = GetDynamicTimeZoneInformation(&mut zone);
+        if kind != TIME_ZONE_ID_INVALID {
+            let bias = zone.Bias + if kind == TIME_ZONE_ID_DAYLIGHT { zone.DaylightBias } else { zone.StandardBias };
+            return ImportZone { offset_minutes: -bias, dynamic: Some(zone) };
+        }
         let mut current = std::mem::zeroed();
         let kind = GetTimeZoneInformation(&mut current);
-        let source = if yearly_ok != 0 { yearly } else { current };
-        let daylight = kind == TIME_ZONE_ID_DAYLIGHT;
-        let bias = source.Bias + if daylight { source.DaylightBias } else { source.StandardBias };
-        ImportZone {
-            offset_minutes: -bias,
+        if kind == TIME_ZONE_ID_INVALID { return ImportZone::fixed(0); }
+        let bias = current.Bias + if kind == TIME_ZONE_ID_DAYLIGHT { current.DaylightBias } else { current.StandardBias };
+        ImportZone::fixed(-bias)
+    }
+}
+
+fn historical_offset(zone: &DYNAMIC_TIME_ZONE_INFORMATION, instant: FileInstant) -> Option<i32> {
+    let (year, month, day, hour, minute, second) = wall_from_unix(instant.seconds, 0);
+    let utc = SYSTEMTIME {
+        wYear: u16::try_from(year).ok()?, wMonth: month as u16, wDayOfWeek: 0, wDay: day as u16,
+        wHour: hour as u16, wMinute: minute as u16, wSecond: second as u16, wMilliseconds: 0,
+    };
+    unsafe {
+        if zone.DynamicDaylightTimeDisabled != 0 {
+            let mut yearly = std::mem::zeroed();
+            if GetTimeZoneInformationForYear(utc.wYear, zone, &mut yearly) == 0 { return None; }
+            return Some(-(yearly.Bias + yearly.StandardBias));
         }
+        let mut local: SYSTEMTIME = std::mem::zeroed();
+        if SystemTimeToTzSpecificLocalTimeEx(zone, &utc, &mut local) == 0 { return None; }
+        let mut utc_file: FILETIME = std::mem::zeroed();
+        let mut local_file: FILETIME = std::mem::zeroed();
+        if SystemTimeToFileTime(&utc, &mut utc_file) == 0 || SystemTimeToFileTime(&local, &mut local_file) == 0 { return None; }
+        let ticks = |time: FILETIME| (i64::from(time.dwHighDateTime) << 32) | i64::from(time.dwLowDateTime);
+        i32::try_from((ticks(local_file) - ticks(utc_file)) / 600_000_000).ok()
     }
 }
 
@@ -204,7 +271,8 @@ fn from_stamp(stamp: WallStamp, source: TimeSource) -> CaptureTime {
 }
 
 fn from_modified(instant: FileInstant, zone: ImportZone) -> CaptureTime {
-    let wall = wall_from_unix(instant.seconds, zone.offset_minutes);
+    let offset = zone.offset_at(instant);
+    let wall = wall_from_unix(instant.seconds, offset);
     CaptureTime {
         source: TimeSource::FileModified,
         year: wall.0,
@@ -214,7 +282,7 @@ fn from_modified(instant: FileInstant, zone: ImportZone) -> CaptureTime {
         minute: wall.4,
         second: wall.5,
         nanosecond: instant.nanoseconds,
-        utc_offset_minutes: Some(zone.offset_minutes),
+        utc_offset_minutes: Some(offset),
     }
 }
 
@@ -710,6 +778,6 @@ mod tests {
         assert_eq!(west.hour, 23);
         let zone = ImportZone::capture();
         assert!((-14 * 60..=14 * 60).contains(&zone.offset_minutes));
-        assert_eq!(zone.format_id().len(), 6);
+        assert!(!zone.format_id().is_empty());
     }
 }

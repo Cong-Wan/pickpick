@@ -168,6 +168,7 @@ struct ImportedFolder {
     folder: PathBuf,
     root: DirectoryIdentity,
     sources: Vec<TrackedSource>,
+    zone: ImportZone,
 }
 
 #[derive(Clone, Debug)]
@@ -808,6 +809,7 @@ impl Shell {
                     folder: path.to_path_buf(),
                     root: library.root.clone(),
                     sources: library.sources,
+                    zone: options.zone,
                 });
                 let mut manifest = library.manifest;
                 note_undecodable_stills(&mut manifest, self.work_cancel.as_deref());
@@ -2302,7 +2304,7 @@ impl Shell {
 
     fn reconcile_disk(&mut self) {
         let Some(imported) = self.imported.as_ref() else { return; };
-        let mut options = ScanOptions::with_zone(ImportZone::capture());
+        let mut options = ScanOptions::with_zone(imported.zone);
         options.cancel = self.work_cancel.clone();
         let scanned = scan_directory(&imported.folder, &options)
             .map_err(|error| format!("重扫失败：{}", error.message));
@@ -2396,7 +2398,7 @@ impl Shell {
         self.snapshot = Some(snapshot);
         self.reviews = reviews;
         self.revision = revision;
-        self.imported = Some(ImportedFolder { folder: pre.imported.folder.clone(), root: scanned.root, sources: scanned.sources });
+        self.imported = Some(ImportedFolder { folder: pre.imported.folder.clone(), root: scanned.root, sources: scanned.sources, zone: pre.imported.zone });
         self.library_stale = None;
         self.failure = None;
         self.route = AppRoute::Groups;
