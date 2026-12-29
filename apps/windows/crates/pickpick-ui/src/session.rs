@@ -29,7 +29,7 @@ use pickpick_rules::{
 };
 
 use crate::canvas::{
-    downsample, load_requested, source_file, CanvasView, DisplayRole, DisplaySource, OriginalRequestKey, TextureSlot, ZOOM_STEP,
+    downsample, load_requested, source_file, CanvasView, DisplayRole, DisplaySource, OriginalRequestKey, RgbaImage, TextureSlot, ZOOM_STEP,
 };
 use crate::copy::{DROP_EMPTY, DROP_FOLDER, DROP_ONE, DROP_UNREADABLE, RAW_DEVELOP_FAILED, SAMPLE_MARK_ONLY};
 use crate::samples::{self, accepted, preset_snapshot, request_for};
@@ -1965,19 +1965,7 @@ impl Shell {
             self.fail_review(&photo.id, message, lines);
             return;
         }
-        let decoded = (|| {
-            // Keep the selected file open without write/delete sharing during decoding.
-            let locked = fs::OpenOptions::new().read(true).share_mode(1).open(&file.path)
-                .map_err(|error| format!("无法读取原图：{}（{error}）", file.relative_name))?;
-            self.source_matches(&photo, file)?;
-            let image = load_requested(&photo, source, |_| {
-                let mut bytes = Vec::new();
-                (&locked).take(file.version.byte_size.saturating_add(1)).read_to_end(&mut bytes).map_err(|error| format!("无法读取原图：{error}"))?;
-                Ok(bytes)
-            })?;
-            self.source_matches(&photo, file)?;
-            Ok(image)
-        })();
+        let decoded = self.load_verified(&photo, source);
         match decoded {
             Ok(image) => {
                 let thumb = downsample(&image, 160);
@@ -2011,6 +1999,29 @@ impl Shell {
         }
     }
 
+    fn load_verified(&self, photo: &PhotoAsset, source: DisplaySource) -> Result<RgbaImage, String> {
+        let Some(file) = source_file(photo, source) else {
+            return load_requested(photo, source, |_| Err("没有匹配的源文件".to_string()));
+        };
+        if photo.sample.is_some() {
+            return load_requested(photo, source, |_| Err("示例没有磁盘原图".to_string()));
+        }
+        // Retain a read handle without write/delete sharing for both JPEG and RAW.
+        let locked = fs::OpenOptions::new().read(true).share_mode(1).open(&file.path)
+            .map_err(|error| format!("无法读取原图：{}（{error}）", file.relative_name))?;
+        self.source_matches(photo, file)?;
+        let image = load_requested(photo, source, |_| {
+            let mut bytes = Vec::new();
+            bytes.try_reserve_exact(file.version.byte_size as usize).map_err(|_| "没有足够内存读取原图".to_string())?;
+            (&locked).take(file.version.byte_size.saturating_add(1)).read_to_end(&mut bytes)
+                .map_err(|error| format!("无法读取原图：{error}"))?;
+            if bytes.len() as u64 != file.version.byte_size { return Err("原图长度已变化".to_string()); }
+            Ok(bytes)
+        })?;
+        self.source_matches(photo, file)?;
+        Ok(image)
+    }
+
     fn source_matches(&self, photo: &PhotoAsset, file: &pickpick_core::SourceFile) -> Result<(), String> {
         let imported = self.imported.as_ref().ok_or_else(|| "当前图库不能复核，未读取像素".to_string())?;
         let tracked = imported
@@ -2027,7 +2038,7 @@ impl Shell {
         {
             return Err(format!("{}：清单版本与追踪不一致，未读取像素", file.relative_name));
         }
-        let observed = pickpick_platform::probe_trash_child(&imported.root, &file.relative_name)
+        let observed = pickpick_platform::probe_image_child(&imported.root, &file.relative_name)
             .map_err(|error| format!("{}：无法读取磁盘（{}），未读取像素", file.relative_name, error.message))?;
         if !observed.exists
             || observed.is_reparse
@@ -2413,16 +2424,7 @@ impl Shell {
             let photo_id = item.key.photo_id.clone();
             let other_bytes = self.slots[1 - index].rgba.as_ref().map_or(0, |rgba| rgba.len() as u64);
             let remaining = pickpick_rules::BudgetLimits::current().visible_bytes.saturating_sub(other_bytes);
-            let loaded = load_requested(&item.photo, item.source, |path| {
-                let file = source_file(&item.photo, item.source).ok_or_else(|| "没有匹配的源文件".to_string())?;
-                let input = fs::OpenOptions::new().read(true).share_mode(1).open(path)
-                    .map_err(|_| format!("无法读取原图：{path}"))?;
-                self.source_matches(&item.photo, file)?;
-                let mut bytes = Vec::new();
-                bytes.try_reserve_exact(file.version.byte_size as usize).map_err(|_| "没有足够内存读取原图".to_string())?;
-                input.take(file.version.byte_size).read_to_end(&mut bytes).map_err(|error| format!("无法读取原图：{error}"))?;
-                Ok(bytes)
-            }).and_then(|image| {
+            let loaded = self.load_verified(&item.photo, item.source).and_then(|image| {
                 if image.rgba.len() as u64 > remaining {
                     Err("可见图像合计超出 1024 MiB，无法显示此侧".to_string())
                 } else { Ok(image) }

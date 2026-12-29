@@ -20,7 +20,7 @@ pub use dialog::{pick_folder, system_folder_dialog, FolderPicker};
 pub use failure::{ChangeScope, InputChange, PlatformError};
 pub use identity::{content_version, file_version, DirectoryIdentity, FileIdentity};
 pub use scan::{
-    classify_entry, import_folder, probe_trash_child, refresh_directory, scan_directory, verify_against, verify_library,
+    classify_entry, import_folder, probe_image_child, probe_trash_child, refresh_directory, scan_directory, verify_against, verify_library,
     EntryClass, ObservedSource, ScanOptions, ScannedLibrary, TrackedSource,
 };
 pub use protect::{

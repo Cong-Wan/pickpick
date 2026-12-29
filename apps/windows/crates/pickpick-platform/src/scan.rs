@@ -21,7 +21,7 @@ use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, FindClose, FindFirstFileExW, FindNextFileW, GetFileInformationByHandleEx, GetFinalPathNameByHandleW,
     ReadFile, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_SYSTEM,
     FILE_BASIC_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_FLAG_OVERLAPPED, FILE_GENERIC_READ,
-    FILE_ID_INFO, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_STANDARD_INFO, OPEN_EXISTING,
+    FILE_ID_INFO, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_STANDARD_INFO, OPEN_EXISTING,
     FindExInfoBasic, FindExSearchNameMatch, FIND_FIRST_EX_LARGE_FETCH, FileBasicInfo, FileIdInfo, FileStandardInfo,
 };
 use windows_sys::Win32::System::IO::{GetOverlappedResult, OVERLAPPED};
@@ -174,7 +174,7 @@ pub fn verify_library(library: &ScannedLibrary) -> Result<(), PlatformError> {
     let root = read_directory_identity(&library.root.open_path).map_err(|error| root_read_error(library, error))?;
     let mut observed = Vec::new();
     for source in &library.sources {
-        observed.push(read_observed(&library.root.open_path, &source.relative_name)?);
+        observed.push(read_observed(&library.root.open_path, &source.relative_name, FILE_GENERIC_READ)?);
     }
     verify_against(library, &root, &observed)?;
     let again = read_directory_identity(&library.root.open_path).map_err(|error| root_read_error(library, error))?;
@@ -323,11 +323,21 @@ pub fn refresh_directory(open_path: &str) -> Result<DirectoryIdentity, PlatformE
 }
 
 pub fn probe_trash_child(root: &DirectoryIdentity, relative_name: &str) -> Result<crate::trash::TrashObservation, PlatformError> {
+    probe_child(root, relative_name, FILE_GENERIC_READ)
+}
+
+/// Query identity even when a transient sharing restriction prevents reading pixels.
+/// Display and review still open a separate read handle before decoding.
+pub fn probe_image_child(root: &DirectoryIdentity, relative_name: &str) -> Result<crate::trash::TrashObservation, PlatformError> {
+    probe_child(root, relative_name, FILE_READ_ATTRIBUTES)
+}
+
+fn probe_child(root: &DirectoryIdentity, relative_name: &str, access: u32) -> Result<crate::trash::TrashObservation, PlatformError> {
     let parent = refresh_directory(&root.open_path)?;
     if !crate::trash::is_direct_child(relative_name) {
         return Ok(missing_trash_child(relative_name, parent.identity()));
     }
-    let observed = read_observed(&root.open_path, relative_name)?;
+    let observed = read_observed(&root.open_path, relative_name, access)?;
     Ok(crate::trash::TrashObservation {
         relative_name: relative_name.to_string(),
         identity: observed.identity,
@@ -499,7 +509,7 @@ enum OpenError {
 
 fn open_child(root: &DirectoryIdentity, name: &str) -> Result<OpenedFile, OpenError> {
     let open_path = join_extended(&root.open_path, name);
-    let handle = open_file(&open_path).map_err(|error| classify_open(error, "打开"))?;
+    let handle = open_file(&open_path, FILE_GENERIC_READ).map_err(|error| classify_open(error, "打开"))?;
     let basic = file_info::<FILE_BASIC_INFO>(&handle, FileBasicInfo).map_err(|error| classify_open(error, "属性"))?;
     if basic.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
         return Err(OpenError::Skip("路径是重解析点".to_string()));
@@ -545,9 +555,9 @@ fn file_class(photo: &LogicalPhoto, name: &str) -> FileClass {
     }
 }
 
-fn read_observed(root_open: &str, name: &str) -> Result<ObservedSource, PlatformError> {
+fn read_observed(root_open: &str, name: &str, access: u32) -> Result<ObservedSource, PlatformError> {
     let open_path = join_extended(root_open, name);
-    let handle = match open_file(&open_path) {
+    let handle = match open_file(&open_path, access) {
         Ok(handle) => handle,
         Err(error) if is_resource(error) => return Err(failure(4, format!("{name}：系统资源不足（{error}）"))),
         Err(_) => {
@@ -617,12 +627,12 @@ fn open_directory(open_path: &str) -> Result<OwnedHandle, u32> {
     Ok(OwnedHandle(handle))
 }
 
-fn open_file(open_path: &str) -> Result<OwnedHandle, u32> {
+fn open_file(open_path: &str, access: u32) -> Result<OwnedHandle, u32> {
     let wide = wide_path(open_path);
     let handle = unsafe {
         CreateFileW(
             wide.as_ptr(),
-            FILE_GENERIC_READ,
+            access,
             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
             std::ptr::null(),
             OPEN_EXISTING,
