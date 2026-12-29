@@ -217,6 +217,7 @@ pub struct Shell {
     pub recovery_offset: usize,
     pub full_text: Option<String>,
     pub full_offset: usize,
+    pub help_offset: usize,
     pub review: Option<OriginalReview>,
     pub keep_both_left: Option<String>,
     pub keep_both_right: Option<String>,
@@ -280,6 +281,7 @@ impl Shell {
             recovery_offset: 0,
             full_text: None,
             full_offset: 0,
+            help_offset: 0,
             review: None,
             keep_both_left: None,
             keep_both_right: None,
@@ -348,6 +350,11 @@ impl Shell {
         if self.full_text.is_some() {
             let next = self.full_offset as i32 + delta;
             self.full_offset = next.max(0) as usize;
+            return;
+        }
+        if matches!(self.dialog, Some(AppDialog::Shortcuts)) {
+            let next = self.help_offset as i32 + delta;
+            self.help_offset = next.max(0) as usize;
             return;
         }
         if matches!(self.dialog, Some(AppDialog::Recovery)) {
@@ -624,7 +631,42 @@ impl Shell {
         SessionId(self.id_clock)
     }
 
+    fn control_reaches(&self, id: &ControlId) -> bool {
+        if self.sheet_open() {
+            return matches!(id, ControlId::CancelDialog | ControlId::TrashScroll(_));
+        }
+        match &self.dialog {
+            None => true,
+            Some(AppDialog::Shortcuts) => matches!(id, ControlId::CancelDialog | ControlId::TrashScroll(_)),
+            Some(AppDialog::Template { .. }) => matches!(id, ControlId::CancelDialog | ControlId::Template(_)),
+            Some(AppDialog::Mode(_)) => matches!(id, ControlId::CancelDialog | ControlId::ChoosePreview | ControlId::ChoosePick),
+            Some(AppDialog::TrashManifest { .. }) => matches!(
+                id,
+                ControlId::CancelDialog
+                    | ControlId::TrashScroll(_)
+                    | ControlId::TrashToggle(_)
+                    | ControlId::TrashClear(_)
+                    | ControlId::TrashClearSelected
+                    | ControlId::TrashConfirmRequest
+                    | ControlId::TrashShowFull(_)
+                    | ControlId::TrashReview(_)
+            ),
+            Some(AppDialog::TrashConfirm { .. }) => {
+                matches!(id, ControlId::TrashBackToManifest | ControlId::TrashScroll(_) | ControlId::TrashExecute(_))
+            }
+            Some(AppDialog::TrashExecuting { .. }) => false,
+            Some(AppDialog::TrashResult { .. }) => matches!(
+                id,
+                ControlId::TrashRestore | ControlId::TrashOpenProtect | ControlId::TrashScroll(_) | ControlId::TrashDismiss
+            ),
+            Some(AppDialog::Recovery) => matches!(id, ControlId::CancelDialog | ControlId::TrashScroll(_) | ControlId::TrashRetry),
+        }
+    }
+
     fn activate(&mut self, id: ControlId) {
+        if !self.control_reaches(&id) {
+            return;
+        }
         match id {
             ControlId::OpenFolder => self.effect = ShellEffect::PickFolder,
             ControlId::Help => self.apply_input(InputAction::Help),
@@ -706,6 +748,7 @@ impl Shell {
             InputAction::Back => self.back(),
             InputAction::Help => {
                 if self.dialog.is_none() && self.route != AppRoute::Buffer {
+                    self.help_offset = 0;
                     self.dialog = Some(AppDialog::Shortcuts);
                 }
             }

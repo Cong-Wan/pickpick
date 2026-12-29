@@ -1,6 +1,6 @@
 # Windows P1 修复验收
 
-版本 1.0。分支 `fix/windows-p1`，基线 `434ed7d`。对应 [修复计划](../plan/windowsP1Repair.md) 与 [审查报告](../codeReview/windowsPortAudit.md) 06–26。样本和验收入口只在本轮新建的隔离目录，未加入提交：`.tmp/p1-06-orient/`、`.tmp/p1-16-session/`、`.tmp/p1-11-scan/`、`.tmp/p1-10-identity/`、`.tmp/p1-26-start/`、`.tmp/p1-25-counts/`、`.tmp/p1-07-still/`、`.tmp/p1-07-recheck/`、`.tmp/p1-08-raw/`。没有使用真实图库、既有保护索引、测试框架或 Mock。
+版本 1.0。分支 `fix/windows-p1`，基线 `434ed7d`。对应 [修复计划](../plan/windowsP1Repair.md) 与 [审查报告](../codeReview/windowsPortAudit.md) 06–26。样本和验收入口只在本轮新建的隔离目录，未加入提交：`.tmp/p1-06-orient/`、`.tmp/p1-16-session/`、`.tmp/p1-11-scan/`、`.tmp/p1-10-identity/`、`.tmp/p1-26-start/`、`.tmp/p1-25-counts/`、`.tmp/p1-07-still/`、`.tmp/p1-07-recheck/`、`.tmp/p1-08-raw/`、`.tmp/p1-12-modal/`。没有使用真实图库、既有保护索引、测试框架或 Mock。
 
 ## 06　JPEG 方向
 
@@ -103,4 +103,20 @@ Release `scripts/windows/build.ps1 -Configuration Release` 通过，`c_api.cpp` 
 | 双图，RAW 配在 pair | 只有 JPG 的 only 留在槽 0，pair 在槽 1 显影失败 |
 | 双图对调，RAW 配在 only | only 在槽 0 显影失败，只有 JPG 的 pair 留在槽 1 |
 
-未测：真实相机 RAW 的显影像素、CUDA 与 CPU 路径差异、内嵌预览与显影成功像素的对照。合成 RW2 被 LibRaw 拒绝，不能当作显影成功。Release `build.ps1` 通过。
+未测：真实相机 RAW 的显影像素、CUDA 与 CPU 路径差异、内嵌预览与显影成功像素的对照。合成 RW2 被 LibRaw 拒绝，不能当作显影成功。Release `build.ps1` 通过。提交 `e05dd8f`。
+
+## 12、14　弹窗只接顶层操作，清单和结果可滚到末项
+
+状态：通过。弹窗或全文页打开时，切日、开组、翻页、喜欢和双击不再进入会话。帮助正文改成固定关闭按钮下的滚动区。清单和结果本来就按视口裁切，滚动不改勾选。窗口在有弹窗时不平移画布，这次只复验了这段分支，没有改绘制顺序。
+
+隔离目录 `.tmp/p1-12-modal/`。960×640。
+
+| 页面 | 结果 |
+|---|---|
+| 示例预览上的帮助 | 左方向键、切日、翻页、双击都不改变目标和弹窗。末段「小端」起初不可见，滚动后可见 |
+| 模板 | 切日和开组无效 |
+| 确认 | 切日和喜欢无效 |
+| 50 行清单 | 滚到「末项失败」，勾选仍是第一项 |
+| 50 行结果 | 滚到「第50项失败」，弹窗仍是结果 |
+
+未测：真实指针拖拽的像素位移、高 DPI 下的命中。Debug 构建通过。

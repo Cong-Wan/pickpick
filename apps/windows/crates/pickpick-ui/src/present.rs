@@ -635,18 +635,10 @@ impl Pen<'_> {
             "模板窗口取消    Esc",
             "缓冲页点击空白、按其他普通按键返回分组",
         ];
-        let mut y = 108.0;
-        for line in lines {
-            let color = if matches!(line, "通用" | "预览" | "正常组" | "相似组" | "撤回") {
-                ACCENT
-            } else {
-                TEXT
-            };
-            self.text(188.0, y, line, 13.0, color);
-            y += 22.0;
-        }
-        self.text(188.0, y + 8.0, copy::HELP_GESTURE, 12.0, SECONDARY);
-        self.text(188.0, y + 48.0, copy::HELP_CASE, 12.0, SECONDARY);
+        let mut lines = lines.into_iter().map(str::to_string).collect::<Vec<_>>();
+        lines.push(copy::HELP_GESTURE.to_string());
+        lines.push(copy::HELP_CASE.to_string());
+        self.scroll_lines(188.0, 108.0, (self.metrics.width - 360.0).min(600.0), self.metrics.height - 56.0, self.shell.help_offset, &lines);
     }
 
     fn trash(&mut self, phase: TrashPhase) {
