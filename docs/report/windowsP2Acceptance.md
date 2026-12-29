@@ -89,3 +89,13 @@ Debug `build.ps1` 通过（`.tmp/p2-f-debug.log`）。`.tmp/p2-f-sol/run.ps1` �
 独立空输出目录缺件验证 `.tmp/p2-g-sol/missing.ps1` 最终 `missing4.log` 返回 0。脚本缺依赖根、CMake 缺 JPEG 静态库、CMake 缺 LibRaw、Cargo 缺桥接 DLL、Cargo 缺 Exiv2 五个场景均以对应诊断拒绝，未从开发 PATH 补齐。所有故意缺件仅位于本轮新建目录。
 
 最终 Debug 和 Release 工作区离线构建、`verify.ps1 -ShellCopies` 通过（`.tmp/p2-g-sol/final-Debug.log`、`final-Release.log`）。两配置均实际得出 CUDA RAW 对照最大绝对差 0、CUDA 近邻、两个生成 JPEG 相似组、真实 Shell 副本回收及放回。文件级重解析点因 Windows 1314 未构造。另 Release 强制 `PICKPICK_MATCHER=cpu` 的 `cpu.log` 返回 0，实际 CPU 近邻和两副本组通过；RAW 独立检查仍实际对照本机 CUDA，真实 CPU/CUDA 显影见 A。当前机具备 Toolkit 和 NVIDIA 驱动，独立无驱动与无 Toolkit 机器未测，未声称支持无需 Toolkit 的构建。
+
+35 提交 `83ed1d8`。
+
+## G　36　发布暂存及说明
+
+状态：部分通过。本机 README 公布编译要求、离线构建、对应 EXE 和 DLL、真实分析、CPU/CUDA 选择与回退、格式来源、复核和暂存限制。发布仍必须显式指定匹配 Release 产物，先核对全部必须文件及 CUDA reference、VC143 运行库，分析启动、RAW 显影和 matcher probe 的导出都必须存在，再建立全新的暂存目录。递归 PE 依赖与散列校验沿用 P1。
+
+`.tmp/p2-g-sol/stage.ps1` 通过。对独立复制的 Release 目录故意缺少 cudart，打包在创建目的目录前拒绝。真正暂存本轮 Release EXE、桥接 DLL、CUDA 运行库及四项 VC143 CRT，`checkLayout.cmake` 核对完整 `MANIFEST.sha256`，七个实际 PE 的延迟导入目录均为 0，普通依赖闭包通过（`stage.log`）。
+
+真实 Release 暂存程序在精简 PATH、独立工作目录及新保护索引下启动，1360×860 / DPI 96。`.tmp/p2-g-sol/package-smoke.ps1` 返回 0，生成非私人样本导入、预览、RAW 显式加载和失败清槽、切回 JPG 与分析各阶段均取得 HWND 定向本地截图（`package-smoke.log`），采样颜色数分别 2081、73、1086，区别实际预览、失败和分组画面。模块逐项核实 EXE、桥、cudart 与四项 CRT 来自暂存目录，`nvcuda.dll` 来自 Windows 系统目录。三个生成文件摘要一致，恢复索引为空，进程正常退出。没有真实样本截图。无驱动、无需 Toolkit 的实际目标机及完全洁净机器未测。
