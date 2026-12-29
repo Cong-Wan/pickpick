@@ -120,3 +120,11 @@ Release `scripts/windows/build.ps1 -Configuration Release` 通过，`c_api.cpp` 
 | 50 行结果 | 滚到「第50项失败」，弹窗仍是结果 |
 
 未测：真实指针拖拽的像素位移、高 DPI 下的命中。Debug 构建通过。
+
+提交 `f736fa0`。
+
+### 08 补验　清单复核沿用当前显示来源
+
+清单与主图使用同一来源选择和解码入口。复核先校验清单与完整追踪的身份、版本，打开文件时禁止写入和删除共享，解码期间再次校验，发布前再核对。真实显影失败后清空复核像素、取消勾选并锁定该行。缩略图长边最多 160。
+
+隔离目录 `.tmp/p1-08-review-sol/`。Debug `build.ps1 -RustBin ../third_party/rust-stable-msvc/bin -Configuration Debug` 通过。独立入口 `run.ps1` 最终返回 0（`run4.log`）。由四张 JPEG 副本、三份配对合成 RW2 与一份纯 RW2 扫描、分析并进入真实会话。配对 JPG 复核 160×107，选择 RAW 后配对复核显影失败且清除已勾选项，纯 RW2 通过复核控制入口出现显影失败，固定 JPG 仍出 160 长边像素，修改 RAW 副本后版本检查拒绝。合成 RAW 不能验证成功显影，真实相机 RAW 及真实窗口交互仍未测。复核过程没有执行文件操作。

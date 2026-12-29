@@ -6,7 +6,7 @@
 //! 换照片、换源、失效或移入回收站时先把纹理清掉，再解码。
 //! 指定 JPG 失败就停在 JPG，不打开 RAW。指定 RAW 失败不改用内嵌 JPEG 或配对 JPG。
 
-use pickpick_core::{compute_histogram, FileKind, PhotoAsset, RgbHistogram, SampleFrame, HISTOGRAM_BOX_HEIGHT, HISTOGRAM_BOX_WIDTH};
+use pickpick_core::{compute_histogram, FileKind, PhotoAsset, SourceFile, RgbHistogram, SampleFrame, HISTOGRAM_BOX_HEIGHT, HISTOGRAM_BOX_WIDTH};
 use pickpick_ffi::{decode_jpeg_bytes, decode_still_bytes, develop_raw_display, JpegImage};
 use pickpick_rules::histogram_anchor;
 
@@ -163,20 +163,12 @@ pub fn histogram_box() -> (f64, f64) {
     (f64::from(HISTOGRAM_BOX_WIDTH), f64::from(HISTOGRAM_BOX_HEIGHT))
 }
 
-pub fn jpeg_path(photo: &PhotoAsset) -> Option<&str> {
-    photo
-        .files
-        .iter()
-        .find(|file| file.kind == FileKind::Jpeg)
-        .map(|file| file.path.as_str())
-}
-
-pub fn still_path(photo: &PhotoAsset) -> Option<&str> {
-    photo
-        .files
-        .iter()
-        .find(|file| is_still_name(&file.relative_name))
-        .map(|file| file.path.as_str())
+pub fn source_file(photo: &PhotoAsset, source: DisplaySource) -> Option<&SourceFile> {
+    match source {
+        DisplaySource::Jpeg => photo.files.iter().find(|file| file.kind == FileKind::Jpeg)
+            .or_else(|| photo.files.iter().find(|file| is_still_name(&file.relative_name))),
+        DisplaySource::Raw => photo.files.iter().find(|file| file.kind == FileKind::Raw),
+    }
 }
 
 fn is_still_name(name: &str) -> bool {
@@ -188,14 +180,6 @@ fn is_still_name(name: &str) -> bool {
 
 /// 显示显影的长边上限。0 表示不缩小；这里固定 2048，避免整幅传感器像素留在界面槽位。
 pub const RAW_DISPLAY_LONG_EDGE: i32 = 2048;
-
-pub fn raw_path(photo: &PhotoAsset) -> Option<&str> {
-    photo
-        .files
-        .iter()
-        .find(|file| file.kind == FileKind::Raw)
-        .map(|file| file.path.as_str())
-}
 
 /// 只打开请求的那一侧。JPG 失败不会去读 `raw_path`。
 pub fn load_requested<F>(photo: &PhotoAsset, source: DisplaySource, mut open: F) -> Result<RgbaImage, String>
@@ -211,24 +195,21 @@ where
     }
     match source {
         DisplaySource::Jpeg => {
-            if let Some(path) = jpeg_path(photo) {
-                let bytes = open(path)?;
-                let image = decode_jpeg_bytes(&bytes)?;
-                return Ok(rgb_to_rgba(image));
-            }
-            let Some(path) = still_path(photo) else {
-                return Err(JPG_MISSING.to_string());
+            let file = source_file(photo, source).ok_or_else(|| JPG_MISSING.to_string())?;
+            let bytes = open(&file.path)?;
+            let image = if file.kind == FileKind::Jpeg {
+                decode_jpeg_bytes(&bytes)?
+            } else {
+                decode_still_bytes(&bytes).map_err(|message| format!("{message}：{}", file.path))?.0
             };
-            let bytes = open(path)?;
-            let (image, _alpha) = decode_still_bytes(&bytes).map_err(|message| format!("{message}：{path}"))?;
             Ok(rgb_to_rgba(image))
         }
         DisplaySource::Raw => {
-            let Some(path) = raw_path(photo) else {
+            let Some(file) = source_file(photo, source) else {
                 return Err(RAW_DEVELOP_FAILED.to_string());
             };
             let _ = &mut open;
-            let image = develop_raw_display(path, RAW_DISPLAY_LONG_EDGE).map_err(|message| {
+            let image = develop_raw_display(&file.path, RAW_DISPLAY_LONG_EDGE).map_err(|message| {
                 if message.starts_with(RAW_DEVELOP_FAILED) {
                     message
                 } else {
@@ -313,7 +294,7 @@ fn histogram_of(image: &RgbaImage) -> RgbHistogram {
     compute_histogram(&rgba, width, height)
 }
 
-fn downsample(image: &RgbaImage, long_edge: u32) -> (u32, u32, Vec<u8>) {
+pub fn downsample(image: &RgbaImage, long_edge: u32) -> (u32, u32, Vec<u8>) {
     let source_long = image.width.max(image.height).max(1);
     if source_long <= long_edge || image.width == 0 || image.height == 0 {
         return (image.width, image.height, image.rgba.clone());

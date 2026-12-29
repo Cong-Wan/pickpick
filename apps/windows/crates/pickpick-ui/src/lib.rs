@@ -18,7 +18,7 @@ mod window;
 
 pub use canvas::{histogram_origin, DisplaySource, OriginalRequestKey, ZOOM_FIT, ZOOM_MAX, ZOOM_STEP};
 pub use pages::{catalog_names, Surface, CATALOG};
-pub use session::Shell;
+pub use session::{ControlId, Shell, TrashPhase, TrashUi};
 pub use theme::{
     INITIAL_HEIGHT, INITIAL_WIDTH, MIN_HEIGHT, MIN_WIDTH, FONT_CJK, FONT_LATIN, FOLLOWS_SYSTEM_THEME,
 };

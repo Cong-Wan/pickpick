@@ -9,6 +9,8 @@
 
 use std::collections::BTreeSet;
 use std::fs;
+use std::io::Read;
+use std::os::windows::fs::OpenOptionsExt;
 use std::path::PathBuf;
 
 use pickpick_core::{
@@ -17,7 +19,7 @@ use pickpick_core::{
     GroupingSnapshot, GroupingSource, LibraryManifest, LibraryMode, ModeContext, PhotoAsset, ReviewBook, ReviewGroup,
     SessionId, SessionTokens, TrashPublishInput, TrashPublishPlan, TrashRestoreInput, TrashRestorePlan, ViewerState,
 };
-use pickpick_ffi::{decode_jpeg_bytes, decode_still_bytes, start_analysis, NativeAnalysis};
+use pickpick_ffi::{decode_still_bytes, start_analysis, NativeAnalysis};
 use pickpick_platform::{
     scan_directory, system_folder_dialog, verify_library, DirectoryIdentity, ImportZone, ScanOptions, ScannedLibrary, TrackedSource,
 };
@@ -27,9 +29,9 @@ use pickpick_rules::{
 };
 
 use crate::canvas::{
-    load_requested, CanvasView, DisplayRole, DisplaySource, OriginalRequestKey, TextureSlot, ZOOM_STEP,
+    downsample, load_requested, source_file, CanvasView, DisplayRole, DisplaySource, OriginalRequestKey, TextureSlot, ZOOM_STEP,
 };
-use crate::copy::{DROP_EMPTY, DROP_FOLDER, DROP_ONE, DROP_UNREADABLE, SAMPLE_MARK_ONLY};
+use crate::copy::{DROP_EMPTY, DROP_FOLDER, DROP_ONE, DROP_UNREADABLE, RAW_DEVELOP_FAILED, SAMPLE_MARK_ONLY};
 use crate::samples::{self, accepted, preset_snapshot, request_for};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1748,62 +1750,68 @@ impl Shell {
         for file in &photo.files {
             lines.push(format!("{} {}", file.relative_name, file.path));
         }
-        let jpeg = photo.files.iter().find(|file| file.kind == pickpick_core::FileKind::Jpeg);
-        let still = photo.files.iter().find(|file| {
-            matches!(
-                file.relative_name.rsplit('.').next().map(|extension| extension.to_ascii_lowercase()).as_deref(),
-                Some("png" | "webp" | "avif" | "heic" | "heif")
-            )
-        });
-        let Some(file) = jpeg.or(still) else {
-            lines.push("没有可解码的 JPG 原图".to_string());
-            self.fail_review(&photo.id, "没有可解码的 JPG 原图".to_string(), lines);
+        let source = effective_source(&photo, self.source);
+        let file = source_file(&photo, source);
+        let Some(file) = file else {
+            let message = if source == DisplaySource::Raw {
+                RAW_DEVELOP_FAILED.to_string()
+            } else {
+                "没有可解码的 JPG 原图".to_string()
+            };
+            lines.push(message.clone());
+            self.fail_review(&photo.id, message, lines);
             return;
         };
-        if let Err(message) = self.jpeg_still_matches(&photo, file) {
+        lines.push(format!("复核来源 {}", file.relative_name));
+        if let Err(message) = self.source_matches(&photo, file) {
             lines.push(message.clone());
             self.fail_review(&photo.id, message, lines);
             return;
         }
-        match fs::read(&file.path) {
-            Ok(bytes) => {
-                let decoded = if file.kind == pickpick_core::FileKind::Jpeg {
-                    decode_jpeg_bytes(&bytes).map(|image| (image, false))
-                } else {
-                    decode_still_bytes(&bytes)
-                };
-                match decoded {
-                Ok((image, _alpha)) => {
-                    let thumb = thumbnail_rgba(&image.rgb, image.width, image.height, 160);
-                    lines.push(format!("已解码 {} {}x{}", file.relative_name, image.width, image.height));
-                    self.image_blocked.remove(&photo.id);
-                    self.review = Some(OriginalReview {
-                        photo_id: photo.id.clone(),
-                        failure: String::new(),
-                        width: thumb.0,
-                        height: thumb.1,
-                        rgba: thumb.2,
-                    });
-                    self.full_text = Some(lines.join("\n"));
-                    self.full_offset = 0;
-                    self.notice = Some(format!("已在清单上方显示 {} 的缩略图", photo.id));
-                    self.rebuild_trash();
-                }
-                Err(message) => {
-                    lines.push(format!("解码失败：{message}"));
+        let decoded = (|| {
+            // Keep the selected file open without write/delete sharing during decoding.
+            let mut locked = fs::OpenOptions::new().read(true).share_mode(1).open(&file.path)
+                .map_err(|error| format!("无法读取原图：{}（{error}）", file.relative_name))?;
+            self.source_matches(&photo, file)?;
+            let image = load_requested(&photo, source, |_| {
+                let mut bytes = Vec::new();
+                locked.read_to_end(&mut bytes).map_err(|error| format!("无法读取原图：{error}"))?;
+                Ok(bytes)
+            })?;
+            self.source_matches(&photo, file)?;
+            Ok(image)
+        })();
+        match decoded {
+            Ok(image) => {
+                let thumb = downsample(&image, 160);
+                if thumb.0 == 0 || thumb.1 == 0 || thumb.0 > 160 || thumb.1 > 160 {
+                    let message = format!("缩略图尺寸无效 {}×{}", thumb.0, thumb.1);
+                    lines.push(message.clone());
                     self.fail_review(&photo.id, message, lines);
+                    return;
                 }
-                }
+                lines.push(format!("已解码 {} {}×{}，缩略图 {}×{}", file.relative_name, image.width, image.height, thumb.0, thumb.1));
+                self.image_blocked.remove(&photo.id);
+                self.review = Some(OriginalReview {
+                    photo_id: photo.id.clone(),
+                    failure: String::new(),
+                    width: thumb.0,
+                    height: thumb.1,
+                    rgba: thumb.2,
+                });
+                self.full_text = Some(lines.join("\n"));
+                self.full_offset = 0;
+                self.notice = Some(format!("已在清单上方显示 {} 的缩略图", photo.id));
+                self.rebuild_trash();
             }
-            Err(_) => {
-                let message = format!("无法读取原图：{}", file.path);
-                lines.push(message.clone());
+            Err(message) => {
+                lines.push(format!("解码失败：{message}"));
                 self.fail_review(&photo.id, message, lines);
             }
         }
     }
 
-    fn jpeg_still_matches(&self, photo: &PhotoAsset, file: &pickpick_core::SourceFile) -> Result<(), String> {
+    fn source_matches(&self, photo: &PhotoAsset, file: &pickpick_core::SourceFile) -> Result<(), String> {
         let imported = self.imported.as_ref().ok_or_else(|| "当前图库不能复核，未读取像素".to_string())?;
         let tracked = imported
             .sources
@@ -2186,21 +2194,11 @@ impl Shell {
         if photo.sample.is_some() || self.imported.is_none() {
             return false;
         }
-        let file = match source {
-            DisplaySource::Raw => photo.files.iter().find(|file| file.kind == pickpick_core::FileKind::Raw),
-            DisplaySource::Jpeg => photo.files.iter().find(|file| file.kind == pickpick_core::FileKind::Jpeg).or_else(|| {
-                photo.files.iter().find(|file| {
-                    matches!(
-                        file.relative_name.rsplit('.').next().map(|extension| extension.to_ascii_lowercase()).as_deref(),
-                        Some("png" | "webp" | "avif" | "heic" | "heif")
-                    )
-                })
-            }),
-        };
+        let file = source_file(photo, source);
         let Some(file) = file else {
             return false;
         };
-        if let Err(message) = self.jpeg_still_matches(photo, file) {
+        if let Err(message) = self.source_matches(photo, file) {
             self.fail_analysis(format!("输入已变化：{message}"));
             return true;
         }
@@ -2372,35 +2370,6 @@ fn protect_line(file: &pickpick_platform::ProtectFileReport) -> String {
         if file.recycle_parsing.is_empty() { "无" } else { file.recycle_parsing.as_str() },
         file.note
     )
-}
-
-fn thumbnail_rgba(rgb: &[u8], width: u32, height: u32, max_edge: u32) -> (u32, u32, Vec<u8>) {
-    if width == 0 || height == 0 || rgb.len() < (width as usize).saturating_mul(height as usize).saturating_mul(3) {
-        return (0, 0, Vec::new());
-    }
-    let max_edge = max_edge.max(1);
-    let (thumb_w, thumb_h) = if width <= max_edge && height <= max_edge {
-        (width, height)
-    } else {
-        let long_edge = u64::from(width.max(height));
-        let thumb_w = u32::try_from(u64::from(width) * u64::from(max_edge) / long_edge).unwrap_or(1).clamp(1, max_edge);
-        let thumb_h = u32::try_from(u64::from(height) * u64::from(max_edge) / long_edge).unwrap_or(1).clamp(1, max_edge);
-        (thumb_w, thumb_h)
-    };
-    let mut rgba = vec![0u8; thumb_w as usize * thumb_h as usize * 4];
-    for y in 0..thumb_h {
-        for x in 0..thumb_w {
-            let source_x = (u64::from(x) * u64::from(width) / u64::from(thumb_w)).min(u64::from(width - 1)) as usize;
-            let source_y = (u64::from(y) * u64::from(height) / u64::from(thumb_h)).min(u64::from(height - 1)) as usize;
-            let source_index = (source_y * width as usize + source_x) * 3;
-            let dest = (y as usize * thumb_w as usize + x as usize) * 4;
-            rgba[dest] = rgb[source_index];
-            rgba[dest + 1] = rgb[source_index + 1];
-            rgba[dest + 2] = rgb[source_index + 2];
-            rgba[dest + 3] = 255;
-        }
-    }
-    (thumb_w, thumb_h, rgba)
 }
 
 fn hidden_side(photo: &PhotoAsset, source: DisplaySource) -> Option<String> {
