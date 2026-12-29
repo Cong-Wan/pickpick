@@ -420,19 +420,21 @@ impl Pen<'_> {
             self.button(canvas.0 + 16.0, canvas.1 + 48.0, 140.0, copy::SHOW_ALL, ControlId::ShowAllPhotos, false);
         }
         let y = self.metrics.height - 52.0;
-        self.button(24.0, y, 88.0, "上一张", ControlId::MovePhoto(-1), false);
-        self.button(120.0, y, 88.0, "下一张", ControlId::MovePhoto(1), false);
-        let like = self
-            .shell
-            .viewer
-            .photo_id
-            .as_ref()
-            .map(|id| self.shell.reviews.photo(id).liked)
-            .unwrap_or(false);
-        self.icon(IconKind::Heart, 230.0, y + 8.0, if like { LIKE } else { SECONDARY });
-        self.button(254.0, y, 88.0, if like { "已喜欢" } else { "喜欢" }, ControlId::ToggleLike, false);
+        if self.shell.viewer.photo_id.is_some() {
+            self.button(24.0, y, 88.0, "上一张", ControlId::MovePhoto(-1), false);
+            self.button(120.0, y, 88.0, "下一张", ControlId::MovePhoto(1), false);
+            let like = self
+                .shell
+                .viewer
+                .photo_id
+                .as_ref()
+                .map(|id| self.shell.reviews.photo(id).liked)
+                .unwrap_or(false);
+            self.icon(IconKind::Heart, 230.0, y + 8.0, if like { LIKE } else { SECONDARY });
+            self.button(254.0, y, 88.0, if like { "已喜欢" } else { "喜欢" }, ControlId::ToggleLike, false);
+            self.zoom_tools(490.0, y);
+        }
         self.button(360.0, y, 110.0, "只看喜欢", ControlId::ToggleFavorites, false);
-        self.zoom_tools(490.0, y);
     }
 
     fn groups(&mut self) {

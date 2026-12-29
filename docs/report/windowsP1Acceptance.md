@@ -18,4 +18,12 @@
 
 Release 复跑样本目录 `.tmp/p1-06-orient/samples-20261229023328`。`scripts/windows/build.ps1 -Configuration Release` 与 `verify.ps1 -Configuration Release` 返回成功。`abiCheck` 打印「全部通过」，`folderCheck` 将两张副本分成一组。
 
-未测：真实相机 RAW；窗口 GPU 帧缓冲回读。显示路径使用的就是上述 JPEG 解码，方向在解码时只应用一次，手动旋转仍属 16。
+未测：真实相机 RAW；窗口 GPU 帧缓冲回读。显示路径使用的就是上述 JPEG 解码，方向在解码时只应用一次，手动旋转见 16。提交 `92128c5`。
+
+## 16、17　旋转与空收藏
+
+状态：通过。换照片或对比组时，画布角度改从该照片或当前对比组的记录读取。预览定位只使用筛选后的列表；空收藏不再回填全库第一张，纹理清空，喜欢、旋转、翻页和切源不再绘制。
+
+隔离索引 `.tmp/p1-16-session/index`。示例图库 `alpineTrip`：第一张转到 90°，下一张为 0°，返回后仍是 90°，绘制指令同为该角度。两个相似组各自保持角度，撤回后第一组仍是 90°。`tokyoStreet`：取消唯一喜欢后没有当前照片、没有像素、也没有新的喜欢；再点喜欢、旋转和翻页不改变目标。回首页再进入仍为空，显示全部后恢复图库且没有喜欢标记。
+
+本批只改 Rust。`cargo build --workspace --release --locked --offline` 通过。原生 `verify.ps1` 未因本批重跑。未测真实窗口里的指针点击，命中列表来自生产 `present`。

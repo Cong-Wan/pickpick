@@ -813,11 +813,8 @@ impl Shell {
         self.restore_pick = false;
         self.dialog = None;
         let order = self.preview_order();
+        // 定位只看筛选结果。空收藏保持无目标，不能回填未收藏的第一张。
         pickpick_core::sync_viewer(&order, &mut self.viewer, &self.reviews);
-        if self.viewer.photo_id.is_none() {
-            self.viewer.photo_id = order.first().cloned();
-            self.viewer.index = if order.is_empty() { None } else { Some(0) };
-        }
         self.canvas.fit();
         self.sync_slots();
     }
@@ -2068,6 +2065,16 @@ impl Shell {
             }
             self.slots[index].ensure(item.key, || loaded);
         }
+        self.apply_saved_rotation();
+    }
+
+    fn apply_saved_rotation(&mut self) {
+        let key = if self.is_comparing() {
+            self.selected_group.clone()
+        } else {
+            self.canvas_photo_id()
+        };
+        self.canvas.rotation_degrees = key.as_deref().map(|id| self.rotation_degrees(id)).unwrap_or(0);
     }
 
     fn slot_plan(&self) -> [Option<SlotPlan>; 2] {
