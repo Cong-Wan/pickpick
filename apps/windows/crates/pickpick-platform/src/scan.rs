@@ -5,6 +5,7 @@
 //! 只用 `FindFirstFileEx` 扫顶层。跳过 `.`、`..`、点开头、隐藏、系统、重解析点。
 //! 读内容走已经打开的句柄，避免枚举之后路径被换成别的对象。
 
+use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
@@ -27,12 +28,13 @@ use windows_sys::Win32::System::IO::{GetOverlappedResult, OVERLAPPED};
 
 use crate::failure::{failure, input_changed, ChangeScope, InputChange, PlatformError};
 use crate::identity::{content_version, file_version, DirectoryIdentity, FileIdentity};
-use crate::time::{filetime_to_instant, read_source_clock, resolve_capture_time, ImportZone};
+use crate::time::{filetime_to_instant, read_source_clock, resolve_capture_time, ImportZone, SourceClock};
 
 const VOLUME_NAME_DOS: u32 = 0;
 const VOLUME_NAME_GUID: u32 = 1;
 const FULL_READ_LIMIT: u64 = 128 << 20;
 const PREFIX_READ: u64 = 16 << 20;
+const METADATA_READERS: usize = 4;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EntryClass {
@@ -251,7 +253,7 @@ struct OpenedFile {
     modified: Option<pickpick_core::FileInstant>,
     changed: Option<pickpick_core::FileInstant>,
     number_of_links: u32,
-    bytes: Vec<u8>,
+    clock: SourceClock,
     display_path: String,
 }
 
@@ -262,6 +264,10 @@ fn assemble(
     zone: ImportZone,
 ) -> Result<ScannedLibrary, PlatformError> {
     let names: Vec<&str> = files.iter().map(|file| file.name.as_str()).collect();
+    let mut located: HashMap<&str, &OpenedFile> = HashMap::with_capacity(files.len());
+    for file in &files {
+        located.entry(file.name.as_str()).or_insert(file);
+    }
     let paired = pair_file_names(&names);
     for warning in paired.warnings {
         warnings.push(ScanWarning {
@@ -274,9 +280,9 @@ fn assemble(
     let mut photos = Vec::new();
     let mut sources = Vec::new();
     for photo in paired.photos {
-        let built = build_photo(&library, &photo, &files, zone);
+        let built = build_photo(&library, &photo, &located, zone);
         for file_name in &photo.file_names {
-            let opened = files.iter().find(|file| file.name == *file_name).expect("paired name");
+            let opened = located.get(file_name.as_str()).copied().expect("paired name");
             sources.push(TrackedSource {
                 photo_id: built.id.clone(),
                 relative_name: opened.name.clone(),
@@ -352,11 +358,16 @@ fn missing_trash_child(relative_name: &str, parent: FileIdentity) -> crate::tras
     }
 }
 
-fn build_photo(library: &str, photo: &LogicalPhoto, files: &[OpenedFile], zone: ImportZone) -> PhotoAsset {
+fn build_photo(
+    library: &str,
+    photo: &LogicalPhoto,
+    files: &HashMap<&str, &OpenedFile>,
+    zone: ImportZone,
+) -> PhotoAsset {
     let mut source_files = Vec::new();
     let mut clocks = Vec::new();
     for name in &photo.file_names {
-        let opened = files.iter().find(|file| file.name == *name).expect("paired name");
+        let opened = files.get(name.as_str()).copied().expect("paired name");
         let version = file_version(opened.identity, opened.byte_size, opened.modified, opened.changed);
         let content = content_version(opened.identity, opened.byte_size, opened.modified, opened.changed);
         let kind = match opened.class {
@@ -364,8 +375,7 @@ fn build_photo(library: &str, photo: &LogicalPhoto, files: &[OpenedFile], zone: 
             FileClass::Raw => FileKind::Raw,
             FileClass::Other => FileKind::Other,
         };
-        let extension = name.rsplit_once('.').map(|(_, extension)| extension).unwrap_or("");
-        clocks.push(read_source_clock(&opened.bytes, kind, extension, opened.modified));
+        clocks.push(opened.clock.clone());
         source_files.push(SourceFile {
             path: opened.display_path.clone(),
             relative_name: opened.name.clone(),
@@ -414,7 +424,7 @@ fn enumerate_children(
         return Err(map_root_error(error, "无法枚举顶层文件"));
     }
     let find = FindGuard(find);
-    let mut files = Vec::new();
+    let mut names = Vec::new();
     loop {
         check_cancel(options)?;
         let name = wide_text(&data.cFileName);
@@ -424,11 +434,7 @@ fn enumerate_children(
                 name,
                 reason: "不是普通文件".to_string(),
             }),
-            EntryClass::File => match open_child(root, &name) {
-                Ok(file) => files.push(file),
-                Err(OpenError::Resource(message)) => return Err(failure(4, message)),
-                Err(OpenError::Skip(reason)) => warnings.push(ScanWarning { name, reason }),
-            },
+            EntryClass::File => names.push(name),
         }
         let more = unsafe { FindNextFileW(find.0, &mut data) };
         if more == 0 {
@@ -437,6 +443,40 @@ fn enumerate_children(
                 return Err(map_root_error(error, "枚举顶层文件中断"));
             }
             break;
+        }
+    }
+    open_metadata(root, &names, options, warnings)
+}
+
+fn open_metadata(
+    root: &DirectoryIdentity,
+    names: &[String],
+    options: &ScanOptions,
+    warnings: &mut Vec<ScanWarning>,
+) -> Result<Vec<OpenedFile>, PlatformError> {
+    let mut files = Vec::with_capacity(names.len());
+    let readers = METADATA_READERS.max(1);
+    for chunk in names.chunks(readers) {
+        check_cancel(options)?;
+        let mut outcome = Vec::with_capacity(chunk.len());
+        std::thread::scope(|scope| {
+            let mut jobs = Vec::with_capacity(chunk.len());
+            for name in chunk {
+                jobs.push(scope.spawn(|| open_child(root, name)));
+            }
+            for job in jobs {
+                outcome.push(job.join().unwrap_or_else(|_| Err(OpenError::Resource("读取元数据的线程中断".to_string()))));
+            }
+        });
+        for (name, item) in chunk.iter().zip(outcome) {
+            match item {
+                Ok(file) => files.push(file),
+                Err(OpenError::Resource(message)) => return Err(failure(4, message)),
+                Err(OpenError::Skip(reason)) => warnings.push(ScanWarning {
+                    name: name.clone(),
+                    reason,
+                }),
+            }
         }
     }
     Ok(files)
@@ -471,8 +511,16 @@ fn open_child(root: &DirectoryIdentity, name: &str) -> Result<OpenedFile, OpenEr
     let byte_size = u64::try_from(standard.EndOfFile).unwrap_or(0);
     let modified = filetime_to_instant(basic.LastWriteTime);
     let changed = filetime_to_instant(basic.ChangeTime);
-    let bytes = read_for_metadata(&handle, byte_size).map_err(|error| classify_open(error, "读取"))?;
     let class = pair_file_names(&[name]).photos.into_iter().next().map(|photo| file_class(&photo, name)).unwrap_or(FileClass::Other);
+    let kind = match class {
+        FileClass::Jpeg => FileKind::Jpeg,
+        FileClass::Raw => FileKind::Raw,
+        FileClass::Other => FileKind::Other,
+    };
+    let extension = name.rsplit_once('.').map(|(_, extension)| extension).unwrap_or("");
+    let bytes = read_for_metadata(&handle, byte_size).map_err(|error| classify_open(error, "读取"))?;
+    let clock = read_source_clock(&bytes, kind, extension, modified);
+    drop(bytes);
     Ok(OpenedFile {
         name: name.to_string(),
         class,
@@ -481,7 +529,7 @@ fn open_child(root: &DirectoryIdentity, name: &str) -> Result<OpenedFile, OpenEr
         modified,
         changed,
         number_of_links: standard.NumberOfLinks,
-        bytes,
+        clock,
         display_path: join_display(&root.display_path, name),
     })
 }

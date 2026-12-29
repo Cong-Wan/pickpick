@@ -7,6 +7,8 @@
 //! 扩展名按 ASCII 大小写折叠。配对键也折叠主文件名：`Rose.JPG` 与 `rose.RW2` 是一张。
 //! 这是方案 6.1 的 Windows 规则。Mac `folderScanner` 的配对键区分大小写，这里不沿用。
 
+use std::collections::HashMap;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FileClass {
     Jpeg,
@@ -42,13 +44,15 @@ struct Item {
 
 pub fn pair_file_names<S: AsRef<str>>(names: &[S]) -> PairResult {
     let mut groups: Vec<(String, Vec<Item>)> = Vec::new();
+    let mut index: HashMap<String, usize> = HashMap::new();
     for name in names {
         let Some(item) = classify_name(name.as_ref()) else {
             continue;
         };
-        if let Some((_, bucket)) = groups.iter_mut().find(|(stem, _)| stem == &item.stem) {
-            bucket.push(item);
+        if let Some(&slot) = index.get(&item.stem) {
+            groups[slot].1.push(item);
         } else {
+            index.insert(item.stem.clone(), groups.len());
             groups.push((item.stem.clone(), vec![item]));
         }
     }
