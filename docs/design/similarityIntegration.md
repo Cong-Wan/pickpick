@@ -15,13 +15,13 @@ decription: pickpick macOS 应用与 similarityCore 的数据契约、桥接设�
 | 位置 | 对接内容 |
 | --- | --- |
 | `docs/design/duplicateDetection.md` | 日期分区、相似组约束、C++ 层职责与算法设计 |
-| `similarityCore/include/similarityCore/photoAsset.h` | `photoAsset`、`sourceFile`、`captureTime`、`PhotoId`、`sourceKind`、`timeSource` |
-| `similarityCore/include/similarityCore/imageSource.h` | `imageSource::supports/fetch`、`pixelBuffer`、`pixelFormat`、`sourceError` |
-| `similarityCore/include/similarityCore/similarityAnalyzer.h` | `analysisRequest`、`analysisResult`、`analysisProgress`、`cancelToken`、`analysisCancelled`、`analyze`、`rescore` |
-| `similarityCore/include/similarityCore/dayResult.h` | `dayResult`、`similarGroup`、`failedPhoto`、`photoSummary` |
-| `similarityCore/include/similarityCore/pairRecord.h` | `photoQuality` 的曝光、亮度、活跃单元和锐度字段，以及 `pairRecord`、`pairEvidence`、`pairDecision` |
-| `similarityCore/include/similarityCore/analysisConfig.h`、`version.h` | 默认算法配置、配置校验、版本及指纹 |
-| `similarityCore/tools/similarityEval/imageIoSource.mm`、`folderScanner.mm` | 离线工具的图像读取与扫描实现，差异见 §6、§10 |
+| `core/similarityCore/include/similarityCore/photoAsset.h` | `photoAsset`、`sourceFile`、`captureTime`、`PhotoId`、`sourceKind`、`timeSource` |
+| `core/similarityCore/include/similarityCore/imageSource.h` | `imageSource::supports/fetch`、`pixelBuffer`、`pixelFormat`、`sourceError` |
+| `core/similarityCore/include/similarityCore/similarityAnalyzer.h` | `analysisRequest`、`analysisResult`、`analysisProgress`、`cancelToken`、`analysisCancelled`、`analyze`、`rescore` |
+| `core/similarityCore/include/similarityCore/dayResult.h` | `dayResult`、`similarGroup`、`failedPhoto`、`photoSummary` |
+| `core/similarityCore/include/similarityCore/pairRecord.h` | `photoQuality` 的曝光、亮度、活跃单元和锐度字段，以及 `pairRecord`、`pairEvidence`、`pairDecision` |
+| `core/similarityCore/include/similarityCore/analysisConfig.h`、`version.h` | 默认算法配置、配置校验、版本及指纹 |
+| `core/similarityCore/tools/similarityEval/imageIoSource.mm`、`folderScanner.mm` | 离线工具的图像读取与扫描实现，差异见 §6、§10 |
 | [应用开发方案](../plan/20261222_appFramework.md) | 本期的数据模型、会话、分组校验和状态机 |
 
 本期实施 Swift 协议、数据模型、三个提供者、快照校验器、Objective-C++ 桥接、图像来源适配、调度和静态链接。首次核心接入只发布 `analyze` 结果，`rescore` 差异见 §8。
@@ -169,7 +169,7 @@ protocol groupingProvider: Sendable {
 
 ## 5. Objective-C++ 桥接接口设计
 
-后续新增 `pickpickApp/bridge/similarityBridge.h`、`similarityBridge.mm` 和 `pickpickApp/services/similarityGroupingProvider.swift`，启用 ARC、C++20。头文件仅暴露 Foundation/Objective-C 类型，两个块用 `NS_SWIFT_SENDABLE` 导入为 `@Sendable`。保留显式任务句柄，Swift 封装负责异步转换。
+后续新增 `apps/macOS/pickpickApp/bridge/similarityBridge.h`、`similarityBridge.mm` 和 `apps/macOS/pickpickApp/services/similarityGroupingProvider.swift`，启用 ARC、C++20。头文件仅暴露 Foundation/Objective-C 类型，两个块用 `NS_SWIFT_SENDABLE` 导入为 `@Sendable`。保留显式任务句柄，Swift 封装负责异步转换。
 
 ```objc
 #import <Foundation/Foundation.h>
@@ -461,45 +461,36 @@ Swift 提供者在构造桥接 DTO、复制请求和持有回调前，按实际�
 
 ## 9. 接入构建与实施步骤
 
-当前 `similarityCore/CMakeLists.txt` 建立静态目标 `similarityCore`，通过 `PUBLIC` 传递 OpenCV 依赖。`PICKPICK_OPENCV_DIR` 只追加搜索前缀。静态归档本身不包含供独立 Xcode 工程直接使用的传递链接清单。后续接入在应用侧消费现有目标，保持 `similarityCore/` 和 `3rdPart/` 只读。
+当前 `core/similarityCore/CMakeLists.txt` 建立静态目标 `similarityCore`，通过 `PUBLIC` 传递 OpenCV 依赖。包装工程通过 `OpenCV_DIR` 指定 OpenCV 配置目录。静态归档本身不包含供独立 Xcode 工程直接使用的传递链接清单。后续接入在应用侧消费现有目标，保持 `core/similarityCore/` 和 `third_party/macOS/` 只读。
 
 ### 9.1 接入前兼容性检查与应用侧消费目标
 
-接入前由并行核心任务核对 `similarityCore/src/parallelFor.h`。当前实现先在循环中构造多个 `std::thread`，循环结束后才逐一 `join`。已有线程启动后若下一次构造抛出 `std::system_error` 或分配异常，栈展开销毁仍可 `join` 的线程会触发 `std::terminate`。应用内桥接只能转换实际传播到边界的异常。
+接入前由并行核心任务核对 `core/similarityCore/src/parallelFor.h`。当前实现先在循环中构造多个 `std::thread`，循环结束后才逐一 `join`。已有线程启动后若下一次构造抛出 `std::system_error` 或分配异常，栈展开销毁仍可 `join` 的线程会触发 `std::terminate`。应用内桥接只能转换实际传播到边界的异常。
 
 启用进程内默认并行调用前，须由核心任务确认修复并提供对应版本与独立进程的失败路径记录。在至少一个工作线程启动后触发后续线程创建失败，分别覆盖系统资源和分配失败，核对停止派发、回收全部已启动线程、异常正常传播、进程存活及下一次调用可执行。桥接联调再核对传播的 `std::system_error` 和 `std::bad_alloc` 分别按 §7.3 交付一次 code 5 和 code 4，保留旧会话。确认前不启用默认并行分析，应用主体仍可独立使用日期及示例提供者。此项由核心任务处理，应用工程不修改核心。
 
-在应用侧 `pickpickApp/bridge/` 建立 CMake 包装工程。`photoFeatures::memoryBytes()` 对空的弱纹理描述子调用 `cv::Mat::elemSize()`，在本机预编译 OpenCV 4.14.0 的 Debug 头文件检查中触发 `res != 0` 断言。包装工程仅为 `similarityCore` 静态库的 Debug 配置私有定义 `NDEBUG`，保留调试符号。桥接、检查工具和应用本身沿用各自的调试配置。核心对空描述子显式处理后可移除该定义并复测。通过 `add_subdirectory("${coreRoot}" "${CMAKE_CURRENT_BINARY_DIR}/core" EXCLUDE_FROM_ALL)` 引用核心。建立实际调用桥接和核心版本接口的可执行目标 `similarityLinkCheck`，用 `target_link_libraries(similarityLinkCheck PRIVATE similarityCore)` 消费依赖，启用 Objective-C++、ARC、C++20 和所需系统框架。用 CMake File API 请求该目标的 `codemodel-v2`。接入时在项目根目录执行以下命令。
+在应用侧 `apps/macOS/pickpickApp/bridge/` 建立 CMake 包装工程。`photoFeatures::memoryBytes()` 对空的弱纹理描述子调用 `cv::Mat::elemSize()`，在本机预编译 OpenCV 4.14.0 的 Debug 头文件检查中触发 `res != 0` 断言。包装工程仅为 `similarityCore` 静态库的 Debug 配置私有定义 `NDEBUG`，保留调试符号。桥接、检查工具和应用本身沿用各自的调试配置。核心对空描述子显式处理后可移除该定义并复测。通过 `add_subdirectory("${coreRoot}" "${CMAKE_CURRENT_BINARY_DIR}/core" EXCLUDE_FROM_ALL)` 引用核心。建立实际调用桥接和核心版本接口的可执行目标 `similarityLinkCheck`，用 `target_link_libraries(similarityLinkCheck PRIVATE similarityCore)` 消费依赖，启用 Objective-C++、ARC、C++20 和所需系统框架。用 CMake File API 请求该目标的 `codemodel-v2`。接入时在项目根目录执行以下命令。
 
 ```bash
 set -eu
-buildRoot="$PWD/.tmp/appFramework/$(uuidgen)/similarityBuild"
-opencvRoot="$PWD/3rdPart/opencv"
+buildRoot="$PWD/.build/macOS/arm64"
 for configuration in Debug Release
 do
-  buildDir="$buildRoot/$configuration"
-  mkdir -p "$buildDir/.cmake/api/v1/query"
-  touch "$buildDir/.cmake/api/v1/query/codemodel-v2"
-  cmake -S pickpickApp/bridge -B "$buildDir" -G 'Unix Makefiles' \
-    -DcoreRoot:PATH="$PWD/similarityCore" -DCMAKE_BUILD_TYPE="$configuration" \
-    -DCMAKE_OSX_ARCHITECTURES=arm64 -DCMAKE_OSX_DEPLOYMENT_TARGET=14.0 \
-    -DPICKPICK_OPENCV_DIR:PATH="$opencvRoot" \
-    -DOpenCV_DIR:PATH="$opencvRoot/lib/cmake/opencv4"
-  cmake --build "$buildDir" --target similarityLinkCheck --parallel --verbose
-  "$buildDir/similarityLinkCheck"
+  CONFIGURATION="$configuration" PICKPICK_LINK_DIR="$buildRoot" \
+    sh apps/macOS/pickpickApp/bridge/buildCore.sh
 done
 ```
 
 1. 包装工程核对缓存和实际解析的 `OpenCV_DIR` 规范路径、`OpenCVConfig.cmake`、版本（本机为 4.14.0）及导入目标归档的绝对路径。记录配置、核心来源版本和归档 SHA-256。核对 `core`、`imgproc`、`imgcodecs`、`features2d`、`calib3d`、`flann`，包括 `OpenCVModules.cmake` 引入的图像编解码、加速等静态依赖。
-2. 从 `.cmake/api/v1/reply/` 的索引、codemodel 和对应配置的 `similarityLinkCheck` 目标读取 `link.commandFragments`。按原顺序保留库、搜索路径、框架及相关链接选项，将相对归档路径转换为绝对路径，保留重复项和引号。核对 `--verbose` 的真实链接行和 C++ 驱动隐式链接的 `libc++`，应用侧显式加入 `-lc++`。按配置生成 `$buildDir/similarity.rsp`，排除检查程序自身对象和输出路径。Xcode 将 `PICKPICK_LINK_DIR` 指向本轮 `buildRoot`，通过 `OTHER_LDFLAGS = $(inherited) "@$(PICKPICK_LINK_DIR)/$(CONFIGURATION)/similarity.rsp"` 引入。桥接实现由应用目标另编译一次，配置 bridging header 和 `similarityCore/include`。
+2. 从 `.cmake/api/v1/reply/` 的索引、codemodel 和对应配置的 `similarityLinkCheck` 目标读取 `link.commandFragments`。按原顺序保留库、搜索路径、框架及相关链接选项，将相对归档路径转换为绝对路径，保留重复项和引号。核对 CMake 生成的 `link.txt` 或 `linkLibs.rsp`和 C++ 驱动隐式链接的 `libc++`，应用侧显式加入 `-lc++`。按配置生成 `$buildDir/similarity.rsp`，排除检查程序自身对象和输出路径。Xcode 将 `PICKPICK_LINK_DIR` 指向本轮 `buildRoot`，通过 `OTHER_LDFLAGS = $(inherited) "@$(PICKPICK_LINK_DIR)/$(CONFIGURATION)/similarity.rsp"` 引入。桥接实现由应用目标另编译一次，配置 bridging header 和 `core/similarityCore/include`。
 3. 对最终清单的每个静态归档（含核心及所有传递依赖）执行 `xcrun lipo -archs` 及 `xcrun otool -arch arm64 -l`，逐成员核对 macOS 平台与 `LC_BUILD_VERSION` 的 `minos` 或 `LC_VERSION_MIN_MACOSX` 的 `version`，要求包含 arm64、最低版本不高于 14.0。记录缺失或不兼容的成员。Xcode 设置 `LD_GENERATE_MAP_FILE=YES` 并保存两套配置的链接映射、最终链接行和 `otool -L` 动态依赖，核对实际选入的静态库和对象。依赖不匹配时交由对应任务处理。
 4. 核对 `version.h` 的 `kAlgorithmVersion`、`kFeatureVersion` 和经 `validate()` 的版本化 `analysisConfig`。在消费目标与 App 运行时对照算法版本、`featureFingerprint`、`evidenceFingerprint`、`configFingerprint`，确认应用收到本次链接与配置的结果。初次接入使用核心默认配置，Swift 不复制算法阈值。
 
 ### 9.2 正式桥接下的 Swift 集成检查
 
-应用方案 §9.1 的纯 Swift 命令适用于本期。后续在 `pickpick.xcodeproj` 增加 macOS 命令行目标和共享 scheme `appFlowCheck`。编入与 App 相同的生产 Swift 文件（含 `similarityGroupingProvider.swift`、`appStore`、校验及选片实现）和 `pickpickApp/bridge/similarityBridge.mm`。排除 `pickpickApp.swift` 和 `similarityLinkCheck` 的入口，唯一的 `@main` 来自 `pickpickAppChecks/appFlowCheck.swift`。
+应用方案 §9.1 的纯 Swift 命令适用于本期。后续在 `apps/macOS/pickpick.xcodeproj` 增加 macOS 命令行目标和共享 scheme `appFlowCheck`。编入与 App 相同的生产 Swift 文件（含 `similarityGroupingProvider.swift`、`appStore`、校验及选片实现）和 `apps/macOS/pickpickApp/bridge/similarityBridge.mm`。排除 `pickpickApp.swift` 和 `similarityLinkCheck` 的入口，唯一的 `@main` 来自 `apps/macOS/pickpickAppChecks/appFlowCheck.swift`。
 
-- 两个 Xcode 目标共用导入 `similarityBridge.h` 的 `SWIFT_OBJC_BRIDGING_HEADER`、`similarityCore/include` 搜索路径、ARC、C++20、arm64、macOS 14.0 部署设置和 Swift 6 完整并发检查。各自编译一次 Objective-C++ 源，按 §9.1 引入对应配置的 `similarity.rsp`、`libc++` 及所需系统框架，包括 Foundation、ImageIO、CoreGraphics、AppKit 和 SwiftUI，使用 Core Image 时同时链接 CoreImage。
+- 两个 Xcode 目标共用导入 `similarityBridge.h` 的 `SWIFT_OBJC_BRIDGING_HEADER`、`core/similarityCore/include` 搜索路径、ARC、C++20、arm64、macOS 14.0 部署设置和 Swift 6 完整并发检查。各自编译一次 Objective-C++ 源，按 §9.1 引入对应配置的 `similarity.rsp`、`libc++` 及所需系统框架，包括 Foundation、ImageIO、CoreGraphics、AppKit 和 SwiftUI，使用 Core Image 时同时链接 CoreImage。
 - 仅检查目标启用 `appFlowCheck` 编译条件。Swift 条件见下方命令，检查目标的 `GCC_PREPROCESSOR_DEFINITIONS` 加入 `$(inherited) appFlowCheck=1`。该目标保留应用方案 §9.1 的 `appStore.reanalyzeForCheck`，可对同一已接受清单绑定 `dateOnly` 或 `similarity` 发起新的生产请求。检查目标按 `requestId` 登记输出位置和下表的配置标识，工作队列在同一次 `analyze` 正常返回后、转换任何结果 DTO 前，直接从原生结果按 §10.1 写出 `--output` 下的 `native/<requestId>.json`，再沿用正式转换和发布路径。写入失败时报告错误并非零退出。普通 App 和联调 App 均不编入这些检查入口。
 - 仅实际 App 的联调构建启用 Swift 条件 `similarityIntegration`。在 §9.1 兼容性检查通过后，以 `--similarityIntegration` 启动此构建，真实图库显式装配 `similarityGroupingProvider`，示例仍用 `sampleGroupingProvider`。验收前无该参数时真实图库使用 `dateOnlyGroupingProvider`。缺少编译条件时启动参数无效。记录配置、启动参数、实际提供者、请求 ID 与发布来源，按这些记录确认走到目标路径。
 
@@ -527,17 +518,16 @@ do
     else
       condition=appFlowCheck
     fi
-    xcodebuild -project pickpick.xcodeproj -scheme "$scheme" -configuration "$configuration" \
+    xcodebuild -project apps/macOS/pickpick.xcodeproj -scheme "$scheme" -configuration "$configuration" \
       -destination 'platform=macOS,arch=arm64' -derivedDataPath "$buildRoot/derivedData" \
       PICKPICK_LINK_DIR="$buildRoot" CODE_SIGN_IDENTITY=- LD_GENERATE_MAP_FILE=YES \
       SWIFT_ACTIVE_COMPILATION_CONDITIONS="\$(inherited) $condition" \
       SWIFT_VERSION=6 SWIFT_STRICT_CONCURRENCY=complete build
   done
   products="$buildRoot/derivedData/Build/Products/$configuration"
-  checkRoot="$buildRoot/$configuration/checks"
-  mkdir -p "$checkRoot/native"
+  checkRoot="$buildRoot/$configuration/checks-$(uuidgen)"
   "$products/appFlowCheck" --app "$products/pickpick.app" \
-    --input /Users/wilbur/project/lumix261220 --output "$checkRoot"
+    --input "${PICKPICK_CHECK_INPUT:?请指定只读样本目录}" --output "$checkRoot"
   xcrun otool -L "$products/appFlowCheck"
   xcrun otool -L "$products/pickpick.app/Contents/MacOS/pickpick"
   open -n "$products/pickpick.app"
