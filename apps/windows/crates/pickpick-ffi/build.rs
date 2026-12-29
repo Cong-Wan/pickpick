@@ -22,12 +22,28 @@ fn main() {
     println!("cargo:rerun-if-changed=native/jpeg_decode.c");
     println!("cargo:rerun-if-changed=../../native/bridge/wic_still.cpp");
     println!("cargo:rerun-if-env-changed=INCLUDE");
+    assert_eq!(env::var("TARGET").as_deref(), Ok("x86_64-pc-windows-msvc"), "Windows bridge requires the x64 MSVC Rust target");
     assert!(env::var_os("INCLUDE").is_some(), "run vcvars64.bat first");
     let lib = requiredPath("PICKPICK_LIBJPEG_LIB");
     let include = requiredPath("PICKPICK_LIBJPEG_INCLUDE");
     let src = requiredPath("PICKPICK_LIBJPEG_SRC");
-    assert!(lib.is_file() && lib.ends_with("libjpeg-turbo.lib"));
-    assert!(include.join("jconfig.h").is_file() && src.join("jpeglib.h").is_file());
+    assert!(lib.is_file() && lib.ends_with("libjpeg-turbo.lib"), "expected libjpeg-turbo.lib: {}", lib.display());
+    for header in [include.join("jconfig.h"), src.join("jpeglib.h"), src.join("jmorecfg.h")] {
+        assert!(header.is_file(), "missing JPEG header {}", header.display());
+    }
+    let config = std::fs::read_to_string(include.join("jconfig.h")).expect("read JPEG jconfig.h");
+    assert!(config.lines().any(|line| line.split_whitespace().eq(["#define", "LIBJPEG_TURBO_VERSION_NUMBER", "3001002"])),
+        "expected libjpeg-turbo 3.1.2");
+    // Fail before invoking the C/C++ compiler when a required bridge/runtime is absent.
+    let native = requiredPath("PICKPICK_BRIDGE_DIR");
+    let dll = native.join("pickpick_bridge.dll");
+    let import = native.join("pickpick_bridge.lib");
+    for file in [&dll, &import] {
+        assert!(file.is_file(), "missing {}", file.display());
+        println!("cargo:rerun-if-changed={}", file.display());
+    }
+    let runtime = requiredPath("PICKPICK_CUDART");
+    assert!(runtime.is_file() && runtime.ends_with("cudart64_13.dll"), "expected cudart64_13.dll: {}", runtime.display());
     let orientation = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").unwrap()).join("../../native/bridge/jpeg_orientation.h");
     assert!(orientation.is_file(), "missing {}", orientation.display());
     println!("cargo:rerun-if-changed={}", orientation.display());
@@ -60,13 +76,6 @@ fn main() {
     println!("cargo:rustc-link-lib=static=libjpeg-turbo");
     println!("cargo:rustc-cfg=pickpick_jpeg");
 
-    let native = requiredPath("PICKPICK_BRIDGE_DIR");
-    let dll = native.join("pickpick_bridge.dll");
-    let import = native.join("pickpick_bridge.lib");
-    for file in [&dll, &import] {
-        assert!(file.is_file(), "missing {}", file.display());
-        println!("cargo:rerun-if-changed={}", file.display());
-    }
     println!("cargo:rustc-link-search=native={}", native.display());
     println!("cargo:rustc-link-lib=dylib=pickpick_bridge");
     println!("cargo:rustc-cfg=pickpick_native");
@@ -78,8 +87,6 @@ fn main() {
         .and_then(|build| build.parent())
         .filter(|path| path.file_name() == Some(profile.as_os_str()))
         .expect("expected a Cargo profile directory above build/");
-    let runtime = requiredPath("PICKPICK_CUDART");
-    assert!(runtime.is_file() && runtime.ends_with("cudart64_13.dll"));
     for file in [dll, runtime] {
         let to = bin.join(file.file_name().unwrap());
         std::fs::copy(&file, &to).unwrap_or_else(|e| panic!("copy to {}: {e}", to.display()));

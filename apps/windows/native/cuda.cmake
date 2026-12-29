@@ -18,7 +18,10 @@ if(NOT "CUDA" IN_LIST _pickpickCudaLanguages)
     enable_language(CUDA)
 endif()
 
-find_package(CUDAToolkit REQUIRED)
+find_package(CUDAToolkit 13.5 REQUIRED)
+if(CUDAToolkit_VERSION VERSION_GREATER_EQUAL "13.6")
+    message(FATAL_ERROR "Expected CUDA Toolkit 13.5, found ${CUDAToolkit_VERSION}")
+endif()
 
 set(CMAKE_CUDA_STANDARD 20)
 set(CMAKE_CUDA_STANDARD_REQUIRED ON)

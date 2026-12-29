@@ -79,3 +79,13 @@ Debug `build.ps1` 最终 `.tmp/p2-e-debug2.log` 返回 0。`.tmp/p2-e-sol/run.ps
 Debug `build.ps1` 通过（`.tmp/p2-f-debug.log`）。`.tmp/p2-f-sol/run.ps1` 返回 0，使用 10 份单独生成 JPEG，通过 Windows 文件 API 设置 UTC 修改时间，实际 `scan_directory` 使用 Pacific Standard Time、India Standard Time 两个已安装时区，和独立 .NET `TimeZoneInfo` 结果比对，10 份均一致。覆盖冬夏、春季跳时前后各一秒、秋季回拨前后各一秒、跨午夜、2006/2007 不同历史夏令时规则及无 DST 的半小时时区。另验证固定 +08:00、纳秒、超出 Windows API 年份范围的备用偏移、生成 EXIF 原拍摄时间优先、显式 -07:00 和无偏移保留墙上日期。系统时区身份两次读取一致，未修改系统设置。
 
 未实际切换系统时区或 DST 禁用设置验证重扫；重扫沿用原导入结构的代码在后续保护回归中复跑。
+
+34 提交 `732bedf`。
+
+## G　35　必需构建依赖和实际后端
+
+状态：通过（本机 x64 工具链）。复核 P1 后的迁移入口，继续使用环境变量与仓库相对路径。两个 Cargo 构建脚本明确核对 x64 MSVC 目标、JPEG 头及版本、Exiv2 安装根、桥接 DLL/导入库和 CUDA 运行库；缺件在编译 C/C++ 前报错，监听 INCLUDE、依赖头/库及桥接 DLL 的变更，复制仍传播错误。原生 CMake 明确 Windows x64 MSVC、JPEG/LibRaw 版本和文件，必需 CUDA/RAW 脚本直接加入，CUDA Toolkit 限 13.5 系列。脚本指定 RustBin 时核实两个可执行文件，验证实际 rustc host、指定 nvcc 版本、额外必需头文件。verify 核对 cudart 散列并运行已有 RAW 生产检查入口。
+
+独立空输出目录缺件验证 `.tmp/p2-g-sol/missing.ps1` 最终 `missing4.log` 返回 0。脚本缺依赖根、CMake 缺 JPEG 静态库、CMake 缺 LibRaw、Cargo 缺桥接 DLL、Cargo 缺 Exiv2 五个场景均以对应诊断拒绝，未从开发 PATH 补齐。所有故意缺件仅位于本轮新建目录。
+
+最终 Debug 和 Release 工作区离线构建、`verify.ps1 -ShellCopies` 通过（`.tmp/p2-g-sol/final-Debug.log`、`final-Release.log`）。两配置均实际得出 CUDA RAW 对照最大绝对差 0、CUDA 近邻、两个生成 JPEG 相似组、真实 Shell 副本回收及放回。文件级重解析点因 Windows 1314 未构造。另 Release 强制 `PICKPICK_MATCHER=cpu` 的 `cpu.log` 返回 0，实际 CPU 近邻和两副本组通过；RAW 独立检查仍实际对照本机 CUDA，真实 CPU/CUDA 显影见 A。当前机具备 Toolkit 和 NVIDIA 驱动，独立无驱动与无 Toolkit 机器未测，未声称支持无需 Toolkit 的构建。

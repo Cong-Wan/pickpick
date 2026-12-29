@@ -1,12 +1,15 @@
 # version: 1.0
 # author: wilbur
-# decription: Windows 上构建 similarityCore、clusteringCheck，并在文件存在时链入 CUDA 近邻与 RAW 显影
+# decription: Windows x64 MSVC 构建 similarityCore、CUDA 近邻与 RAW 显影
 
 cmake_minimum_required(VERSION 3.20)
 
 # OpenCV, LibRaw and libjpeg are static Release libraries with the dynamic CRT.
 set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreadedDLL")
 project(pickpickNative VERSION 1.0.0 LANGUAGES CXX)
+if(NOT WIN32 OR NOT MSVC OR NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
+    message(FATAL_ERROR "pickpickNative requires the Windows x64 MSVC toolchain")
+endif()
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -48,6 +51,15 @@ endif()
 set(PICKPICK_LIBJPEG_SRC "" CACHE PATH "libjpeg-turbo source headers")
 set(PICKPICK_LIBJPEG_INCLUDE "" CACHE PATH "libjpeg-turbo generated headers")
 set(PICKPICK_LIBJPEG_LIB "${PICKPICK_OPENCV_WIN}/x64/vc17/staticlib/libjpeg-turbo.lib" CACHE FILEPATH "libjpeg-turbo 静态库")
+foreach(_required "${PICKPICK_LIBJPEG_LIB}" "${PICKPICK_LIBJPEG_INCLUDE}/jconfig.h" "${PICKPICK_LIBJPEG_SRC}/jpeglib.h" "${PICKPICK_LIBJPEG_SRC}/jmorecfg.h")
+    if(NOT EXISTS "${_required}" OR IS_DIRECTORY "${_required}")
+        message(FATAL_ERROR "缺少 libjpeg-turbo 3.1.2 依赖：${_required}")
+    endif()
+endforeach()
+file(STRINGS "${PICKPICK_LIBJPEG_INCLUDE}/jconfig.h" _jpegVersion REGEX "^#define LIBJPEG_TURBO_VERSION_NUMBER +3001002$")
+if(NOT _jpegVersion)
+    message(FATAL_ERROR "PICKPICK_LIBJPEG_INCLUDE 必须包含 libjpeg-turbo 3.1.2 配置头")
+endif()
 
 set(PICKPICK_BRIDGE_SOURCES
     bridge/c_api.cpp
@@ -82,23 +94,12 @@ target_compile_definitions(abiCheck PRIVATE "PICKPICK_REPO_ROOT=L\"${repoRoot}\"
 add_executable(folderCheck bridge/folder_check.cpp)
 target_link_libraries(folderCheck PRIVATE pickpickBridge)
 
-# pickpickBridge 已经定义。文件不在就跳过，不要求每台机器都带上这两份脚本。
-if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/cuda.cmake")
-    include("${CMAKE_CURRENT_SOURCE_DIR}/cuda.cmake")
-endif()
-if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/raw.cmake")
-    include("${CMAKE_CURRENT_SOURCE_DIR}/raw.cmake")
-endif()
-if(TARGET pickpickBridgeShared AND TARGET pickpickCudaNeighbor)
-    target_link_libraries(pickpickBridgeShared PUBLIC pickpickCudaNeighbor)
-    if(MSVC)
-        target_link_options(pickpickBridgeShared PRIVATE "/WHOLEARCHIVE:$<TARGET_FILE:pickpickCudaNeighbor>")
-        target_link_options(pickpickBridgeShared PRIVATE "/DELAYLOAD:cudart64_13.dll")
-    endif()
-endif()
-if(TARGET pickpickBridgeShared AND COMMAND _pickpick_raw_attach)
-    _pickpick_raw_attach(pickpickBridgeShared)
-endif()
+# Build both required backends, even on a build machine without an NVIDIA device.
+include("${CMAKE_CURRENT_SOURCE_DIR}/cuda.cmake")
+include("${CMAKE_CURRENT_SOURCE_DIR}/raw.cmake")
+target_link_libraries(pickpickBridgeShared PUBLIC pickpickCudaNeighbor)
+target_link_options(pickpickBridgeShared PRIVATE "/WHOLEARCHIVE:$<TARGET_FILE:pickpickCudaNeighbor>" "/DELAYLOAD:cudart64_13.dll")
+_pickpick_raw_attach(pickpickBridgeShared)
 # enable_language(CUDA) 会把已有目标的架构留成缓存里的 75。近邻目标上才是探测后的完整列表。
 set(_pickpickCudaArch "")
 if(TARGET pickpickCudaNeighbor)

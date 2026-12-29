@@ -9,7 +9,11 @@ use std::env;
 use std::path::PathBuf;
 
 fn main() {
-    let root = PathBuf::from(env::var_os("PICKPICK_EXIV2_ROOT").expect("set PICKPICK_EXIV2_ROOT"));
+    println!("cargo:rerun-if-env-changed=PICKPICK_EXIV2_ROOT");
+    println!("cargo:rerun-if-env-changed=INCLUDE");
+    assert_eq!(env::var("TARGET").as_deref(), Ok("x86_64-pc-windows-msvc"), "Exif bridge requires the x64 MSVC Rust target");
+    let root = PathBuf::from(env::var_os("PICKPICK_EXIV2_ROOT").expect("set PICKPICK_EXIV2_ROOT using scripts/windows/build.ps1"));
+    assert!(root.is_absolute(), "PICKPICK_EXIV2_ROOT must be absolute: {}", root.display());
     let include = root.join("include");
     let lib = root.join("lib");
     let header = include.join("exiv2").join("exiv2.hpp");
@@ -20,7 +24,9 @@ fn main() {
             root.display()
         );
     }
-    let config = std::fs::read_to_string(include.join("exiv2/exv_conf.h")).expect("exv_conf.h");
+    let config_path = include.join("exiv2/exv_conf.h");
+    assert!(config_path.is_file(), "missing {}", config_path.display());
+    let config = std::fs::read_to_string(&config_path).expect("read exv_conf.h");
     for part in ["MAJOR_VERSION (0U)", "MINOR_VERSION (28U)", "PATCH_VERSION (5U)"] {
         assert!(config.contains(&format!("#define EXIV2_{part}")), "expected Exiv2 0.28.5");
     }
@@ -46,7 +52,6 @@ fn main() {
     bridge.compile("pickpick_exif_bridge");
 
     println!("cargo:rerun-if-changed=native/exif_bridge.cpp");
-    println!("cargo:rerun-if-env-changed=PICKPICK_EXIV2_ROOT");
     println!("cargo:rustc-link-search=native={}", lib.display());
     println!("cargo:rustc-link-lib=static=exiv2");
     println!("cargo:rustc-link-lib=psapi");

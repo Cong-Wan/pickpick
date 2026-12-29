@@ -14,7 +14,9 @@ $artifact = Get-Content -Encoding UTF8 "$logs\cargo-$Configuration.jsonl" | ForE
 if (@($artifact).Count -ne 1 -or !(Test-Path -LiteralPath $artifact.executable -PathType Leaf)) { throw 'Build the workspace before verification' }
 $bin = Split-Path $artifact.executable
 if ((Get-FileHash "$bin\pickpick_bridge.dll").Hash -ne (Get-FileHash "$native\pickpick_bridge.dll").Hash) { throw 'Stale bridge DLL' }
+if ((Get-FileHash "$bin\cudart64_13.dll").Hash -ne (Get-FileHash $env:PICKPICK_CUDART).Hash) { throw 'Stale CUDA runtime DLL' }
 invokeChecked "$native\similarityCore\clusteringCheck.exe" @()
+invokeChecked "$native\rawDevelopCheck.exe" @() | Tee-Object "$logs\raw-$Configuration.log"
 $abi = invokeChecked "$native\abiCheck.exe" @() | Tee-Object "$logs\abi-$Configuration.log"
 $abi
 $fixtures = @($abi | Where-Object { $_.StartsWith("$repoRoot\.tmp\abiCheck-") })

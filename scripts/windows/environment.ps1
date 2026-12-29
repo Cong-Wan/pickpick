@@ -28,7 +28,13 @@ if (!$env:VCToolsInstallDir -or $env:VSCMD_ARG_TGT_ARCH -ne 'x64') {
     }
     if ($LASTEXITCODE -or $env:VSCMD_ARG_TGT_ARCH -ne 'x64') { throw 'vcvars64 failed' }
 }
-if ($RustBin) { $env:PATH = "$((Resolve-Path -LiteralPath $RustBin).Path);$env:PATH" }
+if ($RustBin) {
+    $RustBin = (Resolve-Path -LiteralPath $RustBin).Path
+    foreach ($tool in 'rustc.exe','cargo.exe') {
+        if (!(Test-Path -LiteralPath "$RustBin\$tool" -PathType Leaf)) { throw "Missing $tool in -RustBin: $RustBin" }
+    }
+    $env:PATH = "$RustBin;$env:PATH"
+}
 if (!$CudaRoot) { $CudaRoot = $env:CUDA_PATH }
 if (!$CudaRoot) { throw 'Supply -CudaRoot or CUDA_PATH for CUDA Toolkit 13.5' }
 $CudaRoot = (Resolve-Path -LiteralPath $CudaRoot).Path

@@ -15,9 +15,9 @@ if (!(Test-Path "$DependencyRoot\jpeg")) {
 $env:PICKPICK_CUDART = "$CudaRoot\bin\x64\cudart64_13.dll"
 $required = @(
     "$opencv\x64\vc17\staticlib\OpenCVConfig.cmake", "$opencv\x64\vc17\staticlib\opencv_core4140.lib",
-    $env:PICKPICK_LIBJPEG_LIB, "$env:PICKPICK_LIBJPEG_SRC\jpeglib.h", "$env:PICKPICK_LIBJPEG_INCLUDE\jconfig.h",
-    "$libraw\include\libraw\libraw.h", "$libraw\lib\libraw_static.lib",
-    "$env:PICKPICK_EXIV2_ROOT\include\exiv2\exv_conf.h", "$env:PICKPICK_EXIV2_ROOT\lib\exiv2.lib",
+    $env:PICKPICK_LIBJPEG_LIB, "$env:PICKPICK_LIBJPEG_SRC\jpeglib.h", "$env:PICKPICK_LIBJPEG_SRC\jmorecfg.h", "$env:PICKPICK_LIBJPEG_INCLUDE\jconfig.h",
+    "$libraw\include\libraw\libraw.h", "$libraw\include\libraw\libraw_version.h", "$libraw\lib\libraw_static.lib",
+    "$env:PICKPICK_EXIV2_ROOT\include\exiv2\exiv2.hpp", "$env:PICKPICK_EXIV2_ROOT\include\exiv2\exv_conf.h", "$env:PICKPICK_EXIV2_ROOT\lib\exiv2.lib",
     "$CudaRoot\bin\nvcc.exe", $env:PICKPICK_CUDART
 )
 $missing = $required | Where-Object { !(Test-Path -LiteralPath $_ -PathType Leaf) }
@@ -36,7 +36,11 @@ if (Test-Path "$DependencyRoot\installed.sha256") {
     throw 'Unverified Exiv2 headers or archive. Use bootstrap.ps1 -CacheRoot to generate installed.sha256.'
 }
 foreach ($tool in 'cmake','ninja','cl','cargo','rustc') { Get-Command $tool -CommandType Application -ErrorAction Stop | Select-Object -First 1 -ExpandProperty Source }
-invokeChecked rustc @('-Vv')
+$rustVersion = invokeChecked rustc @('-Vv')
+$rustVersion
+if ($rustVersion -notcontains 'host: x86_64-pc-windows-msvc') { throw 'Expected x64 MSVC Rust toolchain' }
 invokeChecked cargo @('-V')
-invokeChecked nvcc @('--version')
+$cudaVersion = invokeChecked "$CudaRoot\bin\nvcc.exe" @('--version')
+$cudaVersion
+if (!($cudaVersion -match 'release 13\.5,')) { throw 'Expected CUDA Toolkit 13.5 for the required native build' }
 Write-Output "MSVC $env:VCToolsVersion SDK $env:WindowsSDKVersion"
