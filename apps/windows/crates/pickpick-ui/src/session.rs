@@ -295,6 +295,8 @@ pub struct Shell {
     image_blocked: BTreeSet<String>,
     residual_ids: BTreeSet<String>,
     armed: Option<ArmedPointer>,
+    pub(crate) work_cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    pub(crate) before_operation: Option<Box<dyn Fn(&Shell) -> bool>>,
 }
 
 impl Default for Shell {
@@ -363,6 +365,8 @@ impl Shell {
             image_blocked: BTreeSet::new(),
             residual_ids: BTreeSet::new(),
             armed: None,
+            work_cancel: None,
+            before_operation: None,
         }
     }
 
@@ -440,7 +444,12 @@ impl Shell {
         std::mem::replace(&mut self.effect, ShellEffect::None)
     }
 
+    fn cancel_requested(&self) -> bool {
+        self.work_cancel.as_ref().is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire))
+    }
+
     pub fn close_window(&mut self) {
+        self.stop_analysis();
         self.dialog = None;
         self.candidate = None;
         self.failure = None;
@@ -628,7 +637,8 @@ impl Shell {
             return;
         }
         match system_folder_dialog() {
-            Ok(Some(path)) => self.import_path(&path),
+            Ok(Some(path)) if !self.cancel_requested() => self.import_path(&path),
+            Ok(Some(_)) => {}
             Ok(None) => {}
             Err(error) => self.notice = Some(error.message),
         }
@@ -740,7 +750,14 @@ impl Shell {
 
     fn import_path(&mut self, path: &std::path::Path) {
         self.busy = true;
-        let scanned = scan_directory(path, &ScanOptions::with_zone(ImportZone::capture()));
+        if self.before_operation.as_ref().is_some_and(|publish| !publish(self)) {
+            self.busy = false;
+            return;
+        }
+        let mut options = ScanOptions::with_zone(ImportZone::capture());
+        options.cancel = self.work_cancel.clone();
+        let scanned = scan_directory(path, &options);
+        if self.cancel_requested() { self.busy = false; self.notice = Some("已取消导入".to_string()); return; }
         self.busy = false;
         match scanned {
             Ok(library) if library.manifest.photos.is_empty() => {
@@ -753,8 +770,8 @@ impl Shell {
                     sources: library.sources,
                 });
                 let mut manifest = library.manifest;
-                note_undecodable_stills(&mut manifest);
-                self.present_candidate(manifest);
+                note_undecodable_stills(&mut manifest, self.work_cancel.as_deref());
+                if !self.cancel_requested() { self.present_candidate(manifest); } else { self.pending_import = None; }
             }
             Err(error) => {
                 self.notice = Some(if error.code == 2 {
@@ -1429,6 +1446,10 @@ impl Shell {
         }
     }
 
+    pub(crate) fn cancel_analysis_request(&mut self) {
+        if self.route == AppRoute::Analysis { self.cancel(); }
+    }
+
     fn cancel(&mut self) {
         if self.candidate.is_some() {
             self.candidate = None;
@@ -1761,7 +1782,11 @@ impl Shell {
             root: credential.root.clone(),
             targets: credential.targets.clone(),
         };
-        let report = pickpick_platform::run(&request, pickpick_platform::StopAfter::RunToEnd);
+        if self.before_operation.as_ref().is_some_and(|ready| !ready(self)) {
+            self.finish_trash_result(manifest_id, operation_id, 0, vec!["已取消，未移动原件".to_string()], Vec::new());
+            return;
+        }
+        let report = pickpick_platform::run_cancellable(&request, pickpick_platform::StopAfter::RunToEnd, self.work_cancel.as_deref());
         self.accept_protect_report(imported, manifest_id, operation_id, report);
     }
 
@@ -1873,11 +1898,18 @@ impl Shell {
             }
             return;
         }
+        if trash.recorded.iter().all(|item| item.restored) { return; }
+        self.dialog = Some(AppDialog::TrashExecuting { manifest_id: trash.manifest_id, operation_id: trash.operation_id });
+        if self.before_operation.as_ref().is_some_and(|ready| !ready(self)) {
+            self.dialog = Some(AppDialog::TrashResult { manifest_id: trash.manifest_id, operation_id: trash.operation_id });
+            return;
+        }
         let mut lines = Vec::new();
         let mut restored = BTreeSet::new();
         let mut recorded = trash.recorded.clone();
         let mut needs_reconcile = false;
         for item in &mut recorded {
+            if self.cancel_requested() { lines.push("已停止，后续原件留待显式放回".to_string()); break; }
             if item.restored {
                 lines.push(format!("{} 已归位，未再次移动", item.relative_name));
                 continue;
@@ -1900,6 +1932,7 @@ impl Shell {
             trash.restore_lines = lines;
             trash.recorded = recorded;
         }
+        self.dialog = Some(AppDialog::TrashResult { manifest_id: trash.manifest_id, operation_id: trash.operation_id });
     }
 
     fn review_original(&mut self, photo_id: &str) {
@@ -2038,6 +2071,7 @@ impl Shell {
     }
 
     fn retry_protect(&mut self) {
+        if self.cancel_requested() { return; }
         let note = pickpick_platform::restore_next_staged();
         self.recovery_lines = pickpick_platform::reconcile_lines();
         if self.imported.is_some() && self.manifest.is_some() {
@@ -2151,7 +2185,9 @@ impl Shell {
 
     fn reconcile_disk(&mut self) {
         let Some(imported) = self.imported.as_ref() else { return; };
-        let scanned = scan_directory(&imported.folder, &ScanOptions::with_zone(ImportZone::capture()))
+        let mut options = ScanOptions::with_zone(ImportZone::capture());
+        options.cancel = self.work_cancel.clone();
+        let scanned = scan_directory(&imported.folder, &options)
             .map_err(|error| format!("重扫失败：{}", error.message));
         if let Err(message) = scanned.and_then(|library| self.publish_reconciled(library)) {
             self.invalidate_disk_view(message);
@@ -2354,6 +2390,9 @@ impl Shell {
         for (slot, target) in self.slots.iter_mut().zip(&plan) {
             if slot.key.as_ref() != target.as_ref().map(|item| &item.key) { slot.invalidate(); }
         }
+        if plan.iter().enumerate().any(|(index, item)| item.is_some() && self.slots[index].key.is_none()) {
+            if let Some(publish) = &self.before_operation { publish(self); }
+        }
         for index in 0..2 {
             let Some(item) = plan[index].clone() else {
                 self.slots[index].invalidate();
@@ -2365,6 +2404,10 @@ impl Shell {
                 return;
             }
             if same {
+                continue;
+            }
+            if self.cancel_requested() {
+                self.slots[index].ensure(item.key, || Err("已取消载入，可重试".to_string()));
                 continue;
             }
             let photo_id = item.key.photo_id.clone();
@@ -2384,6 +2427,10 @@ impl Shell {
                     Err("可见图像合计超出 1024 MiB，无法显示此侧".to_string())
                 } else { Ok(image) }
             });
+            if self.cancel_requested() {
+                self.slots[index].ensure(item.key, || Err("已取消载入，可重试".to_string()));
+                return;
+            }
             self.slots[index].ensure(item.key, || loaded);
             if self.slots[index].rgba.is_some() {
                 self.image_blocked.remove(&photo_id);
@@ -2666,9 +2713,10 @@ fn effective_source(photo: &PhotoAsset, requested: DisplaySource) -> DisplaySour
     fixed_source(photo).unwrap_or(requested)
 }
 
-fn note_undecodable_stills(manifest: &mut LibraryManifest) {
+fn note_undecodable_stills(manifest: &mut LibraryManifest, cancel: Option<&std::sync::atomic::AtomicBool>) {
     let mut notes = Vec::new();
     for photo in &manifest.photos {
+        if cancel.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire)) { return; }
         for file in &photo.files {
             let extension = file.relative_name.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
             if !matches!(extension.as_str(), "png" | "webp" | "avif" | "heic" | "heif") {

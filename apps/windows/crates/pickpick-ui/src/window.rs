@@ -18,8 +18,10 @@ use winit::keyboard::{Key, ModifiersState, NamedKey};
 use winit::window::{Theme, Window, WindowId};
 
 use crate::canvas::{rgba_len, resize_rgba, OriginalRequestKey, TextureSlot};
-use crate::present::{present, DisplayList, IconKind};
-use crate::session::{Shell, ShellEffect};
+use crate::present::{DisplayList, IconKind};
+#[path = "desktop.rs"]
+mod desktop;
+use desktop::{Desktop, Frame};
 use crate::theme::{is_cjk, Srgb, FONT_CJK, FONT_LATIN, INITIAL_HEIGHT, INITIAL_WIDTH, MIN_HEIGHT, MIN_WIDTH};
 use pickpick_rules::{LogicalKey, Modifiers};
 
@@ -35,7 +37,7 @@ struct Gpu {
 }
 
 struct App {
-    shell: Shell,
+    desktop: Desktop,
     gpu: Option<Gpu>,
     font_system: FontSystem,
     swash: SwashCache,
@@ -51,7 +53,7 @@ struct App {
 pub fn run() -> Result<(), String> {
     let event_loop = EventLoop::new().map_err(|error| error.to_string())?;
     let mut app = App {
-        shell: Shell::new(),
+        desktop: Desktop::start()?,
         gpu: None,
         font_system: FontSystem::new(),
         swash: SwashCache::new(),
@@ -63,7 +65,9 @@ pub fn run() -> Result<(), String> {
         photo_textures: [None, None],
         photo_stamps: [None, None],
     };
-    event_loop.run_app(&mut app).map_err(|error| error.to_string())
+    let result = event_loop.run_app(&mut app).map_err(|error| error.to_string());
+    app.desktop.finish()?;
+    result
 }
 
 impl ApplicationHandler for App {
@@ -83,7 +87,7 @@ impl ApplicationHandler for App {
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
         match event {
             WindowEvent::CloseRequested => {
-                self.shell.close_window();
+                self.desktop.shutdown();
                 event_loop.exit();
             }
             WindowEvent::ModifiersChanged(modifiers) => {
@@ -97,12 +101,21 @@ impl ApplicationHandler for App {
                     shift: self.modifiers.shift_key(),
                 };
                 let pressed = event.state == ElementState::Pressed;
-                self.shell.on_key(logical, modifiers, event.repeat, pressed);
+                if logical == LogicalKey::Escape && pressed {
+                    self.desktop.cancel();
+                    if self.desktop.frame.as_ref().is_some_and(|frame| frame.busy || frame.waiting_for_present) { return; }
+                }
+                let repeat = event.repeat;
+                if matches!(logical, LogicalKey::Left | LogicalKey::Right) && pressed {
+                    self.desktop.navigate(move |shell| shell.on_key(logical, modifiers, repeat, pressed));
+                } else {
+                    self.desktop.send(move |shell| shell.on_key(logical, modifiers, repeat, pressed));
+                }
             }
             WindowEvent::Focused(false) => {
                 self.press = None;
                 self.dragging = false;
-                self.shell.cancel_pointer();
+                self.desktop.send(|shell| shell.cancel_pointer());
             }
             WindowEvent::MouseWheel { delta, .. } => {
                 let lines = match delta {
@@ -126,32 +139,31 @@ impl ApplicationHandler for App {
                     }
                 };
                 if lines != 0 {
-                    if self.shell.dialog.is_some() {
-                        self.shell.scroll_trash(lines);
-                    } else if self.shell.route == pickpick_core::AppRoute::Groups {
+                    if self.desktop.frame.as_ref().is_some_and(|frame| frame.modal) {
+                        self.desktop.send(move |shell| shell.scroll_trash(lines));
+                    } else if self.desktop.frame.as_ref().is_some_and(|frame| frame.route == pickpick_core::AppRoute::Groups) {
                         if let Some(gpu) = &self.gpu {
                             let scale = self.scale();
                             let size = gpu.window.inner_size();
                             let width = size.width as f64 / scale;
-                            self.shell.set_group_viewport(width, size.height as f64 / scale);
+
                             let dates = self.cursor.x / scale < pickpick_rules::library_sidebar_width(pickpick_rules::library_is_narrow(width));
-                            self.shell.scroll_groups(dates, lines);
+                            self.desktop.send(move |shell| shell.scroll_groups(dates, lines));
                         }
                     }
                 }
             }
             WindowEvent::CursorMoved { position, .. } => {
-                if self.shell.dialog.is_some() {
+                if self.desktop.frame.as_ref().is_some_and(|frame| frame.modal) {
                     self.cursor = position;
-                } else if self.press.is_some() && self.shell.canvas.zoom > 1.0 {
+                } else if self.press.is_some() && self.desktop.frame.as_ref().is_some_and(|frame| frame.zoom > 1.0) {
                     let previous = self.cursor;
                     let scale = self.scale();
                     let dx = (position.x - previous.x) / scale;
                     let dy = (position.y - previous.y) / scale;
                     if self.dragging || dx.hypot(dy) >= 3.0 {
                         self.dragging = true;
-                        self.shell.canvas.pan_x += dx;
-                        self.shell.canvas.pan_y += dy;
+                        self.desktop.send(move |shell| { shell.canvas.pan_x += dx; shell.canvas.pan_y += dy; });
                     }
                 }
                 self.cursor = position;
@@ -161,24 +173,24 @@ impl ApplicationHandler for App {
                     self.press = Some(self.cursor);
                     self.dragging = false;
                     if let Some(id) = self.hit_at(self.cursor) {
-                        self.shell.arm_pointer(id);
+                        self.desktop.send(move |shell| shell.arm_pointer(id));
                     } else {
-                        self.shell.cancel_pointer();
+                        self.desktop.send(|shell| shell.cancel_pointer());
                     }
                 }
                 if button == MouseButton::Left && state == ElementState::Released {
                     let cursor = self.cursor;
-                    let dragged = self.dragging && self.shell.dialog.is_none();
+                    let dragged = self.dragging && self.desktop.frame.as_ref().is_some_and(|frame| !frame.modal);
                     self.press = None;
                     self.dragging = false;
                     if !dragged {
                         self.finish_click(cursor);
                     } else {
-                        self.shell.cancel_pointer();
+                        self.desktop.send(|shell| shell.cancel_pointer());
                     }
                 }
             }
-            WindowEvent::DroppedFile(path) => self.shell.accept_drop(&[path]),
+            WindowEvent::DroppedFile(path) => self.desktop.drop_folder(path),
             WindowEvent::RedrawRequested => self.redraw(),
             WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => {
                 if let Some(gpu) = &mut self.gpu {
@@ -192,10 +204,7 @@ impl ApplicationHandler for App {
             }
             _ => {}
         }
-        if matches!(self.shell.take_effect(), ShellEffect::PickFolder) {
-            self.shell.complete_folder_pick();
-        }
-        self.shell.pump();
+
     }
 
     fn about_to_wait(&mut self, _event_loop: &ActiveEventLoop) {
@@ -214,12 +223,9 @@ impl App {
         let scale = self.scale();
         let x = position.x / scale;
         let y = position.y / scale;
-        let size = self
-            .gpu
-            .as_ref()
-            .map(|gpu| gpu.window.inner_size())
-            .unwrap_or(winit::dpi::PhysicalSize::new(INITIAL_WIDTH as u32, INITIAL_HEIGHT as u32));
-        let list = present(&self.shell, size.width as f64 / scale, size.height as f64 / scale);
+        let render = self.desktop.frame.as_ref()?;
+        if render.size != (self.desktop.width(), self.desktop.height()) { return None; }
+        let list = &render.list;
         list.active_hits()
             .iter()
             .rev()
@@ -231,20 +237,17 @@ impl App {
         let scale = self.scale();
         let x = position.x / scale;
         let y = position.y / scale;
-        let size = self
-            .gpu
-            .as_ref()
-            .map(|gpu| gpu.window.inner_size())
-            .unwrap_or(winit::dpi::PhysicalSize::new(INITIAL_WIDTH as u32, INITIAL_HEIGHT as u32));
-        let list = present(&self.shell, size.width as f64 / scale, size.height as f64 / scale);
+        let Some(frame) = self.desktop.frame.as_ref() else { return; };
+        if frame.size != (self.desktop.width(), self.desktop.height()) { return; }
+        let list = &frame.list;
         let now = Instant::now();
-        if self.shell.dialog.is_none() {
+        if !frame.modal {
             if let Some((when, where_at)) = self.last_click {
                 let near = (position.x - where_at.x).hypot(position.y - where_at.y) < 6.0 * scale;
                 if near && now.duration_since(when).as_millis() < 400 {
-                    if let Some(photo) = photo_at(&self.shell, &list, x, y) {
-                        self.shell.cancel_pointer();
-                        self.shell.on_canvas_double_click(&photo);
+                    if let Some(photo) = photo_at(frame, list, x, y) {
+                        self.desktop.send(|shell| shell.cancel_pointer());
+                        self.desktop.send(move |shell| shell.on_canvas_double_click(&photo));
                         self.last_click = None;
                         return;
                     }
@@ -258,11 +261,9 @@ impl App {
             .rev()
             .find(|hit| contains(hit.x, hit.y, hit.width, hit.height, x, y))
             .map(|hit| hit.id.clone());
-        if !self.shell.release_pointer(release) {
-            if self.shell.dialog.is_none() {
-                self.shell.on_blank();
-            }
-        }
+        self.desktop.send(move |shell| {
+            if !shell.release_pointer(release) && shell.dialog.is_none() { shell.on_blank(); }
+        });
     }
 
     fn redraw(&mut self) {
@@ -276,14 +277,16 @@ impl App {
         let scale = gpu.window.scale_factor();
         let dip_w = size.width as f64 / scale;
         let dip_h = size.height as f64 / scale;
-        self.shell.set_group_viewport(dip_w, dip_h);
+        self.desktop.resize(dip_w, dip_h);
+        self.desktop.refresh();
+        let Some(render) = self.desktop.frame.as_ref() else { return; };
         let gpu = self.gpu.as_ref().expect("gpu");
         let mut resident = 0u64;
         let mut upload = 0u64;
         for index in 0..2 {
-            let slot = &self.shell.slots[index];
+            let slot = &render.slots[index];
             let stamp = texture_stamp(slot);
-            if stamp.is_none() || !matches!(self.shell.route, pickpick_core::AppRoute::Preview | pickpick_core::AppRoute::Review) {
+            if stamp.is_none() || !matches!(render.route, pickpick_core::AppRoute::Preview | pickpick_core::AppRoute::Review) {
                 self.photo_textures[index] = None;
                 self.photo_stamps[index] = None;
                 continue;
@@ -293,7 +296,7 @@ impl App {
             if resident > pickpick_rules::BudgetLimits::current().visible_bytes {
                 self.photo_textures[index] = None;
                 self.photo_stamps[index] = None;
-                self.shell.fail_texture(index, "可见纹理超过 1024 MiB 显存额度".to_string());
+                self.desktop.texture_error(index, slot.pixel_version, "可见纹理超过 1024 MiB 显存额度".to_string());
                 continue;
             }
             if self.photo_stamps[index] == stamp && self.photo_textures[index].is_some() { continue; }
@@ -301,20 +304,22 @@ impl App {
             if upload > pickpick_rules::BudgetLimits::current().main_bytes {
                 self.photo_textures[index] = None;
                 self.photo_stamps[index] = None;
-                self.shell.fail_texture(index, "本帧上传超过 1024 MiB 额度".to_string());
+                self.desktop.texture_error(index, slot.pixel_version, "本帧上传超过 1024 MiB 额度".to_string());
                 continue;
             }
             self.photo_textures[index] = None;
             self.photo_stamps[index] = None;
-            match upload_photo(&gpu.device, &gpu.queue, slot.rgba.as_deref().unwrap_or_default(), slot.width, slot.height) {
+            match upload_photo(&gpu.device, &gpu.queue, slot.rgba.as_deref().map_or(&[][..], Vec::as_slice), slot.width, slot.height) {
                 Ok(texture) => {
                     self.photo_textures[index] = Some(texture);
                     self.photo_stamps[index] = stamp;
                 }
-                Err(message) => self.shell.fail_texture(index, message),
+                Err(message) => {
+                    self.desktop.texture_error(index, slot.pixel_version, message);
+                }
             }
         }
-        let list = present(&self.shell, dip_w, dip_h);
+        let list = &render.list;
         let overlay = raster(&list, size.width, size.height, scale, &mut self.font_system, &mut self.swash);
         let photos = std::mem::take(&mut self.photo_textures);
         let gpu = self.gpu.as_mut().expect("gpu");
@@ -374,6 +379,7 @@ impl App {
         }
         gpu.queue.submit(Some(encoder.finish()));
         frame.present();
+        self.desktop.presented();
         self.photo_textures = photos;
     }
 }
@@ -939,9 +945,9 @@ fn contains(x: f64, y: f64, width: f64, height: f64, px: f64, py: f64) -> bool {
     px >= x && py >= y && px < x + width && py < y + height
 }
 
-fn photo_at(shell: &Shell, list: &DisplayList, x: f64, y: f64) -> Option<String> {
+fn photo_at(frame: &Frame, list: &DisplayList, x: f64, y: f64) -> Option<String> {
     let photo = list.photos.iter().rev().find(|photo| contains(photo.x, photo.y, photo.width, photo.height, x, y))?;
-    shell.slots[photo.slot].key.as_ref().map(|key| key.photo_id.clone())
+    frame.slots[photo.slot].key.as_ref().map(|key| key.photo_id.clone())
 }
 
 const SHADER: &str = r#"

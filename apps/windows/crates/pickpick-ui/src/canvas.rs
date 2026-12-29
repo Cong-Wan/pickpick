@@ -53,7 +53,7 @@ pub struct RgbaImage {
 #[derive(Clone, Debug)]
 pub struct TextureSlot {
     pub key: Option<OriginalRequestKey>,
-    pub rgba: Option<Vec<u8>>,
+    pub rgba: Option<std::sync::Arc<Vec<u8>>>,
     pub width: u32,
     pub height: u32,
     pub failure: Option<String>,
@@ -111,7 +111,7 @@ impl TextureSlot {
                 self.histogram = Some(histogram_of(&image));
                 self.width = image.width;
                 self.height = image.height;
-                self.rgba = Some(image.rgba);
+                self.rgba = Some(std::sync::Arc::new(image.rgba));
                 self.failure = None;
             }
             Err(message) => {

@@ -1,0 +1,279 @@
+// version: 1.0
+// author: wilbur
+// decription: 窗口与后台会话之间的有界事件队列和最新帧
+
+//! 窗口只持有已经发布的绘制表。会话独占原生任务、磁盘凭据与解码，
+//! 分析句柄在同一工作线程创建、取消和释放，不跨线程共享原生指针。
+
+use std::sync::{Arc, Mutex, atomic::{AtomicBool, AtomicU64, Ordering}};
+use std::sync::mpsc::{self, SyncSender, Receiver, RecvTimeoutError};
+use std::time::Duration;
+use pickpick_core::{AppDialog, AppRoute, SessionTokens};
+use crate::canvas::TextureSlot;
+use crate::present::{present, DisplayList};
+use crate::session::{Shell, ShellEffect};
+use crate::theme::{INITIAL_WIDTH, INITIAL_HEIGHT};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Scope {
+    tokens: SessionTokens,
+    route: AppRoute,
+    dialog: Option<AppDialog>,
+    sheet: bool,
+    focus: [Option<String>; 2],
+    day: Option<String>,
+    group: Option<String>,
+    selection: Option<std::collections::BTreeSet<String>>,
+}
+
+impl Scope {
+    fn capture(shell: &Shell) -> Self {
+        Self {
+            tokens: shell.tokens(), route: shell.route, dialog: shell.dialog.clone(),
+            sheet: shell.review.is_some() || shell.full_text.is_some(),
+            day: shell.selected_day.clone(),
+            group: shell.selected_group.clone(),
+            selection: shell.trash.as_ref().map(|trash| trash.selected.clone()),
+            focus: std::array::from_fn(|index| shell.slots[index].key.as_ref().map(|key| key.photo_id.clone())),
+        }
+    }
+}
+
+pub struct Frame {
+    pub list: DisplayList,
+    pub slots: [TextureSlot; 2],
+    pub route: AppRoute,
+    pub modal: bool,
+    pub zoom: f64,
+    pub serial: u64,
+    pub size: (f64, f64),
+    pub busy: bool,
+    pub waiting_for_present: bool,
+    scope: Scope,
+}
+
+type Apply = Box<dyn FnOnce(&mut Shell) + Send>;
+struct Event {
+    scope: Option<Scope>,
+    serial: u64,
+    apply: Apply,
+}
+
+#[derive(Default)]
+struct Shared {
+    latest: Mutex<Option<Frame>>,
+    viewport: Mutex<Option<(f64, f64)>>,
+    presented: AtomicU64,
+    stopped: AtomicBool,
+    serial: AtomicU64,
+    latest_drop: AtomicU64,
+    overflow: AtomicBool,
+    cancel_analysis: AtomicBool,
+    cancel: Mutex<Option<Arc<AtomicBool>>>,
+}
+
+/// Input and completion use different slots. A busy decoder cannot back up the
+/// event thread or leave a FIFO full of decoded originals behind it.
+pub struct Desktop {
+    commands: SyncSender<Event>,
+    shared: Arc<Shared>,
+    pub frame: Option<Frame>,
+    size: (f64, f64),
+    worker: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Desktop {
+    pub fn start() -> Result<Self, String> {
+        let (commands, events) = mpsc::sync_channel(32);
+        let shared = Arc::new(Shared::default());
+        let owner = shared.clone();
+        let worker = std::thread::Builder::new().name("pickpick-session".into())
+            .spawn(move || drive(owner, events)).map_err(|error| error.to_string())?;
+        Ok(Self { commands, shared, frame: None, size: (INITIAL_WIDTH, INITIAL_HEIGHT), worker: Some(worker) })
+    }
+
+    pub fn send(&self, task: impl FnOnce(&mut Shell) + Send + 'static) -> bool {
+        let scope = self.frame.as_ref().filter(|frame| !frame.waiting_for_present && !frame.busy).map(|frame| frame.scope.clone());
+        if scope.is_none() { return false; }
+        self.enqueue(scope, Box::new(task))
+    }
+
+    pub fn navigate(&self, task: impl FnOnce(&mut Shell) + Send + 'static) -> bool {
+        if !self.frame.as_ref().is_some_and(|frame| frame.route == AppRoute::Preview && !frame.modal) { return self.send(task); }
+        self.cancel();
+        let mut scope = self.frame.as_ref().expect("preview").scope.clone();
+        scope.focus = [None, None];
+        self.enqueue(Some(scope), Box::new(task))
+    }
+
+    pub fn drop_folder(&self, path: std::path::PathBuf) {
+        if self.frame.as_ref().is_some_and(|frame| frame.modal && !frame.busy) { return; }
+        self.cancel();
+        self.enqueue(None, Box::new(move |shell| {
+            if shell.route == AppRoute::Analysis {
+                shell.cancel_analysis_request();
+                if shell.dialog.is_some() { shell.on_control(crate::session::ControlId::CancelDialog, u128::MAX); }
+            }
+            shell.accept_drop(&[path]);
+        }));
+    }
+
+    fn enqueue(&self, scope: Option<Scope>, apply: Apply) -> bool {
+        let serial = self.shared.serial.fetch_add(1, Ordering::AcqRel) + 1;
+        let dropped = scope.is_none();
+        match self.commands.try_send(Event { scope, serial, apply }) {
+            Ok(()) => {
+                if dropped { self.shared.latest_drop.store(serial, Ordering::Release); }
+                true
+            }
+            Err(_) => { self.shared.overflow.store(true, Ordering::Release); false }
+        }
+    }
+
+    pub fn width(&self) -> f64 { self.size.0 }
+    pub fn height(&self) -> f64 { self.size.1 }
+
+    pub fn resize(&mut self, width: f64, height: f64) {
+        if self.size != (width, height) {
+            self.size = (width, height);
+            *self.shared.viewport.lock().expect("viewport") = Some(self.size);
+        }
+    }
+
+    pub fn refresh(&mut self) {
+        if let Ok(mut mailbox) = self.shared.latest.try_lock() {
+            if let Some(frame) = mailbox.take() { self.frame = Some(frame); }
+        }
+    }
+
+    pub fn presented(&self) {
+        if let Some(frame) = &self.frame {
+            if frame.waiting_for_present { self.shared.presented.store(frame.serial, Ordering::Release); }
+        }
+    }
+
+    pub fn cancel(&self) {
+        if self.frame.as_ref().is_some_and(|frame| frame.route == AppRoute::Analysis) {
+            self.shared.cancel_analysis.store(true, Ordering::Release);
+        }
+        if let Some(flag) = self.shared.cancel.lock().expect("cancel").as_ref() {
+            flag.store(true, Ordering::Release);
+        }
+    }
+
+    pub fn texture_error(&self, index: usize, version: u64, message: String) {
+        self.send(move |shell| {
+            if shell.slots[index].pixel_version == version { shell.fail_texture(index, message); }
+        });
+    }
+
+    pub fn shutdown(&mut self) {
+        self.shared.stopped.store(true, Ordering::Release);
+        self.cancel();
+    }
+
+    /// Called only after winit has stopped dispatching callbacks.
+    pub fn finish(&mut self) -> Result<(), String> {
+        self.shutdown();
+        if let Some(worker) = self.worker.take() { worker.join().map_err(|_| "后台会话异常退出，请检查保护日志".to_string())?; }
+        Ok(())
+    }
+}
+
+impl Drop for Desktop {
+    fn drop(&mut self) { self.shutdown(); }
+}
+
+fn publish(shared: &Shared, shell: &Shell, size: (f64, f64), serial: u64, wait: bool) {
+    let frame = Frame {
+        list: present(shell, size.0, size.1), slots: shell.slots.clone(), route: shell.route,
+        modal: shell.dialog.is_some() || shell.review.is_some() || shell.full_text.is_some(),
+        zoom: shell.canvas.zoom, scope: Scope::capture(shell), serial, size, waiting_for_present: wait, busy: shell.busy,
+    };
+    *shared.latest.lock().expect("latest frame") = Some(frame);
+}
+
+fn drive(shared: Arc<Shared>, events: Receiver<Event>) {
+    let mut shell = Shell::new();
+    let mut size = (INITIAL_WIDTH, INITIAL_HEIGHT);
+    let mut serial = 0;
+    let mut dirty = true;
+    let mut last_analysis = std::time::Instant::now();
+    while !shared.stopped.load(Ordering::Acquire) {
+        if let Some(next) = shared.viewport.lock().expect("viewport").take() {
+            size = next;
+            shell.set_group_viewport(size.0, size.1);
+            dirty = true;
+        }
+        if shared.overflow.swap(false, Ordering::AcqRel) {
+            shell.cancel_pointer();
+            shell.notice = Some("输入队列已满，未接收后续动作，请重新操作".to_string());
+            dirty = true;
+        }
+        if shared.cancel_analysis.swap(false, Ordering::AcqRel) && shell.route == AppRoute::Analysis {
+            shell.cancel_analysis_request();
+            dirty = true;
+        }
+        if dirty && serial >= shared.latest_drop.load(Ordering::Acquire) {
+            publish(&shared, &shell, size, serial, false);
+            dirty = false;
+        }
+        let event = match events.recv_timeout(Duration::from_millis(12)) {
+            Ok(event) => Some(event),
+            Err(RecvTimeoutError::Timeout) => None,
+            Err(RecvTimeoutError::Disconnected) => break,
+        };
+        if shared.stopped.load(Ordering::Acquire) { break; }
+        if let Some(event) = event {
+            let stale = event.scope.as_ref().is_some_and(|scope| {
+                let mut current = Scope::capture(&shell);
+                if scope.route == AppRoute::Preview && scope.focus == [None, None] { current.focus = [None, None]; }
+                *scope != current
+            });
+            if event.serial < shared.latest_drop.load(Ordering::Acquire) || stale {
+                shell.cancel_pointer();
+                dirty = true;
+                continue;
+            }
+            serial = event.serial;
+            let cancel = Arc::new(AtomicBool::new(false));
+            *shared.cancel.lock().expect("cancel") = Some(cancel.clone());
+            shell.work_cancel = Some(cancel.clone());
+            if shared.stopped.load(Ordering::Acquire) { break; }
+            if serial < shared.latest_drop.load(Ordering::Acquire) {
+                shell.work_cancel = None;
+                *shared.cancel.lock().expect("cancel") = None;
+                continue;
+            }
+            let publisher = shared.clone();
+            shell.before_operation = Some(Box::new(move |state| {
+                // A frame is acknowledged only after SurfaceTexture::present.
+                if !matches!(state.dialog, Some(AppDialog::TrashExecuting { .. })) {
+                    if serial < publisher.latest_drop.load(Ordering::Acquire) { return false; }
+                    publish(&publisher, state, size, serial, false);
+                    return !publisher.stopped.load(Ordering::Acquire) && !cancel.load(Ordering::Acquire);
+                }
+                publish(&publisher, state, size, serial, true);
+                let deadline = std::time::Instant::now() + Duration::from_secs(20);
+                while publisher.presented.load(Ordering::Acquire) != serial {
+                    if std::time::Instant::now() >= deadline { return false; }
+                    if publisher.stopped.load(Ordering::Acquire) || cancel.load(Ordering::Acquire) { return false; }
+                    std::thread::sleep(Duration::from_millis(4));
+                }
+                !publisher.stopped.load(Ordering::Acquire) && !cancel.load(Ordering::Acquire)
+            }));
+            (event.apply)(&mut shell);
+            if matches!(shell.take_effect(), ShellEffect::PickFolder) && !shared.stopped.load(Ordering::Acquire) { shell.complete_folder_pick(); }
+            shell.before_operation = None;
+            shell.work_cancel = None;
+            *shared.cancel.lock().expect("cancel") = None;
+            dirty = true;
+        }
+        if shell.route == AppRoute::Analysis && !shared.stopped.load(Ordering::Acquire) && last_analysis.elapsed() >= Duration::from_millis(30) {
+            shell.pump();
+            dirty = true;
+            last_analysis = std::time::Instant::now();
+        }
+    }
+    shell.close_window();
+}

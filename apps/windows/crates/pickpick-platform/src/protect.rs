@@ -162,8 +162,12 @@ pub fn refuse_if_space_short(root_open: &str, needed: u64) -> Result<u64, String
 }
 
 pub fn run(request: &ProtectRequest, stop: StopAfter) -> ProtectReport {
+    run_cancellable(request, stop, None)
+}
+
+pub fn run_cancellable(request: &ProtectRequest, stop: StopAfter, cancel: Option<&std::sync::atomic::AtomicBool>) -> ProtectReport {
     match prepare(request) {
-        Ok(record) => advance(record, stop),
+        Ok(record) => advance(record, stop, cancel),
         Err(message) => ProtectReport {
             operation_token: request.token.clone(),
             files: request
@@ -469,7 +473,7 @@ fn preflight_targets(request: &ProtectRequest, root_facts: &Facts) -> Result<(),
     Ok(())
 }
 
-fn advance(mut record: Journal, stop: StopAfter) -> ProtectReport {
+fn advance(mut record: Journal, stop: StopAfter, cancel: Option<&std::sync::atomic::AtomicBool>) -> ProtectReport {
     let held = match hold_operation_dirs(&record) {
         Ok(held) => held,
         Err(message) => return report_without_moving(&record, message),
@@ -478,6 +482,11 @@ fn advance(mut record: Journal, stop: StopAfter) -> ProtectReport {
     let mut stop_rest = false;
     let mut staged = 0u32;
     for index in 0..record.items.len() {
+        // Finish the active item and its journal before honoring cancellation.
+        if !stop_rest && cancel.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire)) {
+            notice = "已取消后续操作，已完成项保留核对记录".to_string();
+            stop_rest = true;
+        }
         if stop_rest {
             if record.items[index].stage == "new" {
                 record.items[index].stage = "stopped".to_string();

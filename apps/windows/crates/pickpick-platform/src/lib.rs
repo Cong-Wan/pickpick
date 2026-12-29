@@ -25,7 +25,7 @@ pub use scan::{
 };
 pub use protect::{
     confirm_notice, index_dir, new_token, open_recorded_dir, planned_protect_dir, reconcile_lines, refuse_if_space_short,
-    restore_next_staged, restore_one, run, ProtectFileReport, ProtectReport, ProtectRequest, ProtectTarget,
+    restore_next_staged, restore_one, run, run_cancellable, ProtectFileReport, ProtectReport, ProtectRequest, ProtectTarget,
     StopAfter,
 };
 pub use shell_trash::{restore_block_reason, shell_delete_flags, shell_recycle_move, shell_restore_recorded};

@@ -218,7 +218,12 @@ pub fn present(shell: &Shell, width: f64, height: f64) -> DisplayList {
             pen.text(28.0, height - 28.0, notice.clone(), 13.0, DELETE);
         }
     }
-    pen.list.modal = shell.dialog.is_some() || shell.full_text.is_some() || shell.review.is_some();
+    if shell.busy {
+        pen.overlay = true;
+        pen.fill(0.0, 0.0, width, height, SURFACE);
+        pen.text(48.0, 84.0, "正在扫描并核对文件…  Esc 取消", 18.0, TEXT);
+    }
+    pen.list.modal = shell.busy || shell.dialog.is_some() || shell.full_text.is_some() || shell.review.is_some();
     pen.list
 }
 
@@ -739,7 +744,7 @@ impl Pen<'_> {
                 self.button(412.0, footer + 28.0, 240.0, &copy::move_files(files), ControlId::TrashExecute(operation), true);
             }
             TrashPhase::Executing => {
-                self.text(148.0, 150.0, "正在逐项复制、核实回收并暂存原件", 14.0, SECONDARY);
+                self.text(148.0, 150.0, "正在处理经确认的文件，Esc 可在当前项完成后停止", 14.0, SECONDARY);
             }
             TrashPhase::Result => {
                 let mut lines = trash.as_ref().map(|item| item.result_lines.clone()).unwrap_or_default();
