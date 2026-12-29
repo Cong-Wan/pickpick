@@ -40,4 +40,49 @@ $manifest = foreach ($source in $payload) {
     "$digest  $($copy.Name)"
 }
 $manifest | Set-Content -LiteralPath "$Destination\MANIFEST.sha256" -Encoding ASCII
+
+# Inspect both the ordinary and delay-load import tables of every packaged PE.
+# Windows system DLLs and API-set contracts are supplied by the operating system.
+# No other dependency may resolve from the SDK, CUDA Toolkit or developer PATH.
+$stage = (Resolve-Path -LiteralPath $Destination).Path
+$pending = New-Object 'System.Collections.Generic.Queue[string]'
+$seen = @{}
+$pending.Enqueue('pickpick.exe')
+# The RAW backend explicitly loads cudart and nvcuda; the latter is the optional
+# NVIDIA display driver supplied by Windows, with the existing CPU fallback.
+$pending.Enqueue('cudart64_13.dll')
+foreach ($image in Get-ChildItem -LiteralPath $stage -File | Where-Object Extension -eq '.dll') {
+    $pending.Enqueue($image.Name)
+}
+while ($pending.Count) {
+    $name = $pending.Dequeue()
+    if ($seen.ContainsKey($name)) { continue }
+    $seen[$name] = $true
+    $path = Join-Path $stage $name
+    $imports = readImage '/dependents' $path
+    # CUDA's hybrid loader can leave this directory empty even with /DELAYLOAD.
+    # Inspect the actual PE, rather than inferring imports from linker flags.
+    $headers = readImage '/headers' $path
+    $delay = [regex]::Match($headers, '(?im)^\s*([0-9a-f]+)\s+\[\s*[0-9a-f]+\]\s+RVA \[size\] of Delay Import Directory\s*$')
+    if (!$delay.Success -or ($delay.Groups[1].Value -ne '0' -and $imports -notmatch 'delay load dependencies')) {
+        throw "Cannot inspect delay-load dependencies: $name"
+    }
+    Write-Output "$name delay import directory: $($delay.Groups[1].Value)"
+    $dependencies = [regex]::Matches($imports, '(?im)^\s+([a-z0-9_.-]+\.dll)\s*$')
+    if (!$dependencies.Count) { throw "Cannot inspect ordinary dependencies: $name" }
+    foreach ($dependency in $dependencies) {
+        $dll = $dependency.Groups[1].Value
+        if (Test-Path -LiteralPath (Join-Path $stage $dll) -PathType Leaf) {
+            Write-Output "$name -> $dll (stage)"
+            $pending.Enqueue($dll)
+        } elseif ($dll -match '^(api|ext)-ms-win-' -or
+                  ($dll -notmatch '^(vcruntime|msvcp|msvcr|concrt|vcomp|ucrtbased|cudart|pickpick)' -and
+                   (Test-Path -LiteralPath (Join-Path "$env:SystemRoot\System32" $dll) -PathType Leaf))) {
+            Write-Output "$name -> $dll (Windows)"
+        } else {
+            throw "Unresolved packaged dependency: $name -> $dll"
+        }
+    }
+}
+Write-Output 'Explicit loads: cudart64_13.dll (stage), nvcuda.dll (optional NVIDIA Windows driver)'
 Write-Output "Staged $Destination"

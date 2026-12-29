@@ -188,3 +188,15 @@ Debug 原生与 Rust 构建、`verify.ps1 -Configuration Debug` 均通过。`.tm
 独立入口 `.tmp/p1-19-sol/run.ps1 -ShellCopies`、`run4.log`，本轮 `1da6b9fe3b8d4654b7c57c458ec0ee82/index`。Debug 构建通过。500 张扫描提交 23.7 微秒，8 ms 内调用非阻塞取帧 74949 次，取消切换到 3 张副本，仅后一图库进入候选。连续两次导航耗时 11.6 微秒入队，约 141.5 ms 到达目标。真实分析取消无结果发布，再次选择完成。提交与重复提交用时 13 微秒，执行态没有底层命中，故意延迟回执 100 ms，3 份副本均在；释放后仅目标 1 份进入保护流程，放回并核对重扫约 19 ms，三份字节全部一致。另一次扫描期间关闭入口约 0.5 微秒，工作线程约 0.23 ms 退出。记录均留在本轮隔离目录。
 
 未测：独立入口直接使用生产 Desktop、会话、布局与 Shell 入口，显式调用呈现回执，未做真实窗口像素回读或实机长时间鼠标压力。窗口回调仍负责 wgpu、字体栅格化与 GPU 提交，计时仅覆盖后台派发和接收。单个系统文件夹对话框、既已进入的 STA 调用、驱动解码和原生取消退出可能延迟后台后续操作；长期卡死、处理中强杀、SCM/COM 策略失败未测。
+
+提交 `250363e`。
+
+## 23　发布包递归依赖与实际加载来源
+
+状态：本机通过，干净机器未测。保留同一 Release 构建的 EXE、桥接 DLL、CUDA 运行库与四项 VC143 CRT 的散列核对，逐个检查暂存的七个 PE 的普通及延迟导入。查到包内 DLL 时继续检查其依赖，Windows 系统 DLL 或 API-set 合同作为系统提供的边界，拒绝从开发 PATH 补齐缺失的运行库。还检查实际 PE 的延迟导入目录，明确显式加载的 CUDA 运行库和可选 NVIDIA 驱动。
+
+Release `build.ps1 -RustBin ../third_party/rust-stable-msvc/bin -Configuration Release` 通过（`.tmp/p1-23-sol-release.log`）。从实际构建的 `cargo/release`、`native/Release` 调用生产 `stage-package.ps1`，以全新目录 `.build/windows/x64/stage/0.1.0-p1-41caecd4ea4c4d39b99e1b73d3efc78f` 暂存；`stage2.log` 列出全部 PE 依赖，`checkLayout.cmake` 验证精确文件集合及 `MANIFEST.sha256`。本机 CUDA 13.5 的 `cudart.lib` 实为 hybrid loader，虽然链接命令含 `/DELAYLOAD`，七项实际 PE 延迟导入目录均为 0。普通依赖包括 `pickpick_bridge.dll`、`CONCRT140.dll`、`MSVCP140.dll`、`VCRUNTIME140.dll`、`VCRUNTIME140_1.dll`，传递依赖均由包内或 Windows 提供。
+
+真实桌面入口 `.tmp/p1-23-sol/package-smoke.ps1`，最终 `smoke6.log` 返回 0，样本及截图位于 `0861326b85ab4da7ac74deae3a5f4d1a/`。PATH 仅 `System32` 和 Windows，工作目录是本轮新建目录，隔离索引为空。1360×860、DPI 96 的 Release 窗口中通过文件夹对话框导入两张 1600×1067 JPEG 副本（其中一张配合成 RW2）。`preview.png` 确认窗口显示红绿蓝黄四角与直方图；切换 RAW 进入显式加载，`raw.png` 显影失败清除旧 JPG 像素，随后切回 JPEG，`groups.png` 显示「相似度分析已完成」及两张正常照片。进程模块路径核实 EXE、桥、四个 CRT 和显式加载的 `cudart64_13.dll` 全部来自该暂存目录；`nvcuda.dll` 来自 System32，`nvcuda64.dll`、`nvCudart_hybrid64.dll` 来自系统 NVIDIA DriverStore。退出成功，三份原件字节一致，索引仍为空。此前两张纯 JPEG 副本同样完成预览及分析（`smoke5.log` 和对应截图），其 CUDA 13.5 近邻路径运行时直接加载系统驱动 hybrid 模块，尚未触发显式 RAW 所需的包内 cudart。
+
+未测：未安装任何开发工具及旧版程序的独立干净机器、无 NVIDIA 驱动机器、实际相机 RAW 成功显影、含非零 PE 延迟导入表的其他 CUDA 工具链；未声称本机 PATH 缩减等同干净系统。
