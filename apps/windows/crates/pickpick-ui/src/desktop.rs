@@ -6,7 +6,7 @@
 //! 分析句柄在同一工作线程创建、取消和释放，不跨线程共享原生指针。
 
 use std::sync::{Arc, Mutex, atomic::{AtomicBool, AtomicU64, Ordering}};
-use std::sync::mpsc::{self, SyncSender, Receiver, RecvTimeoutError};
+use std::sync::mpsc::{self, SyncSender, Receiver, TryRecvError};
 use std::time::Duration;
 use pickpick_core::{AppDialog, AppRoute, SessionTokens};
 use crate::canvas::TextureSlot;
@@ -62,6 +62,7 @@ struct Event {
 #[derive(Default)]
 struct Shared {
     latest: Mutex<Option<Frame>>,
+    wake_window: Option<Arc<dyn Fn() + Send + Sync>>,
     viewport: Mutex<Option<(f64, f64)>>,
     presented: AtomicU64,
     stopped: AtomicBool,
@@ -82,17 +83,27 @@ pub struct Desktop {
     shared: Arc<Shared>,
     pub frame: Option<Frame>,
     size: (f64, f64),
+    overlay_revision: u64,
     worker: Option<std::thread::JoinHandle<()>>,
 }
 
 impl Desktop {
+    #[allow(dead_code)] // Independent production-entry acceptance programs do not need a window.
     pub fn start() -> Result<Self, String> {
+        Self::start_with_wake(None)
+    }
+
+    pub fn start_with_wake(wake_window: Option<Arc<dyn Fn() + Send + Sync>>) -> Result<Self, String> {
         let (commands, events) = mpsc::sync_channel(32);
-        let shared = Arc::new(Shared::default());
+        let shared = Arc::new(Shared { wake_window, ..Shared::default() });
         let owner = shared.clone();
         let worker = std::thread::Builder::new().name("pickpick-session".into())
             .spawn(move || drive(owner, events)).map_err(|error| error.to_string())?;
-        Ok(Self { commands, shared, frame: None, size: (INITIAL_WIDTH, INITIAL_HEIGHT), worker: Some(worker) })
+        Ok(Self { commands, shared, frame: None, size: (INITIAL_WIDTH, INITIAL_HEIGHT), overlay_revision: 0, worker: Some(worker) })
+    }
+
+    fn wake_worker(&self) {
+        if let Some(worker) = &self.worker { worker.thread().unpark(); }
     }
 
     pub fn send(&self, task: impl FnOnce(&mut Shell) + Send + 'static) -> bool {
@@ -136,6 +147,7 @@ impl Desktop {
     pub fn invalidate_input(&self) {
         self.shared.input_through.store(self.shared.serial.load(Ordering::Acquire), Ordering::Release);
         self.shared.input_reset.store(true, Ordering::Release);
+        self.wake_worker();
     }
 
     fn enqueue(&self, scope: Option<Scope>, apply: Apply) -> bool {
@@ -144,9 +156,14 @@ impl Desktop {
         match self.commands.try_send(Event { scope, serial, apply }) {
             Ok(()) => {
                 if dropped { self.shared.latest_drop.store(serial, Ordering::Release); }
+                self.wake_worker();
                 true
             }
-            Err(_) => { self.shared.overflow.store(true, Ordering::Release); false }
+            Err(_) => {
+                self.shared.overflow.store(true, Ordering::Release);
+                self.wake_worker();
+                false
+            }
         }
     }
 
@@ -157,14 +174,21 @@ impl Desktop {
         if self.size != (width, height) {
             self.size = (width, height);
             *self.shared.viewport.lock().expect("viewport") = Some(self.size);
+            self.wake_worker();
         }
     }
 
-    pub fn refresh(&mut self) {
-        if let Ok(mut mailbox) = self.shared.latest.try_lock() {
-            if let Some(frame) = mailbox.take() { self.frame = Some(frame); }
+    pub fn refresh(&mut self) -> bool {
+        let next = self.shared.latest.lock().expect("latest frame").take();
+        let Some(frame) = next else { return false; };
+        if self.frame.as_ref().is_none_or(|old| !old.list.same_overlay(&frame.list)) {
+            self.overlay_revision = self.overlay_revision.wrapping_add(1);
         }
+        self.frame = Some(frame);
+        true
     }
+
+    pub fn overlay_revision(&self) -> u64 { self.overlay_revision }
 
     pub fn presented(&self) {
         if let Some(frame) = &self.frame {
@@ -178,6 +202,7 @@ impl Desktop {
         self.shared.cancel_through.store(self.shared.serial.load(Ordering::Acquire), Ordering::Release);
         self.shared.cancel_analysis.store(true, Ordering::Release);
         self.cancel_active();
+        self.wake_worker();
     }
 
     fn cancel_active(&self) {
@@ -195,6 +220,7 @@ impl Desktop {
     pub fn shutdown(&mut self) {
         self.shared.stopped.store(true, Ordering::Release);
         self.cancel_active();
+        self.wake_worker();
     }
 
     /// Called only after winit has stopped dispatching callbacks.
@@ -215,7 +241,10 @@ fn publish(shared: &Shared, shell: &Shell, size: (f64, f64), serial: u64, wait: 
         modal: shell.dialog.is_some() || shell.review.is_some() || shell.full_text.is_some(),
         zoom: shell.canvas.zoom, scope: Scope::capture(shell), serial, size, waiting_for_present: wait, busy: shell.busy,
     };
-    *shared.latest.lock().expect("latest frame") = Some(frame);
+    let previous = shared.latest.lock().expect("latest frame").replace(frame);
+    if previous.is_none() {
+        if let Some(wake) = &shared.wake_window { wake(); }
+    }
 }
 
 fn drive(shared: Arc<Shared>, events: Receiver<Event>) {
@@ -246,10 +275,17 @@ fn drive(shared: Arc<Shared>, events: Receiver<Event>) {
             publish(&shared, &shell, size, serial, false);
             dirty = false;
         }
-        let event = match events.recv_timeout(Duration::from_millis(12)) {
+        let event = match events.try_recv() {
             Ok(event) => Some(event),
-            Err(RecvTimeoutError::Timeout) => None,
-            Err(RecvTimeoutError::Disconnected) => break,
+            Err(TryRecvError::Empty) => {
+                if shell.route == AppRoute::Analysis {
+                    std::thread::park_timeout(Duration::from_millis(30).saturating_sub(last_analysis.elapsed()));
+                } else {
+                    std::thread::park();
+                }
+                None
+            }
+            Err(TryRecvError::Disconnected) => break,
         };
         if shared.stopped.load(Ordering::Acquire) { break; }
         if let Some(event) = event {

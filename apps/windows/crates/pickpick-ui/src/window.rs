@@ -58,12 +58,17 @@ struct App {
     last_click: Option<(Instant, PhysicalPosition<f64>, OriginalRequestKey)>,
     photo_textures: [Option<wgpu::Texture>; 2],
     photo_stamps: [Option<TextureStamp>; 2],
+    overlay_pixels: Vec<u8>,
+    overlay_texture: Option<wgpu::Texture>,
+    overlay_stamp: Option<(u64, u32, u32, u64)>,
 }
 
 pub fn run() -> Result<(), String> {
-    let event_loop = EventLoop::new().map_err(|error| error.to_string())?;
+    let event_loop = EventLoop::<()>::with_user_event().build().map_err(|error| error.to_string())?;
+    event_loop.set_control_flow(winit::event_loop::ControlFlow::Wait);
+    let proxy = event_loop.create_proxy();
     let mut app = App {
-        desktop: Desktop::start()?,
+        desktop: Desktop::start_with_wake(Some(Arc::new(move || { let _ = proxy.send_event(()); })))?,
         gpu: None,
         font_system: FontSystem::new(),
         swash: SwashCache::new(),
@@ -77,6 +82,9 @@ pub fn run() -> Result<(), String> {
         last_click: None,
         photo_textures: [None, None],
         photo_stamps: [None, None],
+        overlay_pixels: Vec::new(),
+        overlay_texture: None,
+        overlay_stamp: None,
     };
     let result = event_loop.run_app(&mut app).map_err(|error| error.to_string());
     app.desktop.finish()?;
@@ -89,12 +97,20 @@ impl ApplicationHandler for App {
             return;
         }
         match Gpu::new(event_loop) {
-            Ok(gpu) => self.gpu = Some(gpu),
+            Ok(gpu) => {
+                gpu.window.request_redraw();
+                self.gpu = Some(gpu);
+            }
             Err(message) => {
                 eprintln!("{message}");
                 event_loop.exit();
             }
         }
+    }
+
+    fn user_event(&mut self, _event_loop: &ActiveEventLoop, _event: ()) {
+        self.desktop.refresh();
+        if let Some(gpu) = &self.gpu { gpu.window.request_redraw(); }
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
@@ -229,7 +245,10 @@ impl ApplicationHandler for App {
                 }
             }
             WindowEvent::DroppedFile(path) => self.dropped_paths.push(path),
-            WindowEvent::RedrawRequested => self.redraw(),
+            WindowEvent::RedrawRequested => self.redraw(event_loop),
+            WindowEvent::Occluded(false) | WindowEvent::Focused(true) => {
+                if let Some(gpu) = &self.gpu { gpu.window.request_redraw(); }
+            }
             WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => {
                 if let Some(gpu) = &mut self.gpu {
                     let size = gpu.window.inner_size();
@@ -237,6 +256,9 @@ impl ApplicationHandler for App {
                         gpu.config.width = size.width;
                         gpu.config.height = size.height;
                         gpu.surface.configure(&gpu.device, &gpu.config);
+                        let scale = gpu.window.scale_factor();
+                        self.desktop.resize(size.width as f64 / scale, size.height as f64 / scale);
+                        gpu.window.request_redraw();
                     }
                 }
             }
@@ -252,9 +274,6 @@ impl ApplicationHandler for App {
             0 => {},
             1 => self.desktop.drop_folder(self.dropped_paths.pop().expect("one dropped path")),
             _ => self.desktop.drop_folders(std::mem::take(&mut self.dropped_paths)),
-        }
-        if let Some(gpu) = &self.gpu {
-            gpu.window.request_redraw();
         }
     }
 }
@@ -308,7 +327,7 @@ impl App {
         }
     }
 
-    fn redraw(&mut self) {
+    fn redraw(&mut self, event_loop: &ActiveEventLoop) {
         let Some(gpu) = self.gpu.as_ref() else {
             return;
         };
@@ -322,6 +341,7 @@ impl App {
         self.desktop.resize(dip_w, dip_h);
         self.desktop.refresh();
         let Some(render) = self.desktop.frame.as_ref() else { return; };
+        if render.size != (dip_w, dip_h) && !render.waiting_for_present { return; }
         let gpu = self.gpu.as_ref().expect("gpu");
         let mut resident = 0u64;
         let mut upload = 0u64;
@@ -362,14 +382,29 @@ impl App {
             }
         }
         let list = &render.list;
-        let overlay = raster(&list, size.width, size.height, scale, &mut self.font_system, &mut self.swash);
+        let overlay_stamp = (self.desktop.overlay_revision(), size.width, size.height, scale.to_bits());
+        if self.overlay_stamp != Some(overlay_stamp) {
+            raster_into(&mut self.overlay_pixels, list, size.width, size.height, scale, &mut self.font_system, &mut self.swash);
+            if let Some(texture) = self.overlay_texture.as_ref().filter(|texture| texture.width() == size.width && texture.height() == size.height) {
+                write_rgba(&gpu.queue, texture, &self.overlay_pixels, size.width, size.height);
+            } else {
+                self.overlay_texture = Some(upload_texture(&gpu.device, &gpu.queue, &self.overlay_pixels, size.width, size.height));
+            }
+            self.overlay_stamp = Some(overlay_stamp);
+        }
         let photos = std::mem::take(&mut self.photo_textures);
         let gpu = self.gpu.as_mut().expect("gpu");
         let frame = match gpu.surface.get_current_texture() {
             Ok(frame) => frame,
-            Err(_) => {
-                gpu.surface.configure(&gpu.device, &gpu.config);
+            Err(error) => {
                 self.photo_textures = photos;
+                if error == wgpu::SurfaceError::OutOfMemory {
+                    self.desktop.shutdown();
+                    event_loop.exit();
+                } else {
+                    gpu.surface.configure(&gpu.device, &gpu.config);
+                    gpu.window.request_redraw();
+                }
                 return;
             }
         };
@@ -411,8 +446,7 @@ impl App {
                 pass.draw(0..6, 0..1);
             }
             pass.set_scissor_rect(0, 0, size.width, size.height);
-            let overlay_texture = rgba_texture(gpu, &overlay, size.width, size.height);
-            let overlay_view = overlay_texture.create_view(&wgpu::TextureViewDescriptor::default());
+            let overlay_view = self.overlay_texture.as_ref().expect("overlay texture").create_view(&wgpu::TextureViewDescriptor::default());
             let bind = texture_bind(gpu, &overlay_view);
             pass.set_bind_group(0, &bind, &[]);
             let buffer = quad_buffer(gpu, 0.0, 0.0, dip_w, dip_h, 0, dip_w, dip_h, scale);
@@ -652,17 +686,17 @@ fn upload_texture(device: &wgpu::Device, queue: &wgpu::Queue, rgba: &[u8], width
         usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
         view_formats: &[],
     });
+    write_rgba(queue, &texture, rgba, width, height);
+    texture
+}
+
+fn write_rgba(queue: &wgpu::Queue, texture: &wgpu::Texture, rgba: &[u8], width: u32, height: u32) {
     queue.write_texture(
-        wgpu::ImageCopyTexture { texture: &texture, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+        wgpu::ImageCopyTexture { texture, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
         rgba,
         wgpu::ImageDataLayout { offset: 0, bytes_per_row: Some(width * 4), rows_per_image: Some(height) },
         wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
     );
-    texture
-}
-
-fn rgba_texture(gpu: &Gpu, rgba: &[u8], width: u32, height: u32) -> wgpu::Texture {
-    upload_texture(&gpu.device, &gpu.queue, rgba, width, height)
 }
 
 fn clip_rect(hole: &crate::present::RectCmd, width: u32, height: u32, scale: f64) -> (u32, u32, u32, u32) {
@@ -686,50 +720,51 @@ fn color_to_wgpu(color: Srgb) -> wgpu::Color {
     }
 }
 
-fn raster(
+fn raster_into(
+    pixels: &mut Vec<u8>,
     list: &DisplayList,
     width: u32,
     height: u32,
     scale: f64,
     font_system: &mut FontSystem,
     swash: &mut SwashCache,
-) -> Vec<u8> {
-    let mut pixels = vec![0u8; width as usize * height as usize * 4];
+) {
+    pixels.resize(width as usize * height as usize * 4, 0);
+    pixels.fill(0);
     for rect in &list.rects {
-        fill_rect(&mut pixels, width, height, scale, rect.x, rect.y, rect.width, rect.height, rect.color);
+        fill_rect(pixels, width, height, scale, rect.x, rect.y, rect.width, rect.height, rect.color);
     }
     for hole in &list.holes {
-        fill_rect(&mut pixels, width, height, scale, hole.x, hole.y, hole.width, hole.height, Srgb { red: 0, green: 0, blue: 0, alpha: 0 });
+        fill_rect(pixels, width, height, scale, hole.x, hole.y, hole.width, hole.height, Srgb { red: 0, green: 0, blue: 0, alpha: 0 });
     }
     for histogram in &list.histograms {
         let (box_w, box_h) = crate::canvas::histogram_box();
-        fill_rect(&mut pixels, width, height, scale, histogram.x, histogram.y, box_w, box_h, Srgb::rgb(0x101820).with_alpha(200));
-        draw_curve(&mut pixels, width, height, scale, histogram.x, histogram.y, box_w, box_h, &histogram.red, Srgb::rgb(0xE23867));
-        draw_curve(&mut pixels, width, height, scale, histogram.x, histogram.y, box_w, box_h, &histogram.green, Srgb::rgb(0x168058));
-        draw_curve(&mut pixels, width, height, scale, histogram.x, histogram.y, box_w, box_h, &histogram.blue, Srgb::rgb(0x1769ED));
+        fill_rect(pixels, width, height, scale, histogram.x, histogram.y, box_w, box_h, Srgb::rgb(0x101820).with_alpha(200));
+        draw_curve(pixels, width, height, scale, histogram.x, histogram.y, box_w, box_h, &histogram.red, Srgb::rgb(0xE23867));
+        draw_curve(pixels, width, height, scale, histogram.x, histogram.y, box_w, box_h, &histogram.green, Srgb::rgb(0x168058));
+        draw_curve(pixels, width, height, scale, histogram.x, histogram.y, box_w, box_h, &histogram.blue, Srgb::rgb(0x1769ED));
     }
     for icon in &list.icons {
-        draw_icon(&mut pixels, width, height, scale, icon.kind, icon.x, icon.y, icon.size, icon.color);
+        draw_icon(pixels, width, height, scale, icon.kind, icon.x, icon.y, icon.size, icon.color);
     }
     for text in &list.texts {
-        draw_text(&mut pixels, width, height, scale, font_system, swash, text);
+        draw_text(pixels, width, height, scale, font_system, swash, text);
     }
     for rect in &list.overlay_rects {
-        fill_rect(&mut pixels, width, height, scale, rect.x, rect.y, rect.width, rect.height, rect.color);
+        fill_rect(pixels, width, height, scale, rect.x, rect.y, rect.width, rect.height, rect.color);
     }
     for text in &list.overlay_texts {
-        draw_text(&mut pixels, width, height, scale, font_system, swash, text);
+        draw_text(pixels, width, height, scale, font_system, swash, text);
     }
     for rect in &list.sheet_rects {
-        fill_rect(&mut pixels, width, height, scale, rect.x, rect.y, rect.width, rect.height, rect.color);
+        fill_rect(pixels, width, height, scale, rect.x, rect.y, rect.width, rect.height, rect.color);
     }
     if let Some(thumb) = &list.review_thumb {
-        blit_thumb(&mut pixels, width, height, scale, thumb);
+        blit_thumb(pixels, width, height, scale, thumb);
     }
     for text in &list.sheet_texts {
-        draw_text(&mut pixels, width, height, scale, font_system, swash, text);
+        draw_text(pixels, width, height, scale, font_system, swash, text);
     }
-    pixels
 }
 
 fn blit_thumb(pixels: &mut [u8], width: u32, height: u32, scale: f64, thumb: &crate::present::ReviewThumbCmd) {

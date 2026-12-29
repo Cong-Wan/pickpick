@@ -16,7 +16,7 @@ use crate::pages::{self, PickPart, Surface};
 use crate::session::{ControlId, GroupViewport, Shell, TrashPhase};
 use crate::theme::{Metrics, Srgb, ACCENT, BACKGROUND, CANVAS, DELETE, DIVIDER, KEEP, LIKE, SECONDARY, SELECTED, SURFACE, TEXT};
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct RectCmd {
     pub x: f64,
     pub y: f64,
@@ -25,7 +25,7 @@ pub struct RectCmd {
     pub color: Srgb,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct TextCmd {
     pub x: f64,
     pub y: f64,
@@ -52,7 +52,7 @@ pub enum IconKind {
     Trash,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct IconCmd {
     pub kind: IconKind,
     pub x: f64,
@@ -71,7 +71,7 @@ pub struct PhotoCmd {
     pub rotation: i32,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct HistogramCmd {
     pub x: f64,
     pub y: f64,
@@ -99,7 +99,7 @@ pub struct DisplayList {
     pub modal: bool,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct ReviewThumbCmd {
     pub photo_id: String,
     pub failure: String,
@@ -113,6 +113,14 @@ pub struct ReviewThumbCmd {
 }
 
 impl DisplayList {
+    pub fn same_overlay(&self, other: &Self) -> bool {
+        self.rects == other.rects && self.holes == other.holes
+            && self.histograms == other.histograms && self.icons == other.icons && self.texts == other.texts
+            && self.overlay_rects == other.overlay_rects && self.overlay_texts == other.overlay_texts
+            && self.sheet_rects == other.sheet_rects && self.sheet_texts == other.sheet_texts
+            && self.review_thumb == other.review_thumb
+    }
+
     pub fn active_hits(&self) -> &[HitCmd] {
         if !self.sheet_hits.is_empty() {
             &self.sheet_hits
