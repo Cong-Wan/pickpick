@@ -1,6 +1,14 @@
-# version: 1.0
+# version: 1.1
 # author: wilbur
-# decription: 忽略 Windows 构建产物
+# decription: Local builds, research files and per-user IDE state
 
-windows/target/
-windows/pack/dist/
+/.build/
+/.tmp/
+/apps/windows/target/
+/apps/windows/pack/dist/
+/windows/target/
+/windows/pack/dist/
+xcuserdata/
+*.xcuserstate
+DerivedData/
+CMakeUserPresets.json

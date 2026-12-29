@@ -1,0 +1,10 @@
+/third_party/macOS/opencv/** -text
+*.ps1 text eol=lf
+*.sha256 text eol=lf
+*.sh text eol=lf
+*.a binary
+*.bin binary
+*.webp binary
+*.png binary
+*.jpg binary
+*.metallib binary
