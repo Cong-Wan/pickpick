@@ -68,6 +68,7 @@ struct Shared {
     serial: AtomicU64,
     latest_drop: AtomicU64,
     overflow: AtomicBool,
+    cancel_through: AtomicU64,
     cancel_analysis: AtomicBool,
     cancel: Mutex<Option<Arc<AtomicBool>>>,
 }
@@ -100,7 +101,7 @@ impl Desktop {
 
     pub fn navigate(&self, task: impl FnOnce(&mut Shell) + Send + 'static) -> bool {
         if !self.frame.as_ref().is_some_and(|frame| frame.route == AppRoute::Preview && !frame.modal) { return self.send(task); }
-        self.cancel();
+        self.cancel_active();
         let mut scope = self.frame.as_ref().expect("preview").scope.clone();
         scope.focus = [None, None];
         self.enqueue(Some(scope), Box::new(task))
@@ -108,7 +109,7 @@ impl Desktop {
 
     pub fn drop_folder(&self, path: std::path::PathBuf) {
         if self.frame.as_ref().is_some_and(|frame| frame.modal && !frame.busy) { return; }
-        self.cancel();
+        self.cancel_active();
         self.enqueue(None, Box::new(move |shell| {
             if shell.route == AppRoute::Analysis {
                 shell.cancel_analysis_request();
@@ -153,9 +154,14 @@ impl Desktop {
     }
 
     pub fn cancel(&self) {
-        if self.frame.as_ref().is_some_and(|frame| frame.route == AppRoute::Analysis) {
-            self.shared.cancel_analysis.store(true, Ordering::Release);
-        }
+        // Escape also invalidates commands that have been queued but have not
+        // acquired an active cancellation flag yet.
+        self.shared.cancel_through.store(self.shared.serial.load(Ordering::Acquire), Ordering::Release);
+        self.shared.cancel_analysis.store(true, Ordering::Release);
+        self.cancel_active();
+    }
+
+    fn cancel_active(&self) {
         if let Some(flag) = self.shared.cancel.lock().expect("cancel").as_ref() {
             flag.store(true, Ordering::Release);
         }
@@ -169,7 +175,7 @@ impl Desktop {
 
     pub fn shutdown(&mut self) {
         self.shared.stopped.store(true, Ordering::Release);
-        self.cancel();
+        self.cancel_active();
     }
 
     /// Called only after winit has stopped dispatching callbacks.
@@ -230,7 +236,9 @@ fn drive(shared: Arc<Shared>, events: Receiver<Event>) {
                 if scope.route == AppRoute::Preview && scope.focus == [None, None] { current.focus = [None, None]; }
                 *scope != current
             });
-            if event.serial < shared.latest_drop.load(Ordering::Acquire) || stale {
+            if event.serial <= shared.cancel_through.load(Ordering::Acquire)
+                || event.serial < shared.latest_drop.load(Ordering::Acquire) || stale {
+                serial = event.serial;
                 shell.cancel_pointer();
                 dirty = true;
                 continue;
@@ -240,9 +248,11 @@ fn drive(shared: Arc<Shared>, events: Receiver<Event>) {
             *shared.cancel.lock().expect("cancel") = Some(cancel.clone());
             shell.work_cancel = Some(cancel.clone());
             if shared.stopped.load(Ordering::Acquire) { break; }
-            if serial < shared.latest_drop.load(Ordering::Acquire) {
+            if serial <= shared.cancel_through.load(Ordering::Acquire) || serial < shared.latest_drop.load(Ordering::Acquire) {
+                shell.cancel_pointer();
                 shell.work_cancel = None;
                 *shared.cancel.lock().expect("cancel") = None;
+                dirty = true;
                 continue;
             }
             let publisher = shared.clone();
@@ -269,7 +279,8 @@ fn drive(shared: Arc<Shared>, events: Receiver<Event>) {
             *shared.cancel.lock().expect("cancel") = None;
             dirty = true;
         }
-        if shell.route == AppRoute::Analysis && !shared.stopped.load(Ordering::Acquire) && last_analysis.elapsed() >= Duration::from_millis(30) {
+        if shell.route == AppRoute::Analysis && !shared.stopped.load(Ordering::Acquire)
+            && !shared.cancel_analysis.load(Ordering::Acquire) && last_analysis.elapsed() >= Duration::from_millis(30) {
             shell.pump();
             dirty = true;
             last_analysis = std::time::Instant::now();
