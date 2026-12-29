@@ -4,6 +4,7 @@
 
 #include "win_image_source.h"
 
+#include "jpeg_orientation.h"
 #include "raw_develop.h"
 
 #include <stdio.h>
@@ -332,13 +333,13 @@ std::vector<std::uint8_t> orientRgb(std::vector<std::uint8_t> rgb, int& width, i
         return rgb;
     }
     std::vector<std::uint8_t> swapped(rgb.size());
-    if (orientation >= 5) {
+    if (jpegOrientationTransposes(orientation)) {
         transpose(rgb.data(), width, height, swapped.data());
         std::swap(width, height);
         rgb.swap(swapped);
     }
-    const bool flipX = orientation == 2 || orientation == 4 || orientation == 5 || orientation == 7;
-    const bool flipY = orientation == 3 || orientation == 4 || orientation == 6 || orientation == 7;
+    const bool flipX = jpegOrientationFlipsHorizontally(orientation) != 0;
+    const bool flipY = jpegOrientationFlipsVertically(orientation) != 0;
     if (!flipX && !flipY) {
         return rgb;
     }
@@ -557,6 +558,7 @@ similarity::pixelBuffer winImageSource::fetch(const similarity::photoAsset& asse
         std::optional<int> exifOrientation;
         std::vector<std::uint8_t> rgb =
             decodeJpeg(container.data() + segment->offset, static_cast<std::size_t>(segment->length), width, height, exifOrientation);
+        // 内嵌 JPEG 已有 EXIF 时只用该值；否则用容器方向。两者不叠加。
         const int orientation = exifOrientation.value_or(segment->orientation == 0 ? 1 : segment->orientation);
         rgb = orientRgb(std::move(rgb), width, height, orientation);
         return deliverRgb(std::move(rgb), width, height, maxLongEdge, sourceWidth, sourceHeight);

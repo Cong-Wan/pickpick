@@ -27,11 +27,15 @@ fn main() {
     let src = requiredPath("PICKPICK_LIBJPEG_SRC");
     assert!(lib.is_file() && lib.ends_with("libjpeg-turbo.lib"));
     assert!(include.join("jconfig.h").is_file() && src.join("jpeglib.h").is_file());
+    let orientation = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").unwrap()).join("../../native/bridge/jpeg_orientation.h");
+    assert!(orientation.is_file(), "missing {}", orientation.display());
+    println!("cargo:rerun-if-changed={}", orientation.display());
     let mut bridge = cc::Build::new();
     bridge
         .file("native/jpeg_decode.c")
         .include(&include)
         .include(&src)
+        .include(orientation.parent().unwrap())
         .flag("/utf-8")
         .flag("/MD")
         .debug(false)

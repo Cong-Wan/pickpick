@@ -3,8 +3,8 @@
 // decription: 用 libjpeg-turbo 把 JPG 解成方向已校正的 RGB
 
 /*
- * 与 win_image_source.cpp 的 decodeJpeg、jpegOrientation、orientRgb 同一条路径。
- * 输出是视觉方向的 RGB8，首行在上。不读取 RAW，也不调用 WIC。
+ * 与 win_image_source.cpp 的 orientRgb 共用 jpeg_orientation.h。
+ * 输出是视觉方向的 RGB8，首行在上。方向只在这里应用一次。不读取 RAW，也不调用 WIC。
  * Windows 上 unsigned long 是 32 位，超过这个长度的文件直接失败，避免截断后读错。
  */
 
@@ -15,6 +15,8 @@
 #include <string.h>
 
 #include <jpeglib.h>
+
+#include "jpeg_orientation.h"
 
 struct pickpick_jpeg_error {
     struct jpeg_error_mgr base;
@@ -131,7 +133,7 @@ static uint8_t* orient_rgb(uint8_t* rgb, int* width, int* height, int orientatio
     if (orientation <= 1 || orientation > 8) {
         return rgb;
     }
-    if (orientation >= 5) {
+    if (jpegOrientationTransposes(orientation)) {
         next = (uint8_t*)malloc(bytes);
         if (next == NULL) {
             free(rgb);
@@ -145,8 +147,8 @@ static uint8_t* orient_rgb(uint8_t* rgb, int* width, int* height, int orientatio
         w = *width;
         h = *height;
     }
-    flip_x = orientation == 2 || orientation == 4 || orientation == 5 || orientation == 7;
-    flip_y = orientation == 3 || orientation == 4 || orientation == 6 || orientation == 7;
+    flip_x = jpegOrientationFlipsHorizontally(orientation);
+    flip_y = jpegOrientationFlipsVertically(orientation);
     if (!flip_x && !flip_y) {
         return rgb;
     }
