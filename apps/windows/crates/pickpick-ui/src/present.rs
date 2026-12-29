@@ -32,6 +32,7 @@ pub struct TextCmd {
     pub text: String,
     pub size: f32,
     pub color: Srgb,
+    pub max_width: Option<f64>,
 }
 
 #[derive(Clone, Debug)]
@@ -273,12 +274,17 @@ impl Pen<'_> {
     }
 
     fn text(&mut self, x: f64, y: f64, text: impl Into<String>, size: f32, color: Srgb) {
+        self.bounded_text(x, y, text, size, color, None);
+    }
+
+    fn bounded_text(&mut self, x: f64, y: f64, text: impl Into<String>, size: f32, color: Srgb, max_width: Option<f64>) {
         let text = TextCmd {
             x,
             y,
             text: text.into(),
             size,
             color,
+            max_width,
         };
         if self.sheet {
             self.list.sheet_texts.push(text);
@@ -313,7 +319,7 @@ impl Pen<'_> {
             height: 36.0,
             id,
         });
-        self.text(x + 12.0, y + 9.0, label, 14.0, if prominent { SURFACE } else { TEXT });
+        self.bounded_text(x + 12.0, y + 9.0, label, 14.0, if prominent { SURFACE } else { TEXT }, Some(width - 14.0));
     }
 
     fn icon(&mut self, kind: IconKind, x: f64, y: f64, color: Srgb) {
@@ -418,16 +424,16 @@ impl Pen<'_> {
         self.chrome(true);
         let canvas = self.canvas_rect(1);
         self.draw_canvas(canvas, 0, false);
-        self.text(canvas.0 + 16.0, canvas.1 + canvas.3 - 28.0, self.source_label(0), 12.0, SECONDARY);
         let ids = self.shell.shown_preview_ids();
         let label = if ids.is_empty() && self.shell.viewer.favorites_only {
             copy::FAVORITES_EMPTY.to_string()
         } else {
             format!("{} / {}", self.shell.viewer.index.unwrap_or(0) + 1, ids.len().max(1))
         };
-        self.text(canvas.0 + 16.0, canvas.1 + 16.0, label, 13.0, TEXT);
+        let label_x = canvas.0 + 12.0 + histogram_box().0 + 12.0;
+        self.bounded_text(label_x + 4.0, canvas.1 + 16.0, label, 13.0, TEXT, Some(142.0));
         if ids.is_empty() && self.shell.viewer.favorites_only {
-            self.button(canvas.0 + 16.0, canvas.1 + 48.0, 140.0, copy::SHOW_ALL, ControlId::ShowAllPhotos, false);
+            self.button(label_x, canvas.1 + 48.0, 140.0, copy::SHOW_ALL, ControlId::ShowAllPhotos, false);
         }
         let y = self.metrics.height - 52.0;
         if self.shell.viewer.photo_id.is_some() {
@@ -442,7 +448,7 @@ impl Pen<'_> {
                 .unwrap_or(false);
             self.icon(IconKind::Heart, 230.0, y + 8.0, if like { LIKE } else { SECONDARY });
             self.button(254.0, y, 88.0, if like { "已喜欢" } else { "喜欢" }, ControlId::ToggleLike, false);
-            self.zoom_tools(490.0, y);
+            self.zoom_tools(478.0, y);
         }
         self.button(360.0, y, 110.0, "只看喜欢", ControlId::ToggleFavorites, false);
     }
@@ -566,9 +572,9 @@ impl Pen<'_> {
         self.draw_canvas(canvas, 0, false);
         let y = self.metrics.height - 52.0;
         self.button(24.0, y, 140.0, copy::MARK_DELETE, ControlId::Decide(pickpick_rules::ReviewKeyDecision::Delete), false);
-        self.icon(IconKind::Trash, 28.0, y + 8.0, DELETE);
+        self.icon(IconKind::Trash, 136.0, y + 8.0, DELETE);
         self.button(176.0, y, 140.0, copy::LIKE_AND_KEEP, ControlId::Decide(pickpick_rules::ReviewKeyDecision::LikeAndKeep), false);
-        self.icon(IconKind::Heart, 180.0, y + 8.0, LIKE);
+        self.icon(IconKind::Heart, 288.0, y + 8.0, LIKE);
         self.button(328.0, y, 100.0, copy::KEEP, ControlId::Decide(pickpick_rules::ReviewKeyDecision::Keep), true);
         self.text(24.0, y - 28.0, copy::MARK_DOES_NOT_MOVE, 12.0, SECONDARY);
         self.zoom_tools(460.0, y);
@@ -586,7 +592,8 @@ impl Pen<'_> {
         self.button(144.0, y, 120.0, copy::KEEP_BOTH, ControlId::Decide(pickpick_rules::ReviewKeyDecision::KeepBoth), true);
         self.button(274.0, y, 180.0, copy::DELETE_BOTH, ControlId::Decide(pickpick_rules::ReviewKeyDecision::DeleteBoth), false);
         self.button(464.0, y, 110.0, copy::KEEP_RIGHT, ControlId::Decide(pickpick_rules::ReviewKeyDecision::KeepRight), false);
-        self.text(24.0, y - 28.0, copy::MARK_DOES_NOT_MOVE, 12.0, SECONDARY);
+        let tool_y = self.tool_row(590.0, y).1;
+        self.text(24.0, tool_y - 24.0, copy::MARK_DOES_NOT_MOVE, 12.0, SECONDARY);
         self.zoom_tools(590.0, y);
     }
 
@@ -833,10 +840,10 @@ impl Pen<'_> {
         self.fill(0.0, 0.0, width, self.metrics.header_height(), SURFACE);
         self.fill(0.0, self.metrics.header_height() - 1.0, width, 1.0, DIVIDER);
         self.button(12.0, 12.0, 96.0, copy::RETURN_HOME, ControlId::Back, false);
-        if let Some(manifest) = &self.shell.manifest {
-            self.text(120.0, 20.0, format!("{} · {}", manifest.name, copy::photo_count(manifest.photos.len())), 14.0, TEXT);
-        }
         let pick_x = width - 360.0;
+        if let Some(manifest) = &self.shell.manifest {
+            self.bounded_text(120.0, 20.0, format!("{} · {}", manifest.name, copy::photo_count(manifest.photos.len())), 14.0, TEXT, Some(pick_x - 132.0));
+        }
         self.button(pick_x, 12.0, 110.0, copy::PREVIEW_TITLE, ControlId::SwitchPreview, preview);
         self.button(pick_x + 120.0, 12.0, 110.0, copy::PICK_TITLE, ControlId::SwitchPick, !preview);
         self.button(width - 110.0, 12.0, 90.0, copy::SHORTCUTS, ControlId::Help, false);
@@ -863,7 +870,16 @@ impl Pen<'_> {
         self.text(140.0, self.metrics.header_height() + 40.0, copy::day_heading(day), 12.0, SECONDARY);
     }
 
+    fn tool_row(&self, x: f64, y: f64) -> (f64, f64) {
+        if x + 452.0 > self.metrics.width - 24.0 {
+            (24.0, y - 44.0)
+        } else {
+            (x, y)
+        }
+    }
+
     fn zoom_tools(&mut self, x: f64, y: f64) {
+        let (x, y) = self.tool_row(x, y);
         self.button(x, y, 48.0, "−", ControlId::ZoomOut, false);
         let label = if (self.shell.canvas.zoom - 1.0).abs() < 0.001 {
             copy::FIT.to_string()
@@ -880,7 +896,8 @@ impl Pen<'_> {
 
     fn canvas_rect(&self, panes: usize) -> (f64, f64, f64, f64) {
         let top = self.metrics.header_height() + if panes == 1 && self.shell.route == AppRoute::Preview { 8.0 } else { 56.0 };
-        let bottom = 64.0;
+        let bottom = if self.shell.route == AppRoute::Preview { 64.0 } else { 88.0 }
+            + if panes == 2 && self.tool_row(590.0, 0.0).1 < 0.0 { 44.0 } else { 0.0 };
         (24.0, top, self.metrics.width - 48.0, (self.metrics.height - top - bottom).max(80.0))
     }
 
@@ -924,8 +941,11 @@ impl Pen<'_> {
                 rotation: self.shell.canvas.rotation_degrees,
             });
         }
+        if texture.key.is_some() {
+            self.bounded_text(rect.0 + 16.0, rect.1 + rect.3 - 28.0, self.source_label(slot), 12.0, SECONDARY, Some(rect.2 - 32.0));
+        }
         if let Some(message) = &texture.failure {
-            self.text(rect.0 + 24.0, rect.1 + rect.3 / 2.0, message.clone(), 13.0, SECONDARY);
+            self.bounded_text(rect.0 + 24.0, rect.1 + rect.3 / 2.0, message.clone(), 13.0, SECONDARY, Some(rect.2 - 48.0));
             self.button(rect.0 + 24.0, rect.1 + rect.3 / 2.0 + 24.0, 88.0, "重试", ControlId::RetryImage(slot), false);
         }
         if let Some(histogram) = &texture.histogram {
@@ -975,7 +995,7 @@ impl Pen<'_> {
             DisplaySource::Jpeg => "JPG",
             DisplaySource::Raw => "RAW 显影",
         };
-        format!("{name} · {mark} · {state}{residual}")
+        format!("{mark} · {state}{residual} · {name}")
     }
 }
 

@@ -8,7 +8,7 @@
 use std::sync::Arc;
 use std::time::Instant;
 
-use cosmic_text::{Attrs, Buffer, Color, Family, FontSystem, Metrics, Shaping, SwashCache};
+use cosmic_text::{Attrs, Buffer, Color, Family, FontSystem, Metrics, Shaping, SwashCache, Wrap};
 use wgpu::util::DeviceExt;
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition};
@@ -670,13 +670,13 @@ fn raster(
         draw_icon(&mut pixels, width, height, scale, icon.kind, icon.x, icon.y, icon.size, icon.color);
     }
     for text in &list.texts {
-        draw_text(&mut pixels, width, height, scale, font_system, swash, text.x, text.y, &text.text, text.size, text.color);
+        draw_text(&mut pixels, width, height, scale, font_system, swash, text);
     }
     for rect in &list.overlay_rects {
         fill_rect(&mut pixels, width, height, scale, rect.x, rect.y, rect.width, rect.height, rect.color);
     }
     for text in &list.overlay_texts {
-        draw_text(&mut pixels, width, height, scale, font_system, swash, text.x, text.y, &text.text, text.size, text.color);
+        draw_text(&mut pixels, width, height, scale, font_system, swash, text);
     }
     for rect in &list.sheet_rects {
         fill_rect(&mut pixels, width, height, scale, rect.x, rect.y, rect.width, rect.height, rect.color);
@@ -685,7 +685,7 @@ fn raster(
         blit_thumb(&mut pixels, width, height, scale, thumb);
     }
     for text in &list.sheet_texts {
-        draw_text(&mut pixels, width, height, scale, font_system, swash, text.x, text.y, &text.text, text.size, text.color);
+        draw_text(&mut pixels, width, height, scale, font_system, swash, text);
     }
     pixels
 }
@@ -868,40 +868,62 @@ fn draw_text(
     scale: f64,
     font_system: &mut FontSystem,
     swash: &mut SwashCache,
-    x: f64,
-    y: f64,
-    text: &str,
-    size: f32,
-    color: Srgb,
+    text: &crate::present::TextCmd,
 ) {
-    let metrics = Metrics::new(size * scale as f32, size * scale as f32 * 1.25);
+    let metrics = Metrics::new(text.size * scale as f32, text.size * scale as f32 * 1.25);
     let mut buffer = Buffer::new(font_system, metrics);
-    buffer.set_size(font_system, Some(width as f32), Some(height as f32));
-    let mut cursor = 0.0f32;
-    for (chunk, cjk) in split_runs(text) {
-        let family = if cjk { Family::Name(FONT_CJK) } else { Family::Name(FONT_LATIN) };
-        let attrs = Attrs::new().family(family);
-        buffer.set_text(font_system, chunk, attrs, Shaping::Advanced);
-        buffer.draw(font_system, swash, Color::rgba(color.red, color.green, color.blue, color.alpha), |glyph_x, glyph_y, w, h, glyph| {
-            let origin_x = (x * scale) as i32 + glyph_x + cursor as i32;
-            let origin_y = (y * scale) as i32 + glyph_y;
-            for row in 0..h {
-                for col in 0..w {
-                    let px = origin_x + col as i32;
-                    let py = origin_y + row as i32;
-                    if px >= 0 && py >= 0 && (px as u32) < width && (py as u32) < height {
-                        blend(pixels, width, px as u32, py as u32, Srgb {
-                            red: glyph.r(),
-                            green: glyph.g(),
-                            blue: glyph.b(),
-                            alpha: glyph.a(),
-                        });
-                    }
+    buffer.set_wrap(font_system, Wrap::None);
+    buffer.set_size(font_system, None, Some(height as f32));
+    shape_text(&mut buffer, font_system, &text.text);
+    if let Some(max_width) = text.max_width {
+        let limit = (max_width * scale) as f32;
+        if buffer.layout_runs().any(|run| run.line_w > limit) {
+            // Measure the shortened line with the same shaping and font fallback as drawing.
+            let ends: Vec<_> = text.text.char_indices().map(|(index, _)| index).collect();
+            let mut low = 0;
+            let mut high = ends.len();
+            while low + 1 < high {
+                let mid = (low + high) / 2;
+                shape_text(&mut buffer, font_system, &format!("{}…", &text.text[..ends[mid]]));
+                if buffer.layout_runs().all(|run| run.line_w <= limit) {
+                    low = mid;
+                } else {
+                    high = mid;
                 }
             }
-        });
-        cursor += chunk.chars().count() as f32 * size * scale as f32 * 0.55;
+            shape_text(&mut buffer, font_system, &format!("{}…", &text.text[..ends[low]]));
+        }
     }
+    let x = (text.x * scale) as i32;
+    let y = (text.y * scale) as i32;
+    let right = text.max_width.map_or(width as i32, |limit| ((text.x + limit) * scale) as i32).min(width as i32);
+    let color = text.color;
+    buffer.draw(font_system, swash, Color::rgba(color.red, color.green, color.blue, color.alpha), |glyph_x, glyph_y, w, h, glyph| {
+        let origin_x = x + glyph_x;
+        let origin_y = y + glyph_y;
+        for row in 0..h {
+            for col in 0..w {
+                let px = origin_x + col as i32;
+                let py = origin_y + row as i32;
+                if px >= 0 && px < right && py >= 0 && (py as u32) < height {
+                    blend(pixels, width, px as u32, py as u32, Srgb {
+                        red: glyph.r(),
+                        green: glyph.g(),
+                        blue: glyph.b(),
+                        alpha: glyph.a(),
+                    });
+                }
+            }
+        }
+    });
+}
+
+fn shape_text(buffer: &mut Buffer, font_system: &mut FontSystem, text: &str) {
+    let spans = split_runs(text).into_iter().map(|(chunk, cjk)| {
+        let family = if cjk { Family::Name(FONT_CJK) } else { Family::Name(FONT_LATIN) };
+        (chunk, Attrs::new().family(family))
+    });
+    buffer.set_rich_text(font_system, spans, Attrs::new().family(Family::Name(FONT_LATIN)), Shaping::Advanced);
 }
 
 fn split_runs(text: &str) -> Vec<(&str, bool)> {
