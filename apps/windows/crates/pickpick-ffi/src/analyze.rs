@@ -137,6 +137,10 @@ mod linked {
     ) -> Result<GroupingSnapshot, String> {
         let mut result = PickpickAnalyzeResult::default();
         let code = unsafe { pickpick_analyze_wait(analysis.handle, &mut result) };
+        if code == 3 || result.has_input_changes != 0 {
+            let message = c_text(&result.message);
+            return Err(if message.is_empty() { "输入已变化".to_string() } else { message });
+        }
         if code != 0 && code != 5 {
             let message = c_text(&result.message);
             return Err(if message.is_empty() { format!("分析失败，错误码 {code}") } else { message });

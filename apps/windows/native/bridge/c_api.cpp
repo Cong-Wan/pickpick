@@ -156,13 +156,52 @@ std::vector<pickpick::similarity::photoAsset> parsePhotos(const std::uint8_t* by
     return photos;
 }
 
-void finish(pickpick_analyze_handle* handle, int code, std::string message, std::optional<pickpick::similarity::analysisResult> result) {
+void finish(pickpick_analyze_handle* handle, int code, std::string message, std::optional<pickpick::similarity::analysisResult> result, int inputChanges = 0) {
     std::lock_guard<std::mutex> guard(handle->mutex);
     handle->code = code;
     handle->message = std::move(message);
-    handle->hasInputChanges = 0;
+    handle->hasInputChanges = inputChanges;
     handle->result = std::move(result);
     handle->finished = true;
+}
+
+bool listedByteSize(const std::string& path, unsigned long long& size) {
+    if (path.empty()) {
+        return false;
+    }
+    const int wideCount = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path.data(), static_cast<int>(path.size()), nullptr, 0);
+    if (wideCount <= 0) {
+        return false;
+    }
+    std::wstring wide(static_cast<std::size_t>(wideCount), L'\0');
+    MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path.data(), static_cast<int>(path.size()), wide.data(), wideCount);
+    const HANDLE file = CreateFileW(wide.c_str(), FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) {
+        return false;
+    }
+    LARGE_INTEGER length;
+    const BOOL read = GetFileSizeEx(file, &length);
+    CloseHandle(file);
+    if (read == FALSE || length.QuadPart < 0) {
+        return false;
+    }
+    size = static_cast<unsigned long long>(length.QuadPart);
+    return true;
+}
+
+std::string listedInputDrift(const std::vector<pickpick::similarity::photoAsset>& photos) {
+    for (const pickpick::similarity::photoAsset& photo : photos) {
+        for (const pickpick::similarity::sourceFile& file : photo.files) {
+            if (file.byteSize == 0) {
+                continue;
+            }
+            unsigned long long size = 0;
+            if (!listedByteSize(file.path, size) || size != file.byteSize) {
+                return std::string("输入已变化：") + file.path + " 文件版本属性已变化";
+            }
+        }
+    }
+    return {};
 }
 
 void runAnalysis(pickpick_analyze_handle* handle, std::vector<std::uint8_t> list, std::string libraryId) {
@@ -182,6 +221,11 @@ void runAnalysis(pickpick_analyze_handle* handle, std::vector<std::uint8_t> list
             handle->progress.skipped_pairs = state.skippedPairs;
             handle->progress.sequence += 1;
         };
+        const std::string drift = listedInputDrift(request.photos);
+        if (!drift.empty()) {
+            finish(handle, 3, drift, std::nullopt, 1);
+            return;
+        }
         pickpick::similarity::analysisResult result = pickpick::similarity::analyze(request);
         std::size_t failed = 0;
         for (const pickpick::similarity::dayResult& day : result.days) {

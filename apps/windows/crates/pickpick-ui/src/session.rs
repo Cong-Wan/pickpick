@@ -19,7 +19,7 @@ use pickpick_core::{
 };
 use pickpick_ffi::{decode_jpeg_bytes, start_analysis, NativeAnalysis};
 use pickpick_platform::{
-    scan_directory, system_folder_dialog, DirectoryIdentity, ImportZone, ScanOptions, TrackedSource,
+    scan_directory, system_folder_dialog, verify_library, DirectoryIdentity, ImportZone, ScanOptions, ScannedLibrary, TrackedSource,
 };
 use pickpick_rules::{
     map_blank_click, map_key, DialogKind, InputAction, InputContext, LogicalKey, Modifiers, PressCommit, PressContext,
@@ -488,6 +488,10 @@ impl Shell {
                 self.fail_analysis("没有可分析的图库".to_string());
                 return;
             };
+            if let Err(message) = self.confirm_imported(&manifest) {
+                self.fail_analysis(message);
+                return;
+            }
             match start_analysis(&manifest) {
                 Ok(job) => self.analysis = Some(job),
                 Err(message) => self.fail_analysis(message),
@@ -776,6 +780,25 @@ impl Shell {
     }
 
     fn accept_candidate(&mut self) -> bool {
+        let Some(manifest) = self.candidate.clone() else {
+            return false;
+        };
+        if !manifest.is_sample() {
+            if let Some(pending) = self.pending_import.clone() {
+                let library = ScannedLibrary {
+                    manifest: manifest.clone(),
+                    root: pending.root,
+                    sources: pending.sources,
+                };
+                if let Err(error) = verify_library(&library) {
+                    self.candidate = None;
+                    self.pending_import = None;
+                    self.dialog = None;
+                    self.fail_analysis(error.message);
+                    return false;
+                }
+            }
+        }
         let Some(manifest) = self.candidate.take() else {
             return false;
         };
@@ -843,12 +866,30 @@ impl Shell {
     }
 
     fn fail_analysis(&mut self, message: String) {
+        let input_changed = message.starts_with("输入已变化");
         self.stop_analysis();
+        if input_changed {
+            self.snapshot = None;
+            self.slots = [TextureSlot::default(), TextureSlot::default()];
+        }
         self.route = AppRoute::Failure;
-        self.failure = Some(FailureState {
-            message,
-            input_changed: false,
-        });
+        self.failure = Some(FailureState { message, input_changed });
+    }
+
+    fn confirm_imported(&self, manifest: &LibraryManifest) -> Result<(), String> {
+        if manifest.is_sample() {
+            return Ok(());
+        }
+        let Some(imported) = &self.imported else {
+            return Ok(());
+        };
+        verify_library(&ScannedLibrary {
+            manifest: manifest.clone(),
+            root: imported.root.clone(),
+            sources: imported.sources.clone(),
+        })
+        .map(|_| ())
+        .map_err(|error| error.message)
     }
 
     fn finish_analysis(&mut self) {
@@ -861,6 +902,10 @@ impl Shell {
         };
         let request_id = self.request_id.unwrap_or_else(|| self.next_id());
         self.request_id = Some(request_id);
+        if let Err(message) = self.confirm_imported(&manifest) {
+            self.fail_analysis(message);
+            return;
+        }
         let snapshot = match job.snapshot(&manifest, request_id, self.revision) {
             Ok(snapshot) => snapshot,
             Err(message) => {
@@ -2048,6 +2093,9 @@ impl Shell {
             };
             let same = self.slots[index].key.as_ref() == Some(&item.key)
                 && (self.slots[index].rgba.is_some() || self.slots[index].failure.is_some());
+            if self.reject_changed_source(&item.photo, item.source) {
+                return;
+            }
             if same {
                 continue;
             }
@@ -2066,6 +2114,20 @@ impl Shell {
             self.slots[index].ensure(item.key, || loaded);
         }
         self.apply_saved_rotation();
+    }
+
+    fn reject_changed_source(&mut self, photo: &PhotoAsset, source: DisplaySource) -> bool {
+        if photo.sample.is_some() || self.imported.is_none() || source != DisplaySource::Jpeg {
+            return false;
+        }
+        let Some(file) = photo.files.iter().find(|file| file.kind == pickpick_core::FileKind::Jpeg) else {
+            return false;
+        };
+        if let Err(message) = self.jpeg_still_matches(photo, file) {
+            self.fail_analysis(format!("输入已变化：{message}"));
+            return true;
+        }
+        false
     }
 
     fn apply_saved_rotation(&mut self) {

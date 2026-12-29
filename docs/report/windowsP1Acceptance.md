@@ -1,6 +1,6 @@
 # Windows P1 修复验收
 
-版本 1.0。分支 `fix/windows-p1`，基线 `434ed7d`。对应 [修复计划](../plan/windowsP1Repair.md) 与 [审查报告](../codeReview/windowsPortAudit.md) 06–26。样本和验收入口只在本轮新建的 `.tmp/p1-06-orient/`，未加入提交。没有使用真实图库、既有保护索引、测试框架或 Mock。
+版本 1.0。分支 `fix/windows-p1`，基线 `434ed7d`。对应 [修复计划](../plan/windowsP1Repair.md) 与 [审查报告](../codeReview/windowsPortAudit.md) 06–26。样本和验收入口只在本轮新建的隔离目录，未加入提交：`.tmp/p1-06-orient/`、`.tmp/p1-16-session/`、`.tmp/p1-11-scan/`、`.tmp/p1-10-identity/`。没有使用真实图库、既有保护索引、测试框架或 Mock。
 
 ## 06　JPEG 方向
 
@@ -40,4 +40,18 @@ Release 复跑样本目录 `.tmp/p1-06-orient/samples-20261229023328`。`scripts
 | 500 | 60 ms | 55 ms | 7 MiB | 一致，500 张 |
 | 1000 | 120 ms | 111 ms | 8 MiB | 一致，1000 张 |
 
-另用 `Rose.JPG` 与 `rose.RW2` 加两张独立文件，两次扫描都是 1 对加 2 张。峰值不随张数线性涨到整库体积。未测 30 MiB 原片和真实图库。Release Cargo 工作区构建通过。
+另用 `Rose.JPG` 与 `rose.RW2` 加两张独立文件，两次扫描都是 1 对加 2 张。峰值不随张数线性涨到整库体积。未测 30 MiB 原片和真实图库。Release Cargo 工作区构建通过。提交 `3aec6af`。
+
+## 10　文件身份变化后不再沿用旧结果
+
+状态：通过。接受真实图库、开始分析、发布分组之前都调用 `verify_library`。预览再次打开 JPEG 前核对追踪身份、尺寸和时间，不一致则不读像素。失败文案以「输入已变化」开头，清空分组和像素，分析页画出重新导入。原生分析在读图前核对清单字节数，对不上则返回错误码 3 且 `has_input_changes` 为 1。
+
+隔离目录 `.tmp/p1-10-identity/`，索引 `.tmp/p1-10-identity/index`。两张副本 JPEG：
+
+| 时机 | 改动 | 结果 |
+|---|---|---|
+| 选择预览之前追加 `b.jpg` | 不接受图库 | 文案点名 `b.jpg`，有重新导入 |
+| 预览已显示后追加当前 JPEG | 像素和分组清空 | 文案点名该文件，有重新导入 |
+| 进入分析后、第一次泵送前追加 `a.jpg` | 不发布分组 | 文案点名 `a.jpg`，有重新导入 |
+
+Release `scripts/windows/build.ps1 -Configuration Release` 通过，`c_api.cpp` 已链进 `pickpick_bridge.dll`。未测：分析线程已经开始读像素之后才改文件；原生字节数预检没有单独驱动，因为上述分析在启动前就被拒绝。
