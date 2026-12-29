@@ -2,16 +2,14 @@
 // author: wilbur
 // decription: 用 MSVC /MD 编译 exiv2 时间桥
 
-//! 链接仓库外的 exiv2 0.28.5 静态库。库本身用 MSVC `/MD` 编过，
+//! 链接指定的 exiv2 0.28.5 静态库。库本身用 MSVC `/MD` 编过，
 //! 桥也固定 `/MD`，避免 `cargo test` 的 debug 配置改成 `/MDd`。
 
 use std::env;
 use std::path::PathBuf;
 
 fn main() {
-    let root = env::var("PICKPICK_EXIV2_ROOT")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| PathBuf::from(r"C:\Users\wilbur\Documents\third_party\exiv2-0.28.5-md"));
+    let root = PathBuf::from(env::var_os("PICKPICK_EXIV2_ROOT").expect("set PICKPICK_EXIV2_ROOT"));
     let include = root.join("include");
     let lib = root.join("lib");
     let header = include.join("exiv2").join("exiv2.hpp");
@@ -22,6 +20,12 @@ fn main() {
             root.display()
         );
     }
+    let config = std::fs::read_to_string(include.join("exiv2/exv_conf.h")).expect("exv_conf.h");
+    for part in ["MAJOR_VERSION (0U)", "MINOR_VERSION (28U)", "PATCH_VERSION (5U)"] {
+        assert!(config.contains(&format!("#define EXIV2_{part}")), "expected Exiv2 0.28.5");
+    }
+    println!("cargo:rerun-if-changed={}", include.display());
+    println!("cargo:rerun-if-changed={}", archive.display());
     if env::var_os("INCLUDE").is_none() {
         panic!("编译 exiv2 桥需要 vcvars64.bat 提供的 INCLUDE，当前环境没有");
     }

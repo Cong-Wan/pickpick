@@ -11,7 +11,8 @@ case "$scriptPath" in
     *) scriptPath=$(command -v -- "$scriptPath" || printf '%s' "$scriptPath") ;;
 esac
 bridgeDir=$(cd "$(dirname "$scriptPath")" && pwd -P)
-root=$(cd "$bridgeDir/../.." && pwd -P)
+appRoot=$(cd "$bridgeDir/../.." && pwd -P)
+repoRoot=$(cd "$appRoot/../.." && pwd -P)
 
 configuration=${CONFIGURATION:-Debug}
 case "$configuration" in
@@ -22,14 +23,13 @@ case "$configuration" in
         ;;
 esac
 
-linkDir=${PICKPICK_LINK_DIR:-"$root/.tmp/appFramework/similarityBuild"}
+linkDir=${PICKPICK_LINK_DIR:-"$repoRoot/.build/macOS/arm64"}
 case "$linkDir" in
     /*) ;;
-    *) linkDir="$root/$linkDir" ;;
+    *) linkDir="$repoRoot/$linkDir" ;;
 esac
-coreRoot=${PICKPICK_CORE_ROOT:-"$root/similarityCore"}
-opencvRoot=${PICKPICK_OPENCV_DIR:-"$root/3rdPart/opencv"}
-buildDir="$linkDir/$configuration"
+coreRoot=${PICKPICK_CORE_ROOT:-"$repoRoot/core/similarityCore"}
+opencvRoot=${PICKPICK_OPENCV_DIR:-"$repoRoot/third_party/macOS/opencv"}
 targetName=similarityLinkCheck
 
 # Xcode 构建阶段的 PATH 很短，补齐常见的 cmake 与系统工具位置
@@ -54,6 +54,8 @@ fi
 
 # 两个目标共用同一份静态库与清单，用文件锁串行化，避免同时写入
 mkdir -p "$linkDir"
+linkDir=$(cd "$linkDir" && pwd -P)
+buildDir="$linkDir/$configuration"
 if [ "${PICKPICK_CORE_LOCK_HELD:-0}" != "1" ]; then
     exec /usr/bin/lockf -k -t 900 "$linkDir/.buildCore.lock" /usr/bin/env PICKPICK_CORE_LOCK_HELD=1 /bin/sh "$scriptPath" "$@"
 fi
@@ -62,9 +64,8 @@ fi
 if [ -f "$buildDir/CMakeCache.txt" ]; then
     cachedHome=$(sed -n 's/^CMAKE_HOME_DIRECTORY:INTERNAL=//p' "$buildDir/CMakeCache.txt" | head -n 1)
     if [ -n "$cachedHome" ] && [ "$cachedHome" != "$bridgeDir" ]; then
-        staleDir="$linkDir/stale-$configuration-$(date +%Y%m%d%H%M%S)"
-        mv "$buildDir" "$staleDir"
-        echo "[buildCore] 旧构建目录来自 ${cachedHome}，已移至 ${staleDir}"
+        echo "[buildCore] 旧缓存来自 $cachedHome，请另设 PICKPICK_LINK_DIR" >&2
+        exit 1
     fi
 fi
 
@@ -76,7 +77,6 @@ if ! "$cmakeBin" -S "$bridgeDir" -B "$buildDir" -G 'Unix Makefiles' \
     -DCMAKE_BUILD_TYPE="$configuration" \
     -DCMAKE_OSX_ARCHITECTURES=arm64 \
     -DCMAKE_OSX_DEPLOYMENT_TARGET=14.0 \
-    -DPICKPICK_OPENCV_DIR:PATH="$opencvRoot" \
     -DOpenCV_DIR:PATH="$opencvRoot/lib/cmake/opencv4" \
     > "$buildDir/similarityConfigure.log" 2>&1; then
     cat "$buildDir/similarityConfigure.log" >&2
@@ -149,6 +149,7 @@ set(rspText "")
 set(keptText "")
 set(droppedText "")
 set(archiveCount 0)
+set(rspArchives "")
 foreach(fragmentIndex RANGE 0 ${lastFragment})
     string(JSON fragment GET "${targetText}" link commandFragments ${fragmentIndex} fragment)
     string(JSON role GET "${targetText}" link commandFragments ${fragmentIndex} role)
@@ -161,18 +162,25 @@ foreach(fragmentIndex RANGE 0 ${lastFragment})
         set(keep FALSE)
         set(reason "编译型选项由 Xcode 目标设置负责")
     endif()
-    if(keep AND fragment MATCHES "^[^ ]+\\.a$" AND NOT fragment MATCHES "^/")
-        set(fragment "${buildDir}/${fragment}")
-    endif()
-    if(keep AND fragment MATCHES "^-L(.+)$" AND NOT CMAKE_MATCH_1 MATCHES "^/")
-        set(fragment "-L${buildDir}/${CMAKE_MATCH_1}")
-    endif()
     if(keep)
+        if(role STREQUAL "libraries" OR role STREQUAL "libraryPath")
+            separate_arguments(parts UNIX_COMMAND "${fragment}")
+            list(LENGTH parts count)
+            if(count EQUAL 1)
+                list(GET parts 0 value)
+                if(value MATCHES "\\.a$")
+                    get_filename_component(archive "${value}" ABSOLUTE BASE_DIR "${buildDir}")
+                    string(APPEND rspArchives "${archive}\n")
+                    set(fragment "\"${archive}\"")
+                    math(EXPR archiveCount "${archiveCount} + 1")
+                elseif(value MATCHES "^-L(.+)$")
+                    get_filename_component(searchPath "${CMAKE_MATCH_1}" ABSOLUTE BASE_DIR "${buildDir}")
+                    set(fragment "-L\"${searchPath}\"")
+                endif()
+            endif()
+        endif()
         string(APPEND rspText "${fragment}\n")
         string(APPEND keptText "${role}\t${fragment}\n")
-        if(fragment MATCHES "\\.a$")
-            math(EXPR archiveCount "${archiveCount} + 1")
-        endif()
     else()
         string(APPEND droppedText "${role}\t${fragment}\t${reason}\n")
     endif()
@@ -180,6 +188,27 @@ endforeach()
 
 if(archiveCount EQUAL 0)
     message(FATAL_ERROR "链接片段中没有静态归档")
+endif()
+
+# A generator can put the library arguments in a separate linker response file.
+set(targetDir "${buildDir}/CMakeFiles/${targetName}.dir")
+if(EXISTS "${targetDir}/linkLibs.rsp")
+    file(READ "${targetDir}/linkLibs.rsp" linkLine)
+else()
+    file(READ "${targetDir}/link.txt" linkLine)
+endif()
+separate_arguments(linkArgs UNIX_COMMAND "${linkLine}")
+set(linkArchives "")
+foreach(arg IN LISTS linkArgs)
+    if(arg MATCHES "\\.a$")
+        get_filename_component(archive "${arg}" ABSOLUTE BASE_DIR "${buildDir}")
+        string(APPEND linkArchives "${archive}\n")
+    endif()
+endforeach()
+file(WRITE "${buildDir}/rspArchives.txt" "${rspArchives}")
+file(WRITE "${buildDir}/linkArchives.txt" "${linkArchives}")
+if(NOT rspArchives STREQUAL linkArchives)
+    message(FATAL_ERROR "Archive order differs between CMake File API and link.txt")
 endif()
 
 set(rspChanged TRUE)
@@ -264,37 +293,6 @@ if [ "$rspChanged" = "TRUE" ]; then
     done
 fi
 
-rspDigest=$(/usr/bin/shasum -a 256 "$rspPath" 2>/dev/null | awk '{print $1}')
-if [ -z "$rspDigest" ]; then
-    rspDigest=$(/usr/bin/cksum "$rspPath" | awk '{print $1 "-" $2}')
-fi
-linkLineFile="$buildDir/similarityLinkLine.txt"
-linkDigestFile="$buildDir/similarityLinkLine.digest"
-linkLine=$(grep -m 1 -- "-o $targetName " "$buildDir/similarityBuild.log" || true)
-linkLineSource="本次构建"
-if [ -n "$linkLine" ]; then
-    printf '%s\n' "$linkLine" > "$linkLineFile"
-    printf '%s\n' "$rspDigest" > "$linkDigestFile"
-elif [ -s "$linkLineFile" ] && [ "$(cat "$linkDigestFile" 2>/dev/null || true)" = "$rspDigest" ]; then
-    linkLine=$(cat "$linkLineFile")
-    linkLineSource="上次构建"
-else
-    linkLineSource="未取得"
-fi
-
-grep '\.a$' "$rspPath" > "$buildDir/rspArchives.txt"
-if [ "$linkLineSource" != "未取得" ]; then
-    printf '%s\n' "$linkLine" | tr ' ' '\n' | awk -v dir="$buildDir" '/\.a$/ { if ($0 ~ /^\//) print $0; else print dir "/" $0 }' > "$buildDir/linkArchives.txt"
-    if ! cmp -s "$buildDir/rspArchives.txt" "$buildDir/linkArchives.txt"; then
-        echo "[buildCore] 响应文件归档与真实链接行不一致" >&2
-        echo "--- 响应文件 ---" >&2
-        cat "$buildDir/rspArchives.txt" >&2
-        echo "--- 链接行 ---" >&2
-        cat "$buildDir/linkArchives.txt" >&2
-        exit 1
-    fi
-fi
-
 if grep -q -- '-lc++' "$rspPath"; then
     echo "[buildCore] 响应文件不应包含 -lc++，由应用目标显式加入" >&2
     exit 1
@@ -358,6 +356,6 @@ if [ "$archiveFailure" -ne 0 ]; then
 fi
 
 archiveTotal=$(wc -l < "$buildDir/rspArchives.txt" | tr -d ' ')
-echo "[buildCore] 配置 ${configuration}，静态归档 ${archiveTotal} 个，链接行来源：${linkLineSource}"
+echo "[buildCore] 配置 ${configuration}，静态归档 ${archiveTotal} 个，链接归档顺序已核对"
 echo "[buildCore] 响应文件 ${rspPath}"
 echo "[buildCore] 记录 ${buildDir}/similarityLinkReport.txt 与 ${buildDir}/similarityArchives.txt"

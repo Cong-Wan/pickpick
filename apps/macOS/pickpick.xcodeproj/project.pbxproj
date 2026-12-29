@@ -257,6 +257,10 @@
 			files = (
 			);
 			inputPaths = (
+				"$(SRCROOT)/pickpickApp/bridge/buildCore.sh",
+				"$(SRCROOT)/pickpickApp/bridge/CMakeLists.txt",
+				"$(PICKPICK_CORE_ROOT)/CMakeLists.txt",
+				"$(PICKPICK_OPENCV_DIR)/lib/cmake/opencv4/OpenCVConfig.cmake",
 			);
 			name = "prepare similarityCore";
 			outputPaths = (
@@ -273,6 +277,10 @@
 			files = (
 			);
 			inputPaths = (
+				"$(SRCROOT)/pickpickApp/bridge/buildCore.sh",
+				"$(SRCROOT)/pickpickApp/bridge/CMakeLists.txt",
+				"$(PICKPICK_CORE_ROOT)/CMakeLists.txt",
+				"$(PICKPICK_OPENCV_DIR)/lib/cmake/opencv4/OpenCVConfig.cmake",
 			);
 			name = "prepare similarityCore";
 			outputPaths = (
@@ -327,8 +335,8 @@
 				);
 				HEADER_SEARCH_PATHS = (
 					"$(inherited)",
-					"$(SRCROOT)/similarityCore/include",
-					"$(SRCROOT)/3rdPart/opencv/include/opencv4",
+					"$(PICKPICK_CORE_ROOT)/include",
+					"$(PICKPICK_OPENCV_DIR)/include/opencv4",
 				);
 				LD_GENERATE_MAP_FILE = YES;
 				MACOSX_DEPLOYMENT_TARGET = 14.0;
@@ -352,7 +360,10 @@
 					Metal,
 					"\"@$(PICKPICK_LINK_DIR)/$(CONFIGURATION)/similarity.rsp\"",
 				);
-				PICKPICK_LINK_DIR = "$(SRCROOT)/.tmp/appFramework/similarityBuild";
+				PICKPICK_REPO_ROOT = "$(SRCROOT)/../..";
+				PICKPICK_CORE_ROOT = "$(PICKPICK_REPO_ROOT)/core/similarityCore";
+				PICKPICK_OPENCV_DIR = "$(PICKPICK_REPO_ROOT)/third_party/macOS/opencv";
+				PICKPICK_LINK_DIR = "$(PICKPICK_REPO_ROOT)/.build/macOS/arm64";
 				PICKPICK_METAL_LIBRARY_PATH = "$(PICKPICK_METAL_RESOURCE_DIR)/neighborSearch.metallib";
 				PICKPICK_METAL_RESOURCE_DIR = "$(SRCROOT)/pickpickApp/bridge/metal";
 				SDKROOT = macosx;
@@ -384,8 +395,8 @@
 				GCC_NO_COMMON_BLOCKS = YES;
 				HEADER_SEARCH_PATHS = (
 					"$(inherited)",
-					"$(SRCROOT)/similarityCore/include",
-					"$(SRCROOT)/3rdPart/opencv/include/opencv4",
+					"$(PICKPICK_CORE_ROOT)/include",
+					"$(PICKPICK_OPENCV_DIR)/include/opencv4",
 				);
 				LD_GENERATE_MAP_FILE = YES;
 				MACOSX_DEPLOYMENT_TARGET = 14.0;
@@ -408,7 +419,10 @@
 					Metal,
 					"\"@$(PICKPICK_LINK_DIR)/$(CONFIGURATION)/similarity.rsp\"",
 				);
-				PICKPICK_LINK_DIR = "$(SRCROOT)/.tmp/appFramework/similarityBuild";
+				PICKPICK_REPO_ROOT = "$(SRCROOT)/../..";
+				PICKPICK_CORE_ROOT = "$(PICKPICK_REPO_ROOT)/core/similarityCore";
+				PICKPICK_OPENCV_DIR = "$(PICKPICK_REPO_ROOT)/third_party/macOS/opencv";
+				PICKPICK_LINK_DIR = "$(PICKPICK_REPO_ROOT)/.build/macOS/arm64";
 				PICKPICK_METAL_LIBRARY_PATH = "$(PICKPICK_METAL_RESOURCE_DIR)/neighborSearch.metallib";
 				PICKPICK_METAL_RESOURCE_DIR = "$(SRCROOT)/pickpickApp/bridge/metal";
 				SDKROOT = macosx;

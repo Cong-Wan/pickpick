@@ -2,12 +2,15 @@
 // author: wilbur
 // decription: 只在 trash-drill 新副本上验收副本回收和暂存放回
 
-//! 每次运行都在 `C:\Users\wilbur\Documents\third_party\trash-drill` 下新建目录。
+//! 仅 --shell 在本工作树的 .tmp/trashDrill 下生成随机副本。
 //! 只把这些新副本交给保护流程。不碰真实图库，不永久删除，也不清空回收站。
 //! 回收站里留下的是副本。应用放回只归位保护目录中的暂存原件。
 //! `--restore-only` 只调用重启放回，不调用 `run`，因此不会续删。
 
 use std::fs;
+use std::io::Write;
+use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+use windows_sys::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_READ, FILE_SHARE_WRITE};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -22,28 +25,50 @@ use pickpick_rules::{
 };
 use sha2::{Digest, Sha256};
 
-const DRILL_ROOT: &str = r"C:\Users\wilbur\Documents\third_party\trash-drill";
-
 fn main() {
-    let restore_only = std::env::args().any(|arg| arg == "--restore-only");
-    let result = if restore_only { restore_only_main() } else { run_main() };
+    let args: Vec<_> = std::env::args().skip(1).collect();
+    let result = match args.as_slice() {
+        [mode] if mode == "--shell" => run_main().map(|_| println!("全部通过")),
+        [mode, run, token, proof] if mode == "--restore-only" => restore_only_main(run, token, proof),
+        _ => Err("仅 --shell 可启动副本验收。放回须由本轮父进程启动".into()),
+    };
     if let Err(message) = result {
         eprintln!("未通过：{message}");
         std::process::exit(1);
     }
-    if !restore_only {
-        println!("全部通过");
-    }
 }
 
-fn restore_only_main() -> Result<(), String> {
-    let note = restore_next_staged();
-    println!("{note}");
-    if note.contains("已按原件身份归位") || note.contains("对账为已归位") {
-        Ok(())
-    } else {
-        Err(note)
+#[allow(non_snake_case)]
+fn directoryProof(path: &Path) -> Result<String, String> {
+    let dir = pickpick_platform::refresh_directory(&path.to_string_lossy()).map_err(|error| error.message)?;
+    Ok(format!("{:x}-{:x}", dir.volume_serial, dir.file_id))
+}
+
+#[allow(non_snake_case)]
+fn restoreProof(run: &Path, index: &Path, token: &str) -> Result<String, String> {
+    let journal = index.join(format!("{token}.journal"));
+    assert_inside(&journal, index)?;
+    Ok(format!("{}-{}-{}", directoryProof(run)?, directoryProof(index)?, hash_file(&journal)?))
+}
+
+fn restore_only_main(run: &str, token: &str, proof: &str) -> Result<(), String> {
+    if [run, token].iter().any(|id| id.len() != 32 || !id.bytes().all(|c| c.is_ascii_hexdigit())) {
+        return Err("无效的本轮标识".into());
     }
+    let root = drill_root()?;
+    let dir = root.join(run);
+    let index = dir.join("index");
+    if std::env::var_os("PICKPICK_PROTECT_INDEX").as_deref() != Some(index.as_os_str()) {
+        return Err("缺少本轮独立索引".into());
+    }
+    assert_inside(&dir, &root)?;
+    assert_inside(&index, &dir)?;
+    if restoreProof(&dir, &index, token)? != proof {
+        return Err("目录身份或回收记录已变化".into());
+    }
+    let report = restore_one(token, "pair.JPG", StopAfter::RunToEnd);
+    println!("{}", report.note);
+    if report.stage == "restored" { Ok(()) } else { Err(report.note) }
 }
 
 fn run_main() -> Result<(), String> {
@@ -53,11 +78,17 @@ fn run_main() -> Result<(), String> {
     }
     let root = drill_root()?;
     let stamp = SystemTime::now().duration_since(UNIX_EPOCH).map_err(|error| error.to_string())?.as_millis();
-    let run_dir = root.join(format!("run-{}-{stamp}", std::process::id()));
+    let nonce = new_token()?;
+    let run_dir = root.join(&nonce);
     fs::create_dir(&run_dir).map_err(|error| format!("无法创建副本目录：{error}"))?;
     assert_inside(&run_dir, &root)?;
     let index = run_dir.join("index");
     fs::create_dir(&index).map_err(|error| format!("无法创建索引目录：{error}"))?;
+    assert_inside(&index, &run_dir)?;
+    // Keep both directory identities stable until the child has exited.
+    let _locks = [&run_dir, &index].map(|path| fs::OpenOptions::new().read(true)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS).share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+        .open(path)).into_iter().collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?;
     std::env::set_var("PICKPICK_PROTECT_INDEX", &index);
     println!("只操作 {}", run_dir.display());
     println!("索引 {}", index.display());
@@ -107,7 +138,7 @@ fn run_main() -> Result<(), String> {
     println!("对账 {} 行", pending.len());
 
     let child = Command::new(std::env::current_exe().map_err(|error| error.to_string())?)
-        .arg("--restore-only")
+        .arg("--restore-only").arg(&nonce).arg(&pair.token).arg(restoreProof(&run_dir, &index, &pair.token)?)
         .env("PICKPICK_PROTECT_INDEX", &index)
         .output()
         .map_err(|error| format!("无法启动重启放回：{error}"))?;
@@ -407,7 +438,7 @@ fn try_reparse(root: &Path, stamp: u128) -> Result<(), String> {
     assert_inside(&dir, root)?;
     let target = dir.join("real.JPG");
     let link = dir.join("link.JPG");
-    fs::write(&target, b"pickpick-drill-reparse-v1\n").map_err(|error| format!("无法写入重解析目标：{error}"))?;
+    write_copy(&dir, "real.JPG", b"pickpick-drill-reparse-v1\n")?;
     if let Err(error) = std::os::windows::fs::symlink_file(&target, &link) {
         println!("重解析点未构造，该项未实测：{error}");
         return Ok(());
@@ -443,29 +474,31 @@ fn try_reparse(root: &Path, stamp: u128) -> Result<(), String> {
 }
 
 fn drill_root() -> Result<PathBuf, String> {
-    let root = PathBuf::from(DRILL_ROOT);
-    fs::create_dir_all(&root).map_err(|error| format!("无法创建 trash-drill：{error}"))?;
-    let canon = fs::canonicalize(&root).map_err(|error| format!("无法解析 trash-drill：{error}"))?;
-    let text = canon.display().to_string().replace('/', "\\").to_ascii_lowercase();
-    if !text.contains("\\third_party\\trash-drill") {
-        return Err(format!("trash-drill 解析到了目录外：{}", canon.display()));
+    let repo = fs::canonicalize(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../.."))
+        .map_err(|e| e.to_string())?;
+    let temp = repo.join(".tmp");
+    let root = temp.join("trashDrill");
+    for path in [&temp, &root] {
+        if let Err(error) = fs::create_dir(path) {
+            if error.kind() != std::io::ErrorKind::AlreadyExists { return Err(error.to_string()); }
+        }
+        assert_inside(path, path.parent().unwrap())?;
     }
-    Ok(canon)
+    Ok(root)
 }
 
 fn assert_inside(path: &Path, root: &Path) -> Result<(), String> {
-    let check = if path.exists() { path.to_path_buf() } else { path.parent().unwrap_or(path).to_path_buf() };
-    let canon = fs::canonicalize(&check).map_err(|error| format!("无法解析 {}：{error}", check.display()))?;
-    let root = fs::canonicalize(root).map_err(|error| error.to_string())?;
-    if !canon.starts_with(&root) {
-        return Err(format!("拒绝操作 trash-drill 之外的路径：{}", canon.display()));
+    let canon = fs::canonicalize(path).map_err(|e| e.to_string())?;
+    let metadata = fs::symlink_metadata(path).map_err(|e| e.to_string())?;
+    if canon != path || canon.parent() != Some(root) || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return Err(format!("拒绝操作验收边界之外的路径：{}", canon.display()));
     }
     Ok(())
 }
 
 fn write_copy(dir: &Path, name: &str, bytes: &[u8]) -> Result<(), String> {
     let path = dir.join(name);
-    fs::write(&path, bytes).map_err(|error| format!("无法写入 {}：{error}", path.display()))
+    fs::File::create_new(&path).and_then(|mut file| file.write_all(bytes)).map_err(|error| format!("无法写入 {}：{error}", path.display()))
 }
 
 fn expect_bytes(path: &Path, bytes: &[u8]) -> Result<(), String> {

@@ -5,12 +5,7 @@
 # native/CMakeLists.txt 在 pickpickBridge 之后 include 本文件。
 # 单独构建检查时，外层先 project(... LANGUAGES CXX CUDA) 再 include 本文件。
 
-set(PICKPICK_LIBRAW_ROOT "C:/Users/wilbur/Documents/third_party/libraw" CACHE PATH "MSVC /MD 的 LibRaw 安装目录")
-set(PICKPICK_CUDA_ROOT "C:/Program Files/NVIDIA GPU Computing Toolkit/CUDA/v13.5" CACHE PATH "CUDA Toolkit 根目录")
-
-if(NOT CMAKE_CUDA_COMPILER)
-    set(CMAKE_CUDA_COMPILER "${PICKPICK_CUDA_ROOT}/bin/nvcc.exe" CACHE FILEPATH "nvcc" FORCE)
-endif()
+set(PICKPICK_LIBRAW_ROOT "" CACHE PATH "MSVC /MD 的 LibRaw 安装目录")
 if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES OR CMAKE_CUDA_ARCHITECTURES STREQUAL "")
     # CUDA 13.5 的 nvcc 不接受 compute_61，所以只编 sm_75/86/89，并保留 compute_75 PTX。
     set(CMAKE_CUDA_ARCHITECTURES "75-real;86-real;89-real;75-virtual" CACHE STRING "RAW 显影架构" FORCE)
@@ -24,9 +19,6 @@ set(CMAKE_CUDA_STANDARD 20)
 set(CMAKE_CUDA_STANDARD_REQUIRED ON)
 if(NOT DEFINED CMAKE_CUDA_RUNTIME_LIBRARY)
     set(CMAKE_CUDA_RUNTIME_LIBRARY Shared)
-endif()
-if(MSVC AND NOT DEFINED CMAKE_MSVC_RUNTIME_LIBRARY)
-    set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>DLL")
 endif()
 
 set(PICKPICK_LIBRAW_LIB "${PICKPICK_LIBRAW_ROOT}/lib/libraw_static.lib")
@@ -62,7 +54,7 @@ if(NOT TARGET rawDevelopCheck)
     target_compile_definitions(rawDevelopCheck PRIVATE PICKPICK_RAW_DEVELOP_CHECK LIBRAW_NODLL)
     target_include_directories(rawDevelopCheck PRIVATE
         "${CMAKE_CURRENT_LIST_DIR}/bridge"
-        "${CMAKE_CURRENT_LIST_DIR}/../similarityCore/include"
+        "${PICKPICK_CORE_ROOT}/include"
         "${PICKPICK_LIBRAW_ROOT}/include"
     )
     target_link_libraries(rawDevelopCheck PRIVATE "${PICKPICK_LIBRAW_LIB}" ws2_32 CUDA::cudart delayimp.lib)

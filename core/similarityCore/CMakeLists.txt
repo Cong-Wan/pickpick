@@ -12,12 +12,11 @@ if(NOT CMAKE_BUILD_TYPE)
     set(CMAKE_BUILD_TYPE Release)
 endif()
 
-# 优先使用仓库内的 OpenCV 静态库，其次使用系统安装
-set(PICKPICK_OPENCV_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../3rdPart/opencv" CACHE PATH "仓库内 OpenCV 的安装目录")
-if(EXISTS "${PICKPICK_OPENCV_DIR}/lib/cmake/opencv4/OpenCVConfig.cmake")
-    list(APPEND CMAKE_PREFIX_PATH "${PICKPICK_OPENCV_DIR}")
+if(NOT EXISTS "${OpenCV_DIR}/OpenCVConfig.cmake")
+    message(FATAL_ERROR "Set OpenCV_DIR to the platform directory containing OpenCVConfig.cmake")
 endif()
-find_package(OpenCV REQUIRED COMPONENTS core imgproc imgcodecs features2d calib3d)
+find_package(OpenCV CONFIG REQUIRED COMPONENTS core imgproc imgcodecs features2d calib3d NO_DEFAULT_PATH)
+message(STATUS "similarityCore OpenCV ${OpenCV_VERSION}: ${OpenCV_DIR}")
 
 add_library(similarityCore STATIC
     src/analysisConfig.cpp

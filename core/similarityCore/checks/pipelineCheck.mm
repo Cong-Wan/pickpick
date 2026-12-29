@@ -160,7 +160,11 @@ bool groupsAreConsistent(const std::vector<dayResult>& days, std::string& proble
 
 int main(int argc, const char* argv[]) {
     @autoreleasepool {
-        const std::string folder = argc > 1 ? argv[1] : "/Users/wilbur/project/lumix261220";
+        if (argc < 2 || argc > 3 || !argv[1][0]) {
+            std::fprintf(stderr, "Usage: pipelineCheck <sample-directory> [count]\n");
+            return 2;
+        }
+        const std::string folder = argv[1];
         const std::size_t photoCount = argc > 2 ? std::stoul(argv[2]) : 12;
 
         scanResult scanned = scanFolder(folder, scanOptions{});

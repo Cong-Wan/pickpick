@@ -46,18 +46,16 @@ add_library(pickpickCudaNeighbor STATIC
 )
 target_include_directories(pickpickCudaNeighbor PUBLIC
     "${PICKPICK_CUDA_LIST_DIR}/bridge"
-    "${PICKPICK_CUDA_LIST_DIR}/../similarityCore/include"
+    "${PICKPICK_CORE_ROOT}/include"
 )
 set_target_properties(pickpickCudaNeighbor PROPERTIES
     CUDA_RUNTIME_LIBRARY Shared
     CUDA_ARCHITECTURES "${PICKPICK_CUDA_ARCHITECTURES}"
     CUDA_RESOLVE_DEVICE_SYMBOLS ON
-    MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>DLL"
+    MSVC_RUNTIME_LIBRARY "MultiThreadedDLL"
 )
 target_compile_options(pickpickCudaNeighbor PRIVATE
     $<$<COMPILE_LANGUAGE:CUDA>:--fmad=false;-Xcompiler=/utf-8;-Xcompiler=/W4>
-    $<$<AND:$<COMPILE_LANGUAGE:CUDA>,$<CONFIG:Debug>>:-Xcompiler=/MDd>
-    $<$<AND:$<COMPILE_LANGUAGE:CUDA>,$<NOT:$<CONFIG:Debug>>>:-Xcompiler=/MD>
 )
 target_link_libraries(pickpickCudaNeighbor PUBLIC CUDA::cudart)
 if(MSVC)

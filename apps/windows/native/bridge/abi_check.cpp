@@ -21,6 +21,7 @@
 #include <iostream>
 #include <limits>
 #include <mutex>
+#include <random>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -37,11 +38,21 @@ void fail(const std::string& message) {
     gFailures += 1;
 }
 
+std::string utf8Path(const std::filesystem::path& path) {
+    const auto bytes = path.u8string();
+    return std::string(bytes.begin(), bytes.end());
+}
+
 void writeBytes(const std::filesystem::path& path, const std::vector<std::uint8_t>& bytes) {
-    std::ofstream output(path, std::ios::binary);
-    output.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
-    if (!output) {
-        throw std::runtime_error("无法写入 " + path.string());
+    const HANDLE output = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (output == INVALID_HANDLE_VALUE) {
+        throw std::runtime_error("Cannot create fixture " + utf8Path(path));
+    }
+    DWORD written = 0;
+    const bool ok = WriteFile(output, bytes.data(), static_cast<DWORD>(bytes.size()), &written, nullptr);
+    CloseHandle(output);
+    if (!ok || written != bytes.size()) {
+        throw std::runtime_error("Cannot write fixture " + utf8Path(path));
     }
 }
 
@@ -309,7 +320,7 @@ void checkCr2(const std::filesystem::path& path) {
     asset.id = "cr2";
     asset.libraryId = "abi-check";
     pickpick::similarity::sourceFile file;
-    file.path = path.string();
+    file.path = utf8Path(path);
     file.raw = true;
     asset.files.push_back(file);
     pickpick::win::winImageSource source;
@@ -347,7 +358,7 @@ void checkPreview(const std::filesystem::path& path) {
     asset.id = "raw";
     asset.libraryId = "abi-check";
     pickpick::similarity::sourceFile file;
-    file.path = path.string();
+    file.path = utf8Path(path);
     file.raw = true;
     asset.files.push_back(file);
     pickpick::win::winImageSource source;
@@ -597,13 +608,32 @@ int main() {
     }
 
     SetEnvironmentVariableA("PICKPICK_CANDIDATE", "nope");
-    const std::filesystem::path root = "C:/Users/wilbur/Documents/third_party/abi-check-work";
-    std::filesystem::create_directories(root);
+    namespace fs = std::filesystem;
+    const fs::path repo = fs::canonical(PICKPICK_REPO_ROOT);
+    const auto base = repo / ".tmp";
+    fs::create_directory(base);
+    if (fs::canonical(base) != base || (GetFileAttributesW(base.c_str()) & FILE_ATTRIBUTE_REPARSE_POINT)) {
+        fail("Invalid ABI check directory");
+        return 1;
+    }
+    std::random_device random;
+    const auto root = base / ("abiCheck-" + std::to_string(random()) + "-" + std::to_string(random()));
+    if (!fs::create_directory(root) || fs::canonical(root) != root) {
+        fail("Expected a fresh ABI check directory");
+        return 1;
+    }
+    const HANDLE lock = CreateFileW(root.c_str(), FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE,
+        nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    if (lock == INVALID_HANDLE_VALUE || (GetFileAttributesW(root.c_str()) & FILE_ATTRIBUTE_REPARSE_POINT)) {
+        fail("Cannot lock ABI check directory");
+        return 1;
+    }
+    std::cout << utf8Path(root) << '\n';
     const std::vector<std::uint8_t> tiny = pickpick::win::encodeRgbJpeg(pattern(8, 8, 1).data(), 8, 8, 80);
     writeBytes(root / "tiny.jpg", tiny);
     checkPhoto invalidPhoto;
     invalidPhoto.id = "tiny";
-    invalidPhoto.files.push_back({(root / "tiny.jpg").string(), false});
+    invalidPhoto.files.push_back({utf8Path(root / "tiny.jpg"), false});
     pickpick_analyze_result rejected{};
     std::string ignored;
     if (runAbi({invalidPhoto}, rejected, ignored) != 2) {
@@ -615,18 +645,18 @@ int main() {
     writeBytes(root / "large.jpg", pickpick::win::encodeRgbJpeg(large.data(), 1600, 1200, 90));
     checkPhoto good;
     good.id = "large";
-    good.files.push_back({(root / "large.jpg").string(), false});
+    good.files.push_back({utf8Path(root / "large.jpg"), false});
     expectSame({good}, "合格 JPG");
 
     checkPhoto shortPhoto;
     shortPhoto.id = "tiny";
-    shortPhoto.files.push_back({(root / "tiny.jpg").string(), false});
+    shortPhoto.files.push_back({utf8Path(root / "tiny.jpg"), false});
     expectSame({shortPhoto}, "短边 JPG");
 
     writeBytes(root / "broken.jpg", {1, 2, 3, 4, 5});
     checkPhoto broken;
     broken.id = "broken";
-    broken.files.push_back({(root / "broken.jpg").string(), false});
+    broken.files.push_back({utf8Path(root / "broken.jpg"), false});
     expectSame({broken}, "坏 JPEG");
 
     checkPreview(root / "sample.rw2");
@@ -642,6 +672,7 @@ int main() {
         fail("取消后应返回 1，实际 " + std::to_string(cancelCode));
     }
 
+    CloseHandle(lock);
     if (gFailures == 0) {
         std::cout << "全部通过\n";
         return 0;
