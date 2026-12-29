@@ -253,6 +253,7 @@ fn drive(shared: Arc<Shared>, events: Receiver<Event>) {
     let mut serial = 0;
     let mut dirty = true;
     let mut last_analysis = std::time::Instant::now();
+    let mut visible_thumbnails = Vec::new();
     while !shared.stopped.load(Ordering::Acquire) {
         if let Some(next) = shared.viewport.lock().expect("viewport").take() {
             size = next;
@@ -272,12 +273,29 @@ fn drive(shared: Arc<Shared>, events: Receiver<Event>) {
             dirty = true;
         }
         if dirty && serial >= shared.latest_drop.load(Ordering::Acquire) {
+            let mut keys = Vec::new();
+            if shell.dialog.is_none() && !shell.busy && matches!(shell.route, AppRoute::Groups | AppRoute::Preview) {
+                for thumb in present(&shell, size.0, size.1).thumbnails {
+                    if !keys.contains(&thumb.key) { keys.push(thumb.key); }
+                    if keys.len() >= crate::session::thumbnail::MAX_VISIBLE_THUMBNAILS { break; }
+                }
+            }
+            if keys != visible_thumbnails {
+                shell.reconcile_thumbnails(&keys);
+                visible_thumbnails = keys;
+            }
             publish(&shared, &shell, size, serial, false);
             dirty = false;
         }
         let event = match events.try_recv() {
             Ok(event) => Some(event),
             Err(TryRecvError::Empty) => {
+                if let Some(key) = visible_thumbnails.iter().find(|key| shell.thumbnail(key).is_none()) {
+                    // There is only one in-flight thumbnail, between foreground commands.
+                    shell.load_thumbnail(key);
+                    dirty = true;
+                    continue;
+                }
                 if shell.route == AppRoute::Analysis {
                     std::thread::park_timeout(Duration::from_millis(30).saturating_sub(last_analysis.elapsed()));
                 } else {

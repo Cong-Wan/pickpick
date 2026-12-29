@@ -34,16 +34,21 @@ pub fn decode_jpeg_bytes(bytes: &[u8]) -> Result<JpegImage, String> {
             "libjpeg 未链入，不能解码 JPG。显示路径不改用 WIC，也不改显 RAW。".to_string(),
         );
     }
-    decode_linked(bytes)
+    decode_jpeg_scaled(bytes, 0)
+}
+
+pub fn decode_jpeg_scaled(bytes: &[u8], max_long_edge: i32) -> Result<JpegImage, String> {
+    if !jpeg_linked() { return Err("libjpeg 未链入，不能解码 JPG。".to_string()); }
+    decode_linked(bytes, max_long_edge)
 }
 
 #[cfg(pickpick_jpeg)]
-fn decode_linked(bytes: &[u8]) -> Result<JpegImage, String> {
+fn decode_linked(bytes: &[u8], max_long_edge: i32) -> Result<JpegImage, String> {
     unsafe {
         let mut rgb = std::ptr::null_mut();
         let mut width = 0;
         let mut height = 0;
-        let code = pickpick_jpeg_decode(bytes.as_ptr(), bytes.len(), &mut rgb, &mut width, &mut height);
+        let code = pickpick_jpeg_decode_scaled(bytes.as_ptr(), bytes.len(), max_long_edge, &mut rgb, &mut width, &mut height);
         if code == 2 { return Err("JPEG 解码超过 1280 MiB 在途额度".to_string()); }
         if code != 0 || rgb.is_null() || width <= 0 || height <= 0 {
             return Err("无法解码 JPEG".to_string());
@@ -63,15 +68,16 @@ fn decode_linked(bytes: &[u8]) -> Result<JpegImage, String> {
 }
 
 #[cfg(not(pickpick_jpeg))]
-fn decode_linked(_bytes: &[u8]) -> Result<JpegImage, String> {
+fn decode_linked(_bytes: &[u8], _max_long_edge: i32) -> Result<JpegImage, String> {
     Err("libjpeg 未链入，不能解码 JPG。显示路径不改用 WIC，也不改显 RAW。".to_string())
 }
 
 #[cfg(pickpick_jpeg)]
 extern "C" {
-    fn pickpick_jpeg_decode(
+    fn pickpick_jpeg_decode_scaled(
         data: *const u8,
         size: usize,
+        max_long_edge: i32,
         out_rgb: *mut *mut u8,
         out_width: *mut i32,
         out_height: *mut i32,

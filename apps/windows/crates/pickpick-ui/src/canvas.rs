@@ -9,7 +9,7 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use pickpick_core::{compute_histogram, FileKind, PhotoAsset, SourceFile, RgbHistogram, SampleFrame, HISTOGRAM_BOX_HEIGHT, HISTOGRAM_BOX_WIDTH};
-use pickpick_ffi::{decode_jpeg_bytes, decode_still_bytes, develop_raw_display, JpegImage};
+use pickpick_ffi::{decode_jpeg_bytes, decode_jpeg_scaled, decode_still_bytes, decode_still_scaled, develop_raw_display, JpegImage};
 use pickpick_rules::{histogram_anchor, BudgetLimits};
 
 use crate::copy::{JPG_MISSING, RAW_DEVELOP_FAILED};
@@ -209,7 +209,14 @@ pub fn check_decode_budget(file: &SourceFile) -> Result<(), String> {
 }
 
 /// 只打开请求的那一侧。JPG 失败不会读取 RAW。
-pub fn load_requested<F>(photo: &PhotoAsset, source: DisplaySource, mut open: F) -> Result<RgbaImage, String>
+pub fn load_requested<F>(photo: &PhotoAsset, source: DisplaySource, open: F) -> Result<RgbaImage, String>
+where
+    F: FnMut(&str) -> Result<Vec<u8>, String>,
+{
+    load_requested_scaled(photo, source, 0, open)
+}
+
+pub fn load_requested_scaled<F>(photo: &PhotoAsset, source: DisplaySource, max_long_edge: i32, mut open: F) -> Result<RgbaImage, String>
 where
     F: FnMut(&str) -> Result<Vec<u8>, String>,
 {
@@ -228,9 +235,10 @@ where
             let file = source_file(photo, source).ok_or_else(|| JPG_MISSING.to_string())?;
             let bytes = open(&file.path)?;
             let image = if file.kind == FileKind::Jpeg {
-                decode_jpeg_bytes(&bytes)?
+                if max_long_edge > 0 { decode_jpeg_scaled(&bytes, max_long_edge)? } else { decode_jpeg_bytes(&bytes)? }
             } else {
-                decode_still_bytes(&bytes).map_err(|message| format!("{message}：{}", file.path))?.0
+                let result = if max_long_edge > 0 { decode_still_scaled(&bytes, max_long_edge) } else { decode_still_bytes(&bytes) };
+                result.map_err(|message| format!("{message}：{}", file.path))?.0
             };
             Ok(rgb_to_rgba(image))
         }
@@ -239,7 +247,8 @@ where
                 return Err(RAW_DEVELOP_FAILED.to_string());
             };
             let _ = &mut open;
-            let image = develop_raw_display(&file.path, RAW_DISPLAY_LONG_EDGE).map_err(|message| {
+            let edge = if max_long_edge > 0 { max_long_edge } else { RAW_DISPLAY_LONG_EDGE };
+            let image = develop_raw_display(&file.path, edge).map_err(|message| {
                 if message.starts_with(RAW_DEVELOP_FAILED) {
                     message
                 } else {

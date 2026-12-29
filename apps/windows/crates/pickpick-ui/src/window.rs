@@ -194,6 +194,11 @@ impl ApplicationHandler for App {
                     self.desktop.send(|shell| shell.cancel_pointer());
                     if self.desktop.frame.as_ref().is_some_and(|frame| frame.modal) {
                         self.desktop.send(move |shell| shell.scroll_trash(lines));
+                    } else if self.desktop.frame.as_ref().is_some_and(|frame| frame.route == pickpick_core::AppRoute::Preview) {
+                        let y = self.cursor.y / self.scale();
+                        if y >= self.desktop.height() - 140.0 && y < self.desktop.height() - 52.0 {
+                            self.desktop.navigate(move |shell| shell.scroll_film(lines));
+                        }
                     } else if self.desktop.frame.as_ref().is_some_and(|frame| frame.route == pickpick_core::AppRoute::Groups) {
                         if let Some(gpu) = &self.gpu {
                             let scale = self.scale();
@@ -737,6 +742,15 @@ fn raster_into(
     for hole in &list.holes {
         fill_rect(pixels, width, height, scale, hole.x, hole.y, hole.width, hole.height, Srgb { red: 0, green: 0, blue: 0, alpha: 0 });
     }
+    for thumb in &list.thumbnails {
+        if let Some(Ok(image)) = &thumb.value {
+            let scale_to_fit = (thumb.width / f64::from(image.width)).min(thumb.height / f64::from(image.height));
+            let w = f64::from(image.width) * scale_to_fit;
+            let h = f64::from(image.height) * scale_to_fit;
+            blit_rgba(pixels, width, height, scale, thumb.x + (thumb.width - w) / 2.0, thumb.y + (thumb.height - h) / 2.0,
+                w, h, image.width, image.height, &image.rgba);
+        }
+    }
     for histogram in &list.histograms {
         let (box_w, box_h) = crate::canvas::histogram_box();
         fill_rect(pixels, width, height, scale, histogram.x, histogram.y, box_w, box_h, Srgb::rgb(0x101820).with_alpha(200));
@@ -772,15 +786,18 @@ fn blit_thumb(pixels: &mut [u8], width: u32, height: u32, scale: f64, thumb: &cr
         return;
     }
     let _ = thumb.failure.as_str();
-    let source_w = thumb.source_width as usize;
-    let source_h = thumb.source_height as usize;
-    if thumb.rgba.len() < source_w * source_h * 4 {
-        return;
-    }
-    let x0 = (thumb.x * scale).floor() as i32;
-    let y0 = (thumb.y * scale).floor() as i32;
-    let x1 = ((thumb.x + thumb.width) * scale).ceil() as i32;
-    let y1 = ((thumb.y + thumb.height) * scale).ceil() as i32;
+    blit_rgba(pixels, width, height, scale, thumb.x, thumb.y, thumb.width, thumb.height, thumb.source_width, thumb.source_height, &thumb.rgba);
+}
+
+fn blit_rgba(pixels: &mut [u8], width: u32, height: u32, scale: f64, x: f64, y: f64, w: f64, h: f64,
+             source_width: u32, source_height: u32, rgba: &[u8]) {
+    if w <= 0.0 || h <= 0.0 || rgba_len(source_width, source_height) != Some(rgba.len()) { return; }
+    let source_w = source_width as usize;
+    let source_h = source_height as usize;
+    let x0 = (x * scale).floor() as i32;
+    let y0 = (y * scale).floor() as i32;
+    let x1 = ((x + w) * scale).ceil() as i32;
+    let y1 = ((y + h) * scale).ceil() as i32;
     for py in y0..y1 {
         if py < 0 || py as u32 >= height {
             continue;
@@ -794,7 +811,7 @@ fn blit_thumb(pixels: &mut [u8], width: u32, height: u32, scale: f64, thumb: &cr
             let u = ((px - x0) as f64 / (x1 - x0).max(1) as f64) * source_w as f64;
             let sx = (u as usize).min(source_w - 1);
             let index = (sy * source_w + sx) * 4;
-            if index + 3 >= thumb.rgba.len() {
+            if index + 3 >= rgba.len() {
                 continue;
             }
             blend(
@@ -803,10 +820,10 @@ fn blit_thumb(pixels: &mut [u8], width: u32, height: u32, scale: f64, thumb: &cr
                 px as u32,
                 py as u32,
                 Srgb {
-                    red: thumb.rgba[index],
-                    green: thumb.rgba[index + 1],
-                    blue: thumb.rgba[index + 2],
-                    alpha: thumb.rgba[index + 3],
+                    red: rgba[index],
+                    green: rgba[index + 1],
+                    blue: rgba[index + 2],
+                    alpha: rgba[index + 3],
                 },
             );
         }

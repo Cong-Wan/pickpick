@@ -29,11 +29,14 @@ use pickpick_rules::{
 };
 
 use crate::canvas::{
-    downsample, load_requested, source_file, CanvasView, DisplayRole, DisplaySource, OriginalRequestKey, RgbaImage, TextureSlot, ZOOM_STEP,
+    downsample, load_requested, load_requested_scaled, source_file, CanvasView, DisplayRole, DisplaySource, OriginalRequestKey, RgbaImage, TextureSlot, ZOOM_STEP,
 };
 use crate::copy::{DROP_EMPTY, DROP_FOLDER, DROP_ONE, DROP_UNREADABLE, RAW_DEVELOP_FAILED, SAMPLE_MARK_ONLY};
 use crate::samples::{self, accepted, preset_snapshot, request_for};
 use crate::theme::{Metrics, INITIAL_WIDTH, INITIAL_HEIGHT};
+#[path = "thumbnail.rs"]
+pub(crate) mod thumbnail;
+use thumbnail::{Thumbnail, ThumbnailCache, ThumbnailKey, THUMBNAIL_LONG_EDGE};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ControlId {
@@ -64,6 +67,8 @@ pub enum ControlId {
     ToggleLike,
     ToggleFavorites,
     MovePhoto(i32),
+    SelectPhoto(String),
+    RetryThumbnail(ThumbnailKey),
     Template(TemplateSide),
     TrashToggle(String),
     TrashClear(String),
@@ -261,6 +266,7 @@ pub struct Shell {
     pub canvas: CanvasView,
     pub source: DisplaySource,
     pub slots: [TextureSlot; 2],
+    thumbnails: ThumbnailCache,
     pub failure: Option<FailureState>,
     pub trash: Option<TrashUi>,
     pub recovery_lines: Vec<String>,
@@ -333,6 +339,7 @@ impl Shell {
             canvas: CanvasView::default(),
             source: DisplaySource::Jpeg,
             slots: [TextureSlot::default(), TextureSlot::default()],
+            thumbnails: ThumbnailCache::default(),
             failure: None,
             trash: None,
             recovery_lines,
@@ -519,6 +526,13 @@ impl Shell {
         if metrics == self.group_metrics { return; }
         self.group_metrics = metrics;
         self.reveal_group_focus();
+    }
+
+    pub fn scroll_film(&mut self, delta: i32) {
+        if self.route == AppRoute::Preview && self.dialog.is_none() {
+            self.cancel_pointer();
+            self.move_photo(delta);
+        }
     }
 
     pub fn scroll_groups(&mut self, dates: bool, delta: i32) {
@@ -901,6 +915,24 @@ impl Shell {
             ControlId::ToggleLike => self.apply_input(InputAction::ToggleLike),
             ControlId::ToggleFavorites => self.toggle_favorites(),
             ControlId::MovePhoto(delta) => self.apply_input(InputAction::MovePhoto { delta }),
+            ControlId::SelectPhoto(id) => {
+                if self.route == AppRoute::Preview {
+                    if let Some(index) = self.shown_preview_ids().iter().position(|photo| photo == &id) {
+                        self.viewer.photo_id = Some(id);
+                        self.viewer.index = Some(index);
+                        self.canvas.fit();
+                        self.sync_slots();
+                    }
+                }
+            }
+            ControlId::RetryThumbnail(key) => {
+                if self.thumbnail_key(&key.photo_id).as_ref() == Some(&key) {
+                    if let Some(Err(reason)) = self.thumbnails.get(&key) {
+                        self.notice = Some(format!("缩略图重试：{reason}"));
+                    }
+                    self.thumbnails.remove(&key);
+                }
+            }
             ControlId::Template(side) => self.apply_input(InputAction::ChooseTemplate(side)),
             ControlId::TrashToggle(photo_id) => self.toggle_trash(&photo_id),
             ControlId::TrashClear(photo_id) => {
@@ -1059,6 +1091,7 @@ impl Shell {
         self.canvas = CanvasView::default();
         self.source = DisplaySource::Jpeg;
         self.slots = [TextureSlot::default(), TextureSlot::default()];
+        self.thumbnails = ThumbnailCache::default();
         self.failure = None;
         self.trash = None;
         self.rotations.clear();
@@ -2026,26 +2059,73 @@ impl Shell {
     }
 
     fn load_verified(&self, photo: &PhotoAsset, source: DisplaySource) -> Result<RgbaImage, String> {
+        self.load_verified_scaled(photo, source, 0)
+    }
+
+    fn load_verified_scaled(&self, photo: &PhotoAsset, source: DisplaySource, max_long_edge: i32) -> Result<RgbaImage, String> {
         let Some(file) = source_file(photo, source) else {
-            return load_requested(photo, source, |_| Err("没有匹配的源文件".to_string()));
+            return load_requested_scaled(photo, source, max_long_edge, |_| Err("没有匹配的源文件".to_string()));
         };
         if photo.sample.is_some() {
-            return load_requested(photo, source, |_| Err("示例没有磁盘原图".to_string()));
+            return load_requested_scaled(photo, source, max_long_edge, |_| Err("示例没有磁盘原图".to_string()));
         }
         // Retain a read handle without write/delete sharing for both JPEG and RAW.
         let locked = fs::OpenOptions::new().read(true).share_mode(1).open(&file.path)
             .map_err(|error| format!("无法读取原图：{}（{error}）", file.relative_name))?;
         self.source_matches(photo, file)?;
-        let image = load_requested(photo, source, |_| {
+        let read = |_: &str| {
             let mut bytes = Vec::new();
             bytes.try_reserve_exact(file.version.byte_size as usize).map_err(|_| "没有足够内存读取原图".to_string())?;
             (&locked).take(file.version.byte_size.saturating_add(1)).read_to_end(&mut bytes)
                 .map_err(|error| format!("无法读取原图：{error}"))?;
             if bytes.len() as u64 != file.version.byte_size { return Err("原图长度已变化".to_string()); }
             Ok(bytes)
-        })?;
+        };
+        let image = if max_long_edge > 0 {
+            load_requested_scaled(photo, source, max_long_edge, read)
+        } else {
+            load_requested(photo, source, read)
+        }?;
         self.source_matches(photo, file)?;
         Ok(image)
+    }
+
+    pub(crate) fn thumbnail_key(&self, photo_id: &str) -> Option<ThumbnailKey> {
+        let photo = self.photo(photo_id)?;
+        let source = effective_source(photo, DisplaySource::Jpeg);
+        Some(ThumbnailKey {
+            library_id: photo.library_id.clone(), revision: self.revision.0, photo_id: photo.id.clone(), source,
+            content_version: source_file(photo, source).map_or(0, |file| file.content_version),
+        })
+    }
+
+    pub(crate) fn thumbnail(&self, key: &ThumbnailKey) -> Option<&Thumbnail> {
+        self.thumbnails.get(key)
+    }
+
+    pub(crate) fn reconcile_thumbnails(&mut self, visible: &[ThumbnailKey]) {
+        self.thumbnails.retain_revision(self.revision.0);
+        for key in visible {
+            if self.thumbnails.get(key).is_none() { continue; }
+            let result = self.photo(&key.photo_id).and_then(|photo| source_file(photo, key.source).map(|file| (photo, file)))
+                .filter(|(photo, _)| photo.sample.is_none())
+                .map(|(photo, file)| self.source_matches(photo, file));
+            if let Some(Err(message)) = result {
+                self.thumbnails.insert(key.clone(), Err(message));
+            } else {
+                self.thumbnails.touch(key);
+            }
+        }
+    }
+
+    pub(crate) fn load_thumbnail(&mut self, key: &ThumbnailKey) {
+        if self.thumbnail_key(&key.photo_id).as_ref() != Some(key) { return; }
+        let result = self.photo(&key.photo_id).ok_or_else(|| "找不到照片".to_string()).and_then(|photo| {
+            let image = self.load_verified_scaled(photo, key.source, THUMBNAIL_LONG_EDGE)?;
+            let (width, height, rgba) = crate::canvas::resize_rgba(&image.rgba, image.width, image.height, THUMBNAIL_LONG_EDGE as u32)?;
+            Ok(std::sync::Arc::new(RgbaImage { width, height, rgba }))
+        });
+        self.thumbnails.insert(key.clone(), result);
     }
 
     fn source_matches(&self, photo: &PhotoAsset, file: &pickpick_core::SourceFile) -> Result<(), String> {

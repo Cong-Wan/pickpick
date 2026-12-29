@@ -173,7 +173,7 @@ static uint8_t* orient_rgb(uint8_t* rgb, int* width, int* height, int orientatio
     return next;
 }
 
-int pickpick_jpeg_decode(const uint8_t* data, size_t size, uint8_t** out_rgb, int* out_width, int* out_height) {
+int pickpick_jpeg_decode_scaled(const uint8_t* data, size_t size, int max_long_edge, uint8_t** out_rgb, int* out_width, int* out_height) {
     struct jpeg_decompress_struct info;
     struct pickpick_jpeg_error error;
     uint8_t* rgb = NULL;
@@ -204,6 +204,14 @@ int pickpick_jpeg_decode(const uint8_t* data, size_t size, uint8_t** out_rgb, in
         return 2;
     }
     info.out_color_space = JCS_RGB;
+    if (max_long_edge > 0) {
+        const uint64_t longest = info.image_width > info.image_height ? info.image_width : info.image_height;
+        info.scale_num = 1;
+        info.scale_denom = 1;
+        while (info.scale_denom < 8 && longest >= (uint64_t)max_long_edge * info.scale_denom * 2) {
+            info.scale_denom *= 2;
+        }
+    }
     jpeg_start_decompress(&info);
     width = (int)info.output_width;
     height = (int)info.output_height;
@@ -231,6 +239,10 @@ int pickpick_jpeg_decode(const uint8_t* data, size_t size, uint8_t** out_rgb, in
     *out_width = width;
     *out_height = height;
     return 0;
+}
+
+int pickpick_jpeg_decode(const uint8_t* data, size_t size, uint8_t** out_rgb, int* out_width, int* out_height) {
+    return pickpick_jpeg_decode_scaled(data, size, 0, out_rgb, out_width, out_height);
 }
 
 void pickpick_jpeg_free(uint8_t* ptr) {

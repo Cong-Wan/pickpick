@@ -6,14 +6,15 @@
 
 use pickpick_core::{AppRoute, GroupKind, GroupingSource};
 use pickpick_rules::{
-    library_content_width, library_sidebar_width, normal_card_columns, normal_card_height, similar_card_width,
-    similar_collage_height, similar_grid_gap,
+    library_content_width, library_sidebar_width, normal_card_columns, normal_card_height, normal_card_sample_ids, normal_card_cell_widths, similar_card_width,
+    similar_collage_height, similar_grid_gap, similar_three_right_column_width,
 };
 
 use crate::canvas::{histogram_box, histogram_origin, placed_size, DisplaySource};
 use crate::copy::{self, grouping_note};
 use crate::pages::{self, PickPart, Surface};
 use crate::session::{ControlId, GroupViewport, Shell, TrashPhase};
+use crate::session::thumbnail::{Thumbnail, ThumbnailKey};
 use crate::theme::{Metrics, Srgb, ACCENT, BACKGROUND, CANVAS, DELETE, DIVIDER, KEEP, LIKE, SECONDARY, SELECTED, SURFACE, TEXT};
 
 #[derive(Clone, Debug, PartialEq)]
@@ -80,6 +81,17 @@ pub struct HistogramCmd {
     pub blue: [f32; 64],
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct ThumbnailCmd {
+    pub key: ThumbnailKey,
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+    pub selected: bool,
+    pub value: Option<Thumbnail>,
+}
+
 #[derive(Clone, Debug)]
 pub struct DisplayList {
     pub rects: Vec<RectCmd>,
@@ -96,6 +108,7 @@ pub struct DisplayList {
     pub sheet_texts: Vec<TextCmd>,
     pub sheet_hits: Vec<HitCmd>,
     pub review_thumb: Option<ReviewThumbCmd>,
+    pub thumbnails: Vec<ThumbnailCmd>,
     pub modal: bool,
 }
 
@@ -118,7 +131,7 @@ impl DisplayList {
             && self.histograms == other.histograms && self.icons == other.icons && self.texts == other.texts
             && self.overlay_rects == other.overlay_rects && self.overlay_texts == other.overlay_texts
             && self.sheet_rects == other.sheet_rects && self.sheet_texts == other.sheet_texts
-            && self.review_thumb == other.review_thumb
+            && self.review_thumb == other.review_thumb && self.thumbnails == other.thumbnails
     }
 
     pub fn active_hits(&self) -> &[HitCmd] {
@@ -160,6 +173,7 @@ pub fn present(shell: &Shell, width: f64, height: f64) -> DisplayList {
             sheet_texts: Vec::new(),
             sheet_hits: Vec::new(),
             review_thumb: None,
+            thumbnails: Vec::new(),
             modal: false,
         },
         overlay: false,
@@ -340,6 +354,22 @@ impl Pen<'_> {
         });
     }
 
+    fn thumbnail(&mut self, photo_id: &str, x: f64, y: f64, width: f64, height: f64, selected: bool) {
+        let Some(key) = self.shell.thumbnail_key(photo_id) else { return; };
+        let value = self.shell.thumbnail(&key).cloned();
+        self.fill(x, y, width, height, if selected { ACCENT } else { CANVAS });
+        self.list.thumbnails.push(ThumbnailCmd { key: key.clone(), x: x + 2.0, y: y + 2.0, width: width - 4.0, height: height - 4.0, selected, value: value.clone() });
+        match value {
+            None => self.bounded_text(x + 4.0, y + 4.0, "载入…", 10.0, SECONDARY, Some(width - 8.0)),
+            Some(Err(reason)) => {
+                self.bounded_text(x + 4.0, y + 4.0, reason, 10.0, DELETE, Some(width - 8.0));
+                self.bounded_text(x + 4.0, y + height - 15.0, "重试", 10.0, TEXT, Some(width - 8.0));
+                self.push_hit(HitCmd { x, y: y + height - 18.0, width, height: 18.0, id: ControlId::RetryThumbnail(key) });
+            }
+            Some(Ok(_)) => {}
+        }
+    }
+
     fn home(&mut self) {
         let width = self.metrics.width;
         self.fill(0.0, 0.0, width, self.metrics.header_height(), SURFACE);
@@ -443,6 +473,18 @@ impl Pen<'_> {
         if ids.is_empty() && self.shell.viewer.favorites_only {
             self.button(label_x, canvas.1 + 48.0, 140.0, copy::SHOW_ALL, ControlId::ShowAllPhotos, false);
         }
+        if !ids.is_empty() {
+            let cell = 76.0;
+            let count = ((canvas.2 / cell).floor() as usize).max(1).min(ids.len());
+            let index = self.shell.viewer.index.unwrap_or(0).min(ids.len() - 1);
+            let first = index.saturating_sub(count / 2).min(ids.len() - count);
+            for (offset, id) in ids.iter().skip(first).take(count).enumerate() {
+                let x = canvas.0 + offset as f64 * cell;
+                let y = self.metrics.height - 140.0;
+                self.push_hit(HitCmd { x, y, width: cell - 4.0, height: 72.0, id: ControlId::SelectPhoto(id.clone()) });
+                self.thumbnail(id, x, y, cell - 4.0, 72.0, self.shell.viewer.photo_id.as_ref() == Some(id));
+            }
+        }
         let y = self.metrics.height - 52.0;
         if self.shell.viewer.photo_id.is_some() {
             self.button(24.0, y, 88.0, "上一张", ControlId::MovePhoto(-1), false);
@@ -487,7 +529,10 @@ impl Pen<'_> {
                     height: 44.0,
                     id: ControlId::SelectDay(day.day_key.clone()),
                 });
-                self.text(16.0, y + 12.0, copy::day_heading(&day.day_key), 14.0, TEXT);
+                if let Some(id) = day.ordered_ids.first() {
+                    self.thumbnail(id, 12.0, y + 4.0, 36.0, 36.0, selected);
+                }
+                self.bounded_text(56.0, y + 12.0, copy::day_heading(&day.day_key), 14.0, TEXT, Some(sidebar - 68.0));
                 y += 48.0;
             }
             let content_x = sidebar + 24.0;
@@ -557,6 +602,33 @@ impl Pen<'_> {
                     let residual = group.member_ids.iter().filter(|id| self.shell.is_residual(id)).count();
                     if residual > 0 {
                         self.text(x + 8.0, y + 56.0, format!("{residual} 张配对残留 · 须复核原图"), 13.0, DELETE);
+                    }
+                    let image_y = y + if residual > 0 { 80.0 } else { 54.0 };
+                    let image_h = y + 24.0 + height - image_y - 8.0;
+                    let image_w = width - 16.0;
+                    let image_x = x + 8.0;
+                    if group.kind == GroupKind::Normal {
+                        let columns = normal_card_columns(image_w, group.member_ids.len());
+                        let ids = normal_card_sample_ids(&group.member_ids, columns);
+                        let mut cell_x = image_x;
+                        for (id, cell_w) in ids.iter().zip(normal_card_cell_widths(image_w, columns, 1.0)) {
+                            self.thumbnail(id, cell_x, image_y, cell_w, image_h, false);
+                            cell_x += cell_w + 2.0;
+                        }
+                    } else if group.member_ids.len() >= 3 {
+                        let right_w = similar_three_right_column_width(image_w);
+                        let left_w = image_w - right_w - 2.0;
+                        self.thumbnail(&group.member_ids[0], image_x, image_y, left_w, image_h, false);
+                        for (index, id) in group.member_ids.iter().skip(1).take(2).enumerate() {
+                            let cell_h = (image_h - 2.0) / 2.0;
+                            self.thumbnail(id, image_x + left_w + 2.0, image_y + index as f64 * (cell_h + 2.0), right_w, cell_h, false);
+                        }
+                    } else {
+                        let count = group.member_ids.len().max(1);
+                        let cell_w = (image_w - 2.0 * (count - 1) as f64) / count as f64;
+                        for (index, id) in group.member_ids.iter().enumerate() {
+                            self.thumbnail(id, image_x + index as f64 * (cell_w + 2.0), image_y, cell_w, image_h, false);
+                        }
                     }
                 }
 
@@ -904,7 +976,7 @@ impl Pen<'_> {
 
     fn canvas_rect(&self, panes: usize) -> (f64, f64, f64, f64) {
         let top = self.metrics.header_height() + if panes == 1 && self.shell.route == AppRoute::Preview { 8.0 } else { 56.0 };
-        let bottom = if self.shell.route == AppRoute::Preview { 64.0 } else { 88.0 }
+        let bottom = if self.shell.route == AppRoute::Preview { 154.0 } else { 88.0 }
             + if panes == 2 && self.tool_row(590.0, 0.0).1 < 0.0 { 44.0 } else { 0.0 };
         (24.0, top, self.metrics.width - 48.0, (self.metrics.height - top - bottom).max(80.0))
     }

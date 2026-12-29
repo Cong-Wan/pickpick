@@ -56,7 +56,7 @@ void composite(std::uint8_t* rgb, const std::uint8_t* bgra, int width, int heigh
 
 }  // namespace
 
-extern "C" int pickpick_wic_decode(const std::uint8_t* data, std::size_t size, std::uint8_t** outRgb, int* outWidth, int* outHeight,
+extern "C" int pickpick_wic_decode_scaled(const std::uint8_t* data, std::size_t size, int maxLongEdge, std::uint8_t** outRgb, int* outWidth, int* outHeight,
                                    int* outAlpha) {
     if (outRgb == nullptr || outWidth == nullptr || outHeight == nullptr) {
         return 1;
@@ -118,6 +118,20 @@ extern "C" int pickpick_wic_decode(const std::uint8_t* data, std::size_t size, s
     if (FAILED(result)) {
         return 1;
     }
+    ComPtr<IWICBitmapScaler> scaler;
+    IWICBitmapSource* source = converter.get();
+    const UINT longest = width > height ? width : height;
+    if (maxLongEdge > 0 && longest > static_cast<UINT>(maxLongEdge)) {
+        width = static_cast<UINT>((static_cast<std::uint64_t>(width) * maxLongEdge + longest / 2) / longest);
+        height = static_cast<UINT>((static_cast<std::uint64_t>(height) * maxLongEdge + longest / 2) / longest);
+        if (width == 0) width = 1;
+        if (height == 0) height = 1;
+        result = factory.get()->CreateBitmapScaler(scaler.out());
+        if (FAILED(result)) return 1;
+        result = scaler.get()->Initialize(source, width, height, WICBitmapInterpolationModeFant);
+        if (FAILED(result)) return 1;
+        source = scaler.get();
+    }
     const std::size_t pixels = static_cast<std::size_t>(width) * static_cast<std::size_t>(height);
     std::uint8_t* bgra = nullptr;
     try {
@@ -125,7 +139,7 @@ extern "C" int pickpick_wic_decode(const std::uint8_t* data, std::size_t size, s
     } catch (const std::bad_alloc&) {
         return 1;
     }
-    result = converter.get()->CopyPixels(nullptr, width * 4, static_cast<UINT>(pixels * 4), bgra);
+    result = source->CopyPixels(nullptr, width * 4, static_cast<UINT>(pixels * 4), bgra);
     if (FAILED(result)) {
         delete[] bgra;
         return 1;
@@ -144,6 +158,11 @@ extern "C" int pickpick_wic_decode(const std::uint8_t* data, std::size_t size, s
         *outAlpha = hasAlpha(sourceFormat) ? 1 : 0;
     }
     return 0;
+}
+
+extern "C" int pickpick_wic_decode(const std::uint8_t* data, std::size_t size, std::uint8_t** outRgb, int* outWidth, int* outHeight,
+                                   int* outAlpha) {
+    return pickpick_wic_decode_scaled(data, size, 0, outRgb, outWidth, outHeight, outAlpha);
 }
 
 extern "C" void pickpick_wic_free(std::uint8_t* rgb) { std::free(rgb); }

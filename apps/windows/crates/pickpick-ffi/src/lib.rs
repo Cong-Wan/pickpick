@@ -11,6 +11,6 @@ mod raw_display;
 mod still;
 
 pub use analyze::{native_analyze_status, start_analysis, AnalysisProgress, AnalyzeStatus, NativeAnalysis, NATIVE_ANALYZE_LINKED};
-pub use jpeg::{decode_jpeg_bytes, decode_jpeg_file, jpeg_linked, JpegImage};
+pub use jpeg::{decode_jpeg_bytes, decode_jpeg_file, decode_jpeg_scaled, jpeg_linked, JpegImage};
 pub use raw_display::{develop_raw_display, RawDisplay};
-pub use still::decode_still_bytes;
+pub use still::{decode_still_bytes, decode_still_scaled};
