@@ -76,6 +76,7 @@ pub enum ControlId {
     TrashScroll(i32),
     TrashOpenProtect,
     TrashRetry,
+    ReconcileLibrary,
     TrashRestore,
     TrashDismiss,
     ShowAllPhotos,
@@ -166,6 +167,12 @@ struct ImportedFolder {
 
 #[derive(Clone, Debug)]
 struct PreDeleteState {
+    operation_id: SessionId,
+    imported: ImportedFolder,
+    residual_ids: BTreeSet<String>,
+    moved: BTreeSet<String>,
+    restored: BTreeSet<String>,
+    note: Option<String>,
     manifest: LibraryManifest,
     snapshot: Option<GroupingSnapshot>,
     reviews: ReviewBook,
@@ -775,6 +782,9 @@ impl Shell {
     }
 
     fn control_reaches(&self, id: &ControlId) -> bool {
+        if self.library_stale.is_some() && self.dialog.is_none() && !matches!(id, ControlId::Reimport | ControlId::OpenFolder | ControlId::ReconcileLibrary | ControlId::Help | ControlId::Sample(_)) {
+            return false;
+        }
         if self.sheet_open() {
             return matches!(id, ControlId::CancelDialog | ControlId::TrashScroll(_));
         }
@@ -800,7 +810,7 @@ impl Shell {
             Some(AppDialog::TrashExecuting { .. }) => false,
             Some(AppDialog::TrashResult { .. }) => matches!(
                 id,
-                ControlId::TrashRestore | ControlId::TrashOpenProtect | ControlId::TrashScroll(_) | ControlId::TrashDismiss
+                ControlId::TrashRestore | ControlId::TrashOpenProtect | ControlId::TrashScroll(_) | ControlId::TrashDismiss | ControlId::ReconcileLibrary
             ),
             Some(AppDialog::Recovery) => matches!(id, ControlId::CancelDialog | ControlId::TrashScroll(_) | ControlId::TrashRetry),
         }
@@ -875,6 +885,9 @@ impl Shell {
             ControlId::TrashScroll(delta) => self.scroll_trash(delta),
             ControlId::TrashOpenProtect => self.open_protect_dir(),
             ControlId::TrashRetry => self.retry_protect(),
+            ControlId::ReconcileLibrary => {
+                if self.can_reconcile() { self.reconcile_disk(); }
+            }
             ControlId::TrashRestore => self.trash_restore(),
             ControlId::TrashDismiss => self.apply_input(InputAction::TrashDismissResult),
             ControlId::ShowAllPhotos => {
@@ -885,6 +898,7 @@ impl Shell {
     }
 
     fn apply_input(&mut self, action: InputAction) {
+        if self.library_stale.is_some() && self.dialog.is_none() && !matches!(action, InputAction::OpenFolder | InputAction::Help) { return; }
         match action {
             InputAction::OpenFolder => self.effect = ShellEffect::PickFolder,
             InputAction::Undo => self.undo(),
@@ -1542,7 +1556,7 @@ impl Shell {
             };
             for id in &group.member_ids {
                 let state = self.reviews.photo(id);
-                if state.disposition != Disposition::Deleted {
+                if state.disposition != Disposition::Deleted && !self.residual_ids.contains(id) {
                     continue;
                 }
                 let photo = self.photo(id);
@@ -1574,7 +1588,7 @@ impl Shell {
                 trash
                     .selected
                     .iter()
-                    .filter(|id| rows.iter().any(|row| row.photo_id == **id && !row.conflict && !row.image_blocked))
+                    .filter(|id| rows.iter().any(|row| row.photo_id == **id && !row.conflict && !row.image_blocked && !row.residual))
                     .cloned()
                     .collect()
             })
@@ -1616,7 +1630,7 @@ impl Shell {
         let Some(row) = trash.rows.iter().find(|row| row.photo_id == photo_id) else {
             return;
         };
-        if row.conflict || row.image_blocked {
+        if row.conflict || row.image_blocked || row.residual {
             return;
         }
         if !trash.selected.insert(photo_id.to_string()) {
@@ -1661,6 +1675,10 @@ impl Shell {
         let Some(manifest) = self.manifest.clone() else {
             return;
         };
+        if !trash.selected.is_disjoint(&self.residual_ids) {
+            self.notice = Some("配对残留须先复核原图，再重新标记".to_string());
+            return;
+        }
         let targets = match credential_targets(&manifest, &imported, &trash.selected, &self.reviews, &self.image_blocked) {
             Ok(targets) => targets,
             Err(message) => {
@@ -1744,6 +1762,10 @@ impl Shell {
             targets: credential.targets.clone(),
         };
         let report = pickpick_platform::run(&request, pickpick_platform::StopAfter::RunToEnd);
+        self.accept_protect_report(imported, manifest_id, operation_id, report);
+    }
+
+    fn accept_protect_report(&mut self, imported: ImportedFolder, manifest_id: SessionId, operation_id: SessionId, report: pickpick_platform::ProtectReport) {
         let mut lines = Vec::new();
         if !report.notice.is_empty() {
             lines.push(report.notice.clone());
@@ -1766,36 +1788,23 @@ impl Shell {
                 });
             }
         }
-        if report.disk_changed {
-            self.slots = [TextureSlot::default(), TextureSlot::default()];
-            if !moved.is_empty() {
-                if let Some(manifest) = self.manifest.clone() {
-                    for photo in &manifest.photos {
-                        let staged = photo
-                            .files
-                            .iter()
-                            .filter(|file| moved.iter().any(|name| name == &file.relative_name))
-                            .count();
-                        if staged > 0 && staged < photo.files.len() {
-                            self.residual_ids.insert(photo.id.clone());
-                        }
-                    }
-                }
-                let manifest = self.manifest.clone();
-                self.pre_delete = manifest.as_ref().map(|manifest| PreDeleteState {
-                    manifest: manifest.clone(),
+        if report.disk_changed || !moved.is_empty() {
+            if let Some(manifest) = self.manifest.clone() {
+                self.pre_delete = Some(PreDeleteState {
+                    operation_id,
+                    imported,
+                    residual_ids: self.residual_ids.clone(),
+                    moved: moved.iter().cloned().collect(),
+                    restored: BTreeSet::new(),
+                    note: self.notice.clone(),
+                    manifest,
                     snapshot: self.snapshot.clone(),
                     reviews: self.reviews.clone(),
                     revision: self.revision,
                 });
-                if let Some(manifest) = manifest {
-                    self.publish_after_delete(&imported, &manifest, &moved);
-                }
-            } else {
-                self.note_uncertain_disk(&imported);
-            }
-            if self.library_stale.is_some() {
-                lines.push("重扫或根目录核对失败，已停止继续使用旧清单".to_string());
+                self.invalidate_disk_view("文件操作已完成，正在重新核对图库".to_string());
+                self.reconcile_disk();
+                if let Some(message) = &self.notice { lines.push(message.clone()); }
             }
         }
         if let Some(trash) = &mut self.trash {
@@ -1806,6 +1815,9 @@ impl Shell {
     }
 
     fn credential_matches(&self, credential: &ConfirmCredential, operation_id: SessionId) -> Result<(), String> {
+        if self.library_stale.is_some() || credential.photo_ids.iter().any(|id| self.residual_ids.contains(id)) {
+            return Err("图库已过期或有未复核残留，旧凭据已失效".to_string());
+        }
         if self.route != AppRoute::Groups {
             return Err("当前不在分组页，旧的执行动作已失效".to_string());
         }
@@ -1864,6 +1876,7 @@ impl Shell {
         let mut lines = Vec::new();
         let mut restored = BTreeSet::new();
         let mut recorded = trash.recorded.clone();
+        let mut needs_reconcile = false;
         for item in &mut recorded {
             if item.restored {
                 lines.push(format!("{} 已归位，未再次移动", item.relative_name));
@@ -1871,13 +1884,17 @@ impl Shell {
             }
             let report = pickpick_platform::restore_one(&trash.operation_token, &item.relative_name, pickpick_platform::StopAfter::RunToEnd);
             lines.push(format!("{}：{}", item.relative_name, report.note));
+            needs_reconcile = true;
             if report.stage == "restored" {
                 item.restored = true;
                 restored.insert(item.relative_name.clone());
             }
         }
-        if !restored.is_empty() {
-            self.publish_after_restore(&restored);
+        if needs_reconcile {
+            if let Some(pre) = &mut self.pre_delete { pre.restored.extend(restored); }
+            self.invalidate_disk_view("放回结果待核对，已暂停当前图库".to_string());
+            self.reconcile_disk();
+            if let Some(message) = &self.notice { lines.push(message.clone()); }
         }
         if let Some(trash) = &mut self.trash {
             trash.restore_lines = lines;
@@ -1939,6 +1956,9 @@ impl Shell {
                 }
                 lines.push(format!("已解码 {} {}×{}，缩略图 {}×{}", file.relative_name, image.width, image.height, thumb.0, thumb.1));
                 self.image_blocked.remove(&photo.id);
+                if self.residual_ids.remove(&photo.id) {
+                    lines.push("配对残留复核成功。如需移入，请重新标记并手动勾选。".to_string());
+                }
                 self.review = Some(OriginalReview {
                     photo_id: photo.id.clone(),
                     failure: String::new(),
@@ -2020,7 +2040,12 @@ impl Shell {
     fn retry_protect(&mut self) {
         let note = pickpick_platform::restore_next_staged();
         self.recovery_lines = pickpick_platform::reconcile_lines();
-        self.notice = Some(note);
+        if self.imported.is_some() && self.manifest.is_some() {
+            self.pre_delete = None;
+            self.invalidate_disk_view(format!("{note} 请重新导入以核对恢复后的文件"));
+        } else {
+            self.notice = Some(note);
+        }
     }
 
     fn delete_block_reason(&self, decision: Decision) -> Option<String> {
@@ -2040,6 +2065,9 @@ impl Shell {
     }
 
     fn image_gate(&self, photo_id: &str) -> Option<String> {
+        if self.residual_ids.contains(photo_id) {
+            return Some("配对仅剩一侧，请先在清单复核原图，再标记待删除".to_string());
+        }
         if self.image_blocked.contains(photo_id) {
             return Some(format!("{} 的图像尚未重新复核，不能标记待删除", self.display_name(photo_id)));
         }
@@ -2088,112 +2116,146 @@ impl Shell {
         self.dialog = Some(AppDialog::TrashResult { manifest_id, operation_id });
     }
 
-    fn publish_after_delete(&mut self, imported: &ImportedFolder, old: &LibraryManifest, moved: &[String]) {
-        let scanned = match scan_directory(&imported.folder, &ScanOptions::with_zone(ImportZone::capture())) {
-            Ok(library) => library,
-            Err(error) => {
-                self.library_stale = Some(format!("重扫失败：{}", error.message));
-                self.confirm = None;
-                self.slots = [TextureSlot::default(), TextureSlot::default()];
-                self.notice = self.library_stale.clone();
-                return;
-            }
-        };
-        let new_revision = self.next_id();
-        let operation_id = self.trash.as_ref().map(|trash| trash.operation_id).unwrap_or(new_revision);
-        let pre = self.pre_delete.clone();
-        let plan = build_trash_publish(&TrashPublishInput {
-            operation_id,
-            library_id: old.library_id.clone(),
-            old_revision: pre.as_ref().map(|item| item.revision).unwrap_or(self.revision),
-            old_root: old.root.clone(),
-            old_manifest: old.clone(),
-            old_photos: old.photos.clone(),
-            old_snapshot: pre.as_ref().and_then(|item| item.snapshot.clone()),
-            old_reviews: pre.as_ref().map(|item| item.reviews.clone()).unwrap_or_default(),
-            scanned: scanned.manifest,
-            moved_relative_names: moved.iter().cloned().collect(),
-            new_revision,
-        });
-        match plan {
-            TrashPublishPlan::Ready(published) => {
-                self.library_stale = None;
-                self.notice = Some(published.note);
-                self.manifest = Some(published.manifest);
-                self.snapshot = Some(published.snapshot);
-                self.reviews = published.reviews;
-                self.revision = new_revision;
-                if let Some(folder) = &mut self.imported {
-                    folder.root = scanned.root;
-                    folder.sources = scanned.sources;
-                }
-                self.keep_selected_day();
-                self.slots = [TextureSlot::default(), TextureSlot::default()];
-                self.sync_slots();
-            }
-            TrashPublishPlan::RootChanged { message } | TrashPublishPlan::Invalid { message, .. } => {
-                self.library_stale = Some(message.clone());
-                self.confirm = None;
-                self.slots = [TextureSlot::default(), TextureSlot::default()];
-                self.notice = Some(message);
+    pub fn is_residual(&self, id: &str) -> bool {
+        self.residual_ids.contains(id)
+    }
+
+    pub fn can_reconcile(&self) -> bool {
+        self.library_stale.is_some() && self.pre_delete.is_some()
+    }
+
+    pub fn stale_notice(&self) -> Option<&str> {
+        self.library_stale.as_deref()
+    }
+
+    fn invalidate_disk_view(&mut self, message: String) {
+        self.cancel_pointer();
+        self.confirm = None;
+        self.stop_analysis();
+        self.request_id = None;
+        self.revision = self.next_id();
+        self.library_stale = Some(message.clone());
+        self.notice = Some(message.clone());
+        self.route = AppRoute::Failure;
+        self.failure = Some(FailureState { message, input_changed: true });
+        self.snapshot = None;
+        self.manifest = None;
+        self.viewer = ViewerState::default();
+        self.selected_group = None;
+        self.review = None;
+        self.full_text = None;
+        self.slots.iter_mut().for_each(TextureSlot::invalidate);
+        self.recovery_lines = pickpick_platform::reconcile_lines();
+        if let Some(trash) = &mut self.trash { trash.selected.clear(); }
+    }
+
+    fn reconcile_disk(&mut self) {
+        let Some(imported) = self.imported.as_ref() else { return; };
+        let scanned = scan_directory(&imported.folder, &ScanOptions::with_zone(ImportZone::capture()))
+            .map_err(|error| format!("重扫失败：{}", error.message));
+        if let Err(message) = scanned.and_then(|library| self.publish_reconciled(library)) {
+            self.invalidate_disk_view(message);
+        }
+        if let Some(trash) = &mut self.trash {
+            if let Some(message) = &self.library_stale {
+                trash.result_lines.push(format!("图库已暂停：{message}。请重试核对或重新导入。"));
+            } else if let Some(note) = &self.notice {
+                trash.result_lines.push(note.clone());
             }
         }
     }
 
-    fn publish_after_restore(&mut self, restored: &BTreeSet<String>) {
-        let Some(imported) = self.imported.clone() else {
-            return;
-        };
-        let Some(pre) = self.pre_delete.clone() else {
-            self.notice = Some("没有删除前的照片属性，未沿用显示名、拍摄时间和原图尺寸".to_string());
-            return;
-        };
-        let scanned = match scan_directory(&imported.folder, &ScanOptions::with_zone(ImportZone::capture())) {
-            Ok(library) => library,
-            Err(error) => {
-                self.notice = Some(error.message);
-                return;
-            }
-        };
-        let new_revision = self.next_id();
-        let operation_id = self.trash.as_ref().map(|trash| trash.operation_id).unwrap_or(new_revision);
-        let plan = build_trash_restore(&TrashRestoreInput {
-            operation_id,
-            library_id: pre.manifest.library_id.clone(),
-            old_revision: pre.revision,
-            old_root: pre.manifest.root.clone(),
-            scanned: scanned.manifest,
-            pre_delete_library: Some(AcceptedLibrary {
-                manifest: pre.manifest.clone(),
-                revision: pre.revision,
-            }),
-            pre_delete_snapshot: pre.snapshot.clone(),
-            pre_delete_reviews: pre.reviews.clone(),
-            pre_delete_photos: pre.manifest.photos.clone(),
-            pre_delete_residual_photo_ids: BTreeSet::new(),
-            pre_delete_note: None,
-            restored_relative_names: restored.clone(),
-            new_revision,
-        });
-        match plan {
-            TrashRestorePlan::Ready(published) => {
-                if !published.note.is_empty() {
-                    self.notice = Some(published.note);
-                }
-                self.manifest = Some(published.manifest);
-                self.snapshot = Some(published.snapshot);
-                self.reviews = published.reviews;
-                self.revision = new_revision;
-                if let Some(folder) = &mut self.imported {
-                    folder.root = scanned.root;
-                    folder.sources = scanned.sources;
-                }
-                self.keep_selected_day();
-                self.slots = [TextureSlot::default(), TextureSlot::default()];
-                self.sync_slots();
-            }
-            TrashRestorePlan::Invalid { message } => self.notice = Some(message),
+    fn publish_reconciled(&mut self, scanned: ScannedLibrary) -> Result<(), String> {
+        let pre = self.pre_delete.as_ref().ok_or_else(|| "缺少操作前的图库快照".to_string())?;
+        if scanned.root.identity() != pre.imported.root.identity() || scanned.manifest.library_id != pre.manifest.library_id {
+            return Err("图库根目录身份已变化，已暂停旧图库".to_string());
         }
+        // A rename updates the change time, but never grants permission to
+        // adopt an unrelated object with the same name or a different root.
+        let removed: BTreeSet<_> = pre.moved.difference(&pre.restored).cloned().collect();
+        let expected: std::collections::BTreeMap<_, _> = pre.imported.sources.iter()
+            .filter(|source| !removed.contains(&source.relative_name))
+            .map(|source| (source.relative_name.as_str(), source)).collect();
+        if expected.len() != scanned.sources.len() { return Err("重扫文件数量与本次操作不符".to_string()); }
+        for file in &scanned.sources {
+            let old = expected.get(file.relative_name.as_str()).ok_or_else(|| format!("出现计划外的文件 {}", file.relative_name))?;
+            if old.identity != file.identity || old.byte_size != file.byte_size || old.modified != file.modified
+                || old.number_of_links != file.number_of_links
+                || (!pre.restored.contains(&file.relative_name) && old.content_version != file.content_version) {
+                return Err(format!("{} 的身份或版本与本次操作不符", file.relative_name));
+            }
+        }
+        verify_library(&scanned).map_err(|error| error.message)?;
+        let revision = self.next_id();
+        let pre = self.pre_delete.as_ref().ok_or_else(|| "缺少操作前的图库快照".to_string())?;
+        let (manifest, snapshot, reviews, mut residual, note) = if removed.is_empty() && !pre.restored.is_empty() {
+            let plan = build_trash_restore(&TrashRestoreInput {
+                operation_id: pre.operation_id,
+                library_id: pre.manifest.library_id.clone(),
+                old_revision: pre.revision,
+                old_root: pre.manifest.root.clone(),
+                scanned: scanned.manifest,
+                pre_delete_library: Some(AcceptedLibrary { manifest: pre.manifest.clone(), revision: pre.revision }),
+                pre_delete_snapshot: pre.snapshot.clone(),
+                pre_delete_reviews: pre.reviews.clone(),
+                pre_delete_photos: pre.manifest.photos.clone(),
+                pre_delete_residual_photo_ids: pre.residual_ids.clone(),
+                pre_delete_note: pre.note.clone(),
+                restored_relative_names: pre.restored.clone(),
+                new_revision: revision,
+            });
+            match plan {
+                TrashRestorePlan::Ready(result) => (result.manifest, result.snapshot, result.reviews, result.residual_photo_ids, result.note),
+                TrashRestorePlan::Invalid { message } => return Err(message),
+            }
+        } else {
+            let plan = build_trash_publish(&TrashPublishInput {
+                operation_id: pre.operation_id,
+                library_id: pre.manifest.library_id.clone(),
+                old_revision: pre.revision,
+                old_root: pre.manifest.root.clone(),
+                old_manifest: pre.manifest.clone(),
+                old_photos: pre.manifest.photos.clone(),
+                old_snapshot: pre.snapshot.clone(),
+                old_reviews: pre.reviews.clone(),
+                scanned: scanned.manifest,
+                moved_relative_names: removed,
+                new_revision: revision,
+            });
+            match plan {
+                TrashPublishPlan::Ready(result) => (result.manifest, result.snapshot, result.reviews, result.residual_photo_ids, result.note),
+                TrashPublishPlan::RootChanged { message } | TrashPublishPlan::Invalid { message, .. } => return Err(message),
+            }
+        };
+        let original_files: std::collections::BTreeMap<_, _> = pre.manifest.photos.iter()
+            .flat_map(|photo| photo.files.iter().map(move |file| (&file.relative_name, photo)))
+            .collect();
+        for photo in &manifest.photos {
+            if photo.files.iter().any(|file| original_files.get(&file.relative_name).is_some_and(|old| {
+                pre.residual_ids.contains(&old.id) || old.files.len() > photo.files.len()
+            })) { residual.insert(photo.id.clone()); }
+        }
+        let mut reviews = reviews;
+        reviews.clear_selected_delete_marks(&residual.iter().cloned().collect::<Vec<_>>());
+        self.residual_ids = residual;
+        self.image_blocked = self.residual_ids.clone();
+        self.manifest = Some(manifest);
+        self.snapshot = Some(snapshot);
+        self.reviews = reviews;
+        self.revision = revision;
+        self.imported = Some(ImportedFolder { folder: pre.imported.folder.clone(), root: scanned.root, sources: scanned.sources });
+        self.library_stale = None;
+        self.failure = None;
+        self.route = AppRoute::Groups;
+        self.notice = Some(if self.residual_ids.is_empty() { note } else {
+            format!("{note} · {} 张配对残留须复核原图", self.residual_ids.len())
+        });
+        self.selected_group = None;
+        self.group_focus = None;
+        self.group_offset = 0;
+        self.keep_selected_day();
+        self.reveal_group_focus();
+        Ok(())
     }
 
     fn keep_selected_day(&mut self) {
@@ -2276,26 +2338,6 @@ impl Shell {
             },
             AppDialog::Recovery => DialogKind::Recovery,
         })
-    }
-
-    fn note_uncertain_disk(&mut self, imported: &ImportedFolder) {
-        match scan_directory(&imported.folder, &ScanOptions::with_zone(ImportZone::capture())) {
-            Ok(library) => {
-                if library.root.volume_serial != imported.root.volume_serial || library.root.file_id != imported.root.file_id {
-                    self.library_stale = Some("根目录身份已变化，请重新导入".to_string());
-                    self.confirm = None;
-                    self.slots = [TextureSlot::default(), TextureSlot::default()];
-                } else if let Some(folder) = &mut self.imported {
-                    folder.root = library.root;
-                    folder.sources = library.sources;
-                }
-            }
-            Err(error) => {
-                self.library_stale = Some(format!("重扫失败：{}", error.message));
-                self.confirm = None;
-                self.slots = [TextureSlot::default(), TextureSlot::default()];
-            }
-        }
     }
 
     pub fn fail_texture(&mut self, index: usize, message: String) {

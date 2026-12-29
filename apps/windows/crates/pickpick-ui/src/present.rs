@@ -387,13 +387,18 @@ impl Pen<'_> {
             self.text(48.0, 84.0, format!("{} · {}", manifest.name, copy::photo_count(manifest.photos.len())), 14.0, SECONDARY);
         }
         if let Some(failure) = &self.shell.failure {
-            self.text(48.0, 140.0, copy::ANALYSIS_FAILED, 20.0, DELETE);
+            let title = if self.shell.stale_notice().is_some() { "图库已暂停，等待磁盘核对" } else { copy::ANALYSIS_FAILED };
+            self.text(48.0, 140.0, title, 20.0, DELETE);
             self.text(48.0, 176.0, failure.message.clone(), 14.0, TEXT);
             self.button(48.0, 240.0, 96.0, copy::BACK, ControlId::Back, false);
             if failure.input_changed {
                 self.button(160.0, 240.0, 120.0, copy::REIMPORT, ControlId::Reimport, false);
             }
-            self.button(300.0, 240.0, 96.0, copy::RETRY, ControlId::RetryAnalysis, true);
+            if self.shell.can_reconcile() {
+                self.button(300.0, 240.0, 128.0, "重新核对磁盘", ControlId::ReconcileLibrary, true);
+            } else if self.shell.stale_notice().is_none() {
+                self.button(300.0, 240.0, 96.0, copy::RETRY, ControlId::RetryAnalysis, true);
+            }
             self.text(48.0, 300.0, "已比较 —", 13.0, SECONDARY);
             return;
         }
@@ -446,6 +451,10 @@ impl Pen<'_> {
         self.text(16.0, self.metrics.header_height() + 16.0, copy::DATES, 14.0, TEXT);
         let mut y = self.metrics.header_height() + 48.0;
         if let Some(snapshot) = &self.shell.snapshot {
+            if snapshot.days.is_empty() {
+                self.text(sidebar + 24.0, self.metrics.header_height() + 24.0, "图库中已没有照片。可在本次结果中放回原件。", 14.0, TEXT);
+                return;
+            }
             let offset = self.shell.date_offset.min(snapshot.days.len().saturating_sub(view.date_rows));
             self.text(16.0, y, format!("{}–{} / {} 天", offset + 1, (offset + view.date_rows).min(snapshot.days.len()), snapshot.days.len()), 12.0, SECONDARY);
             y += 28.0;
@@ -526,6 +535,10 @@ impl Pen<'_> {
                     self.fill(x, y + 24.0, width, height, if self.shell.group_focus == Some(index) { SELECTED } else { SURFACE });
                     self.push_hit(HitCmd { x, y: y + 24.0, width, height, id: ControlId::OpenGroup(group.group_id.clone()) });
                     self.text(x + 8.0, y + 32.0, label, 13.0, TEXT);
+                    let residual = group.member_ids.iter().filter(|id| self.shell.is_residual(id)).count();
+                    if residual > 0 {
+                        self.text(x + 8.0, y + 56.0, format!("{residual} 张配对残留 · 须复核原图"), 13.0, DELETE);
+                    }
                 }
 
             }
@@ -669,8 +682,7 @@ impl Pen<'_> {
                         label.push_str(copy::TRASH_CONFLICT);
                     }
                     if row.residual {
-                        label.push_str(" · ");
-                        label.push_str(copy::TRASH_RESIDUAL);
+                        label = format!("{} · {label}", copy::TRASH_RESIDUAL);
                     }
                     if row.image_blocked {
                         label.push_str(" · 图像未通过复核");
@@ -743,6 +755,9 @@ impl Pen<'_> {
                 self.button(404.0, footer + 28.0, 72.0, "上", ControlId::TrashScroll(-1), false);
                 self.button(484.0, footer + 28.0, 72.0, "下", ControlId::TrashScroll(1), false);
                 self.button(564.0, footer + 28.0, 96.0, copy::TRASH_DONE, ControlId::TrashDismiss, true);
+                if self.shell.can_reconcile() {
+                    self.button(668.0, footer + 28.0, 130.0, "重试核对磁盘", ControlId::ReconcileLibrary, false);
+                }
             }
         }
     }
@@ -929,6 +944,7 @@ impl Pen<'_> {
             .map(|photo| photo.display_name.clone())
             .unwrap_or_default();
         let source = key.map(|item| item.source).unwrap_or(DisplaySource::Jpeg);
+        let residual = if key.is_some_and(|item| self.shell.is_residual(&item.photo_id)) { " · 配对残留须复核" } else { "" };
         let state = if self.shell.slots[slot].failure.is_some() {
             "失败"
         } else if self.shell.slots[slot].rgba.is_some() {
@@ -954,7 +970,7 @@ impl Pen<'_> {
             DisplaySource::Jpeg => "JPG",
             DisplaySource::Raw => "RAW 显影",
         };
-        format!("{name} · {mark} · {state}")
+        format!("{name} · {mark} · {state}{residual}")
     }
 }
 
