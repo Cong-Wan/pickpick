@@ -6,13 +6,17 @@
 //! “尚未进行相似度分析”只给按日检查路径，不出现在示例预置分组上。
 
 pub const APP_NAME: &str = "pickpick";
-pub const VERSION: &str = "版本 2.3";
+static APP_VERSION: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
+
+pub fn set_version(version: &'static str) { let _ = APP_VERSION.set(version); }
+
+pub fn version() -> String { format!("版本 {}", APP_VERSION.get().copied().unwrap_or(env!("CARGO_PKG_VERSION"))) }
 pub const DROP_TITLE: &str = "将照片文件夹拖到这里";
 pub const DROP_DETAIL: &str = "支持 JPG、PNG、CR2、RW2；同名 JPG 与 RAW 自动配对";
 pub const CHOOSE_FOLDER: &str = "选择文件夹";
 pub const SHORTCUTS: &str = "快捷键";
 pub const SHORTCUTS_TITLE: &str = "快捷键与手势";
-pub const SAFETY_CONFIRMED: &str = "本地处理，标记不移动原片，确认后移入废纸篓";
+pub const SAFETY_CONFIRMED: &str = "本地处理 · 标记不移动原片 · 确认后回收副本、保护原件";
 pub const SAFETY_SAMPLE: &str = "示例照片仅供挑选";
 pub const SAMPLE_MARK_ONLY: &str = "示例图库只演示待删除标记，不会移动文件";
 pub const SAMPLE_TRASH_DISABLED: &str = "示例图库只演示待删除标记，禁用实际移入废纸篓操作";

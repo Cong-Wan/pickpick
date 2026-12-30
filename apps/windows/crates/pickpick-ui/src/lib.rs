@@ -23,3 +23,8 @@ pub use theme::{
     INITIAL_HEIGHT, INITIAL_WIDTH, MIN_HEIGHT, MIN_WIDTH, FONT_CJK, FONT_LATIN, FOLLOWS_SYSTEM_THEME,
 };
 pub use window::run;
+
+pub fn run_with_version(version: &'static str) -> Result<(), String> {
+    copy::set_version(version);
+    run()
+}

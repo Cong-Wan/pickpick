@@ -275,6 +275,9 @@ pub struct Shell {
     pub full_text: Option<String>,
     pub full_offset: usize,
     pub help_offset: usize,
+    pub mode_offset: usize,
+    pub busy_title: Option<String>,
+    analysis_started: Option<std::time::Instant>,
     pub review: Option<OriginalReview>,
     pub keep_both_left: Option<String>,
     pub keep_both_right: Option<String>,
@@ -348,6 +351,9 @@ impl Shell {
             full_text: None,
             full_offset: 0,
             help_offset: 0,
+            mode_offset: 0,
+            busy_title: None,
+            analysis_started: None,
             review: None,
             keep_both_left: None,
             keep_both_right: None,
@@ -423,6 +429,8 @@ impl Shell {
         let limit = crate::present::present(self, self.group_metrics.width, self.group_metrics.height).scroll_limit;
         let offset = if self.full_text.is_some() || self.review.is_some() {
             &mut self.full_offset
+        } else if matches!(self.dialog, Some(AppDialog::Mode(_))) {
+            &mut self.mode_offset
         } else if matches!(self.dialog, Some(AppDialog::Shortcuts)) {
             &mut self.help_offset
         } else if matches!(self.dialog, Some(AppDialog::Recovery)) {
@@ -783,6 +791,7 @@ impl Shell {
 
     fn import_path(&mut self, path: &std::path::Path) {
         self.busy = true;
+        self.busy_title = Some(format!("正在扫描 {}", path.file_name().map(|name| name.to_string_lossy()).unwrap_or_default()));
         if self.before_operation.as_ref().is_some_and(|publish| !publish(self)) {
             self.busy = false;
             return;
@@ -804,7 +813,11 @@ impl Shell {
                     zone: options.zone,
                 });
                 let mut manifest = library.manifest;
+                self.busy = true;
+                self.busy_title = Some(format!("正在核对 {}", manifest.name));
+                if let Some(publish) = &self.before_operation { publish(self); }
                 note_undecodable_stills(&mut manifest, self.work_cancel.as_deref());
+                self.busy = false;
                 if !self.cancel_requested() { self.present_candidate(manifest); } else { self.pending_import = None; }
             }
             Err(error) => {
@@ -821,6 +834,7 @@ impl Shell {
         let import_id = self.next_id();
         self.import_id = Some(import_id);
         self.dialog_id = Some(import_id);
+        self.mode_offset = 0;
         self.candidate = Some(manifest);
         self.dialog = Some(AppDialog::Mode(ModeContext::Candidate { import_id }));
         self.route = AppRoute::Home;
@@ -833,7 +847,7 @@ impl Shell {
     }
 
     fn control_reaches(&self, id: &ControlId) -> bool {
-        if self.library_stale.is_some() && self.dialog.is_none() && !matches!(id, ControlId::Reimport | ControlId::OpenFolder | ControlId::ReconcileLibrary | ControlId::Help | ControlId::Sample(_)) {
+        if self.library_stale.is_some() && self.dialog.is_none() && !matches!(id, ControlId::Reimport | ControlId::OpenFolder | ControlId::ReconcileLibrary | ControlId::Help | ControlId::Sample(_) | ControlId::TrashShowFull(_)) {
             return false;
         }
         if self.sheet_open() {
@@ -843,7 +857,7 @@ impl Shell {
             None => true,
             Some(AppDialog::Shortcuts) => matches!(id, ControlId::CancelDialog | ControlId::TrashScroll(_)),
             Some(AppDialog::Template { .. }) => matches!(id, ControlId::CancelDialog | ControlId::Template(_)),
-            Some(AppDialog::Mode(_)) => matches!(id, ControlId::CancelDialog | ControlId::ChoosePreview | ControlId::ChoosePick),
+            Some(AppDialog::Mode(_)) => matches!(id, ControlId::CancelDialog | ControlId::ChoosePreview | ControlId::ChoosePick | ControlId::TrashScroll(_)),
             Some(AppDialog::TrashManifest { .. }) => matches!(
                 id,
                 ControlId::CancelDialog
@@ -1061,7 +1075,19 @@ impl Shell {
                     root: pending.root,
                     sources: pending.sources,
                 };
-                if let Err(error) = verify_library(&library) {
+                self.busy = true;
+                self.busy_title = Some(format!("正在复核 {}", manifest.name));
+                if let Some(publish) = &self.before_operation { publish(self); }
+                let verified = verify_library(&library);
+                self.busy = false;
+                if self.cancel_requested() {
+                    self.candidate = None;
+                    self.pending_import = None;
+                    self.dialog = None;
+                    self.notice = Some("已取消复核".to_string());
+                    return false;
+                }
+                if let Err(error) = verified {
                     self.candidate = None;
                     self.pending_import = None;
                     self.dialog = None;
@@ -1125,6 +1151,7 @@ impl Shell {
         }
         self.stop_analysis();
         self.slots.iter_mut().for_each(TextureSlot::invalidate);
+        self.analysis_started = Some(std::time::Instant::now());
         self.analysis_days = 0;
         self.analysis_photos = 0;
         self.analysis_pairs = 0;
@@ -1135,7 +1162,10 @@ impl Shell {
         self.dialog = None;
     }
 
+    pub fn analysis_elapsed(&self) -> u64 { self.analysis_started.map_or(0, |started| started.elapsed().as_secs()) }
+
     fn stop_analysis(&mut self) {
+        self.analysis_started = None;
         if let Some(job) = self.analysis.take() {
             job.cancel();
         }
@@ -1190,7 +1220,7 @@ impl Shell {
             }
         };
         if snapshot_all_failed(&snapshot) {
-            self.fail_analysis(all_failed_message(&snapshot));
+            self.fail_analysis(all_failed_message(&snapshot, &manifest));
             return;
         }
         let request = request_for(&manifest, request_id, self.revision);
@@ -1993,7 +2023,7 @@ impl Shell {
             self.fail_review(photo_id, "找不到要复核的照片".to_string(), vec![format!("复核 {photo_id}"), "找不到要复核的照片".to_string()]);
             return;
         };
-        let mut lines = vec![format!("复核照片 {}", photo.id), format!("显示名 {}", photo.display_name)];
+        let mut lines = vec![format!("复核照片 {}", photo.display_name)];
         if let Some(other) = hidden_side(&photo, self.source) {
             lines.push(format!("未显示的另一侧：{other}"));
         }
@@ -2042,7 +2072,7 @@ impl Shell {
                 });
                 self.full_text = Some(lines.join("\n"));
                 self.full_offset = 0;
-                self.notice = Some(format!("已在清单上方显示 {} 的缩略图", photo.id));
+                self.notice = Some(format!("已在清单上方显示 {} 的缩略图", photo.display_name));
                 self.rebuild_trash();
             }
             Err(message) => {
@@ -2865,17 +2895,18 @@ fn snapshot_all_failed(snapshot: &GroupingSnapshot) -> bool {
     any
 }
 
-fn all_failed_message(snapshot: &GroupingSnapshot) -> String {
+fn all_failed_message(snapshot: &GroupingSnapshot, manifest: &LibraryManifest) -> String {
     let mut reasons = Vec::new();
     for day in &snapshot.days {
-        for failure in day.failures.iter().take(3usize.saturating_sub(reasons.len())) {
-            reasons.push(format!("{} {}", failure.photo_id, failure.reason));
+        for failure in &day.failures {
+            let name = manifest.photos.iter().find(|photo| photo.id == failure.photo_id).map(|photo| photo.files.first().map_or(photo.display_name.as_str(), |file| file.relative_name.as_str())).unwrap_or("未知照片");
+            reasons.push(format!("{} · {}", name, failure.reason));
         }
     }
     if reasons.is_empty() {
         "全部照片分析失败".to_string()
     } else {
-        format!("全部照片分析失败：{}", reasons.join("；"))
+        format!("全部 {} 张照片分析失败\n{}", reasons.len(), reasons.join("\n"))
     }
 }
 

@@ -271,7 +271,14 @@ impl ApplicationHandler for App {
                     }
                 }
             }
-            WindowEvent::DroppedFile(path) => self.dropped_paths.push(path),
+            WindowEvent::HoveredFile(_) => {
+                if self.desktop.frame.as_ref().is_some_and(|frame| frame.route == pickpick_core::AppRoute::Home && !frame.modal) {
+                    self.hover = Some(PointerTarget::Control(crate::session::ControlId::OpenFolder));
+                    self.invalidate_pointer_paint();
+                }
+            }
+            WindowEvent::HoveredFileCancelled => self.clear_hover(),
+            WindowEvent::DroppedFile(path) => { self.clear_hover(); self.dropped_paths.push(path); },
             WindowEvent::RedrawRequested => self.redraw(event_loop),
             WindowEvent::Occluded(false) | WindowEvent::Focused(true) => {
                 if let Some(gpu) = &self.gpu { gpu.window.request_redraw(); }
@@ -841,19 +848,21 @@ fn draw_button(pixels: &mut [u8], width: u32, height: u32, scale: f64, button: &
         ButtonStyle::Selected => (SELECTED, ACCENT),
         ButtonStyle::Danger => (if button.hovered { Srgb::rgb(0xFFE4E3) } else { Srgb::rgb(0xFFF2F1) }, Srgb::rgb(0xE39B9B)),
         ButtonStyle::Disabled => (BACKGROUND, DIVIDER),
+        ButtonStyle::Card | ButtonStyle::DropZone => (if button.hovered { SELECTED } else { SURFACE }, if button.hovered { ACCENT } else { DIVIDER }),
         ButtonStyle::Standard => (if button.hovered { BACKGROUND } else { SURFACE }, if button.hovered { Srgb::rgb(0xA8B2C2) } else { DIVIDER }),
     };
-    let fill = if button.pressed { Srgb::rgb(0xBBC9DE) } else { fill };
+    let fill = if button.pressed { if button.style == ButtonStyle::Primary { Srgb::rgb(0x0D4DAF) } else { Srgb::rgb(0xD6E0F0) } } else { fill };
     let hit = &button.hit;
     let (x, y, w, h) = (hit.x * scale, hit.y * scale, hit.width * scale, hit.height * scale);
-    let radius = 8.0 * scale;
+    let radius = if matches!(button.style, ButtonStyle::Card | ButtonStyle::DropZone) { 14.0 } else { 8.0 } * scale;
     for py in (y.floor() as i32).max(0)..((y+h).ceil() as i32).min(height as i32) {
         for px in (x.floor() as i32).max(0)..((x+w).ceil() as i32).min(width as i32) {
             let dx = (px as f64 + 0.5 - x - w / 2.0).abs() - w / 2.0 + radius;
             let dy = (py as f64 + 0.5 - y - h / 2.0).abs() - h / 2.0 + radius;
             let distance = dx.max(0.0).hypot(dy.max(0.0)) + dx.max(dy).min(0.0) - radius;
             let coverage = (0.5 - distance).clamp(0.0, 1.0);
-            let color = if distance > -scale { edge } else { fill };
+            let dash = button.style != ButtonStyle::DropZone || ((px as f64 + py as f64) / (6.0 * scale)).floor() as i64 % 2 == 0;
+            let color = if distance > -scale && dash { edge } else { fill };
             blend(pixels, width, px as u32, py as u32, color.with_alpha((coverage * 255.0).round() as u8));
         }
     }
