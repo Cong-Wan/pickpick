@@ -4,19 +4,21 @@
 
 # Windows 界面一致性整改验收
 
-修前基线 `67b8395`，修后代码 `f607068`，分支 `fix/windows-ui-consistency`。基线审查保留在 `docs/codeReview/windowsUiConsistency.md`。Windows 使用系统文件夹选择器、Ctrl 键、原生窗口和 Windows 回收站，保留本地几何示例、原件复核及启动对账。macOS 以生产 SwiftUI 源码核对，没有 Mac 实机对拍。
+修前基线 `67b8395`，首轮修后代码 `f607068`，最终代码 `41876bc`，分支 `fix/windows-ui-consistency`。基线审查保留在 `docs/codeReview/windowsUiConsistency.md`。Windows 使用系统文件夹选择器、Ctrl 键、原生窗口和 Windows 回收站，保留本地几何示例、原件复核及启动对账。macOS 以生产 SwiftUI 源码核对，没有 Mac 实机对拍。
 
 ## 构建与证据索引
 
-路径均相对仓库根目录，`.tmp` 下的证据只在验收机保留。实窗与离屏分开记录。构建输出含旧文案和未使用图标等 32 项警告。每次运行新建空保护索引，使用本轮生成的几何图或内置合成示例。未修改系统 DPI。
+路径均相对仓库根目录，`.tmp` 下的证据只在验收机保留。实窗与离屏分开记录。首轮正式构建有 32 项警告，补验版 Debug 和 Release 均为零。每次运行新建空保护索引，窗口及离屏只使用本轮生成的几何图或内置合成示例。授权相机副本仅在另设的无窗口只读预览中使用。未修改系统 DPI。
 
 | 代号 | 入口与目录 | 实际范围 |
 |---|---|---|
-| W | `.tmp/ui-accept/window.ps1`、`window.log`、`.tmp/ui-accept/460165531aaf468ea6aebf875640f5d2/` | 最终暂存 Release，PID 23052，96 DPI，实测客户区 960×640、1360×860，两个几何 JPG 和同名失败 RW2。仅取进程客户区，验证前台窗口、所有者、进程模块，退出 0，输入 SHA-256 一致，索引为空。 |
+| W2 | `.tmp/ui-clean/sample-window.ps1`、`window.log`、`compare.log`、`.tmp/ui-clean/bb4f15b94aa04eb1b303c846d403dba1/` | `41876bc` 全新暂存包，PID 18344，96 DPI，客户区 960×640 与 1360×860。用新生成几何副本抽验首页、打开方式、预览、帮助、分组、双图、单侧失败及切回。输入摘要一致、保护索引为空、正常退出 0。 |
+| P | `.tmp/ui-clean/preview-aggregate.log` | 授权的 8 份改名副本，仅无窗口、只读预览，独立空保护索引。只保留汇总结论，不输出照片、拍摄信息、逐文件摘要或私人路径。 |
+| W | `.tmp/ui-accept/window.ps1`、`window.log`、`.tmp/ui-accept/460165531aaf468ea6aebf875640f5d2/` | 首轮暂存 Release，PID 23052，96 DPI，实测客户区 960×640、1360×860，两个几何 JPG 和同名失败 RW2。仅取进程客户区，验证前台窗口、所有者、进程模块，退出 0，输入 SHA-256 一致，索引为空。 |
 | T | `.tmp/ui-accept/template-window.ps1`、`template-window.log`、`.tmp/ui-accept/016e5c8eec2d49bba9a40ce70a723d23/` | 同一暂存包，PID 25136。4 个带不同色标的几何 JPG、9 个带图片扩展名的目录，实际扫描和分组，退出 0，四个文件摘要一致，保护索引为空。 |
 | O | `.tmp/ui-accept/offscreen.log`、`.tmp/ui-accept/c9abb8309e0f4c64a942a3a0d7fc8568/` | 生产会话、布局、字体、光栅及无窗口 DX12 回读，960×640、1360×860 DIP 各 1、1.25、1.5、2 倍，共 168 帧。缺字、右溢出及不透明像素差均为零。保护页使用只用于显示的内存内容，不能据此判断实际移动。 |
 | E | `.tmp/ui-edge/offscreen.log`、`.tmp/ui-edge/ca6408fe53b94087a2ae6cdfd2bda991/` | `eade220` 阶段离屏宽 961、高 781，以及 961×780 的 1.25 倍，未在系统中切换 DPI。 |
-| S | `.tmp/ui-accept/safety.log`、`.tmp/ui-final/safety/cc39a7e1c2befc0e7d0cc2017201f6a5/` | 使用最终生产会话、生产磁盘扫描与保护入口，30 个独立几何副本及独立索引。实际移动一份，显式按身份放回。 |
+| S | `.tmp/ui-accept/safety.log`、`.tmp/ui-final/safety/cc39a7e1c2befc0e7d0cc2017201f6a5/` | 使用首轮生产会话、生产磁盘扫描与保护入口，30 个独立几何副本及独立索引。实际移动一份，显式按身份放回。 |
 | D | `.tmp/ui-accept/desktop-safety.log`、`.tmp/ui-final/desktop-safety/996291acd11044c7a981a13195f1fa46/` | 生产 Desktop 事件、展示回执、取消及关闭，独立生成副本；活动关闭和取消各 20 份，各移动一份后停止、显式放回并逐字节核对。 |
 | R | `.tmp/ui-recovery/run.log`、`.tmp/ui-recovery/9096c5e2fac49c0a0d7a9df357a63e71/` | 两个独立目录同名 `probe.jpg`，真实暂存及放回，校验当前候选与连续旧事件拒绝。 |
 
@@ -38,7 +40,7 @@
 | UI-10 | `a26c55b` | W `groups-marked-960.png` 进入真实清单。O `groups` 示例停用。代码核对真实入口同时检查残留 ID，待删除 0 且仅残留仍可访问。 | 仅残留、全部移空、纯相似与空日期未逐项实窗核验。 |
 | UI-11 | `a26c55b` | O、E 检查实际图高、说明区及进度条。`.tmp/ui-c/scroll.log` 覆盖 30 日各 20 组、各日首末组和键盘末组。W、T 检查单相似组宽度与混合网格。 | 未逐张实测超宽屏或全部 1/2/3 组组合。 |
 | UI-12 | `a26c55b` | T `group-cover-left-960.png` 按实际模板 ID 重排。O `groups` 稀疏正常带暗底、完整前景。会话保留缩略图缓存预算与版本校验。 | 本次未重复 160 项淘汰压力、竖图超宽图混合集、图库切换中断。 |
-| UI-13 | `3c4b49f` | W `compare-960.png`、`compare-raw-960.png`、`compare-jpg-960.png`，混合双图切源采样左右颜色 447/451 → 447/40 → 447/451，固定侧保持。`.tmp/ui-d/behavior.log` 单源隐藏切换。 | RW2 为本轮生成失败输入；未使用真实相机、未验成功显影、双侧均可切源或实际其他格式。 |
+| UI-13 | `3c4b49f`，`41876bc` 补验 | W、W2 混合双图生成样本切换失败再切回，固定侧保持。P 实际预览 5 张，两个单源固定，切换命中为零，反向请求不改来源和像素。三组配对 JPG→RAW→JPG 均成功显影，切换选中态、实际请求来源及 RGB 直方图 256 项一致，旋转 90° 跨源保留，切回 JPG 后整张像素与直方图复原。两种布局均核对。8/8 文件前后 SHA-256 一致，独立索引仍为空。 | 真机改名副本仅在内存核验预览，没有打开实窗、生成截图或输出影像。双侧均可切源及其他单源格式未专项复测。 |
 | UI-14 | `3c4b49f` | W `preview-960.png`、`preview-1360.png` 查看短胶卷居中、首张禁用、数量。O `favorites-empty` 过滤空态。`.tmp/ui-d/behavior.log` 八轮喜欢切换通过。 | 长胶卷滚动末项和取消最后喜欢的实窗链未完整覆盖。 |
 | UI-15 | `3c4b49f` | W 两尺寸预览和双图，合成几何图通道可见，RAW 失败侧清空，切回后恢复。O `compare`、`single` 单色色块，静态核对按 256 项直接采样。 | 未单独量测渐变、孤立峰端点坐标。 |
 | UI-16 | `3c4b49f`、`44d7634` | `.tmp/ui-d/behavior.log` 两尺寸四比例生产会话，左转 270° 再右转为 0°，像素相同。W `compare-960.png`、`preview-1360.png` 检查图像工具与底部互不占区。 | 未实窗连续旋转四次、拖拽及跨组角度。 |
@@ -53,6 +55,14 @@
 
 ## 发布结果与保留项
 
-`.tmp/ui-accept/debug.log` 与 `release.log` 记录 Debug／Release 离线构建，`stage.log` 包含全新暂存、普通与延迟依赖闭包和 `checkLayout.cmake`。新目录 `.build/windows/x64/stage/0.1.0-ui-consistency-73da6542f41d4645abd01a1615ac41a7/`。`package-hash.log` 独立复算清单中 8 个文件，EXE SHA-256 为 `B92958E60C29F5A6E8BAFBBB29E3B7BC834A1D23B4FF3753BBB4BEB279CA0620`，清单 SHA-256 为 `E0072FCA7CF4F58715953F05505F6FD87CD4858C10B9937CC7CC4D02B85DB6AC`。W 日志核对 exe、桥、CUDA 运行时及 VC143 运行库均来自该包，驱动来自系统。未在无驱动、无 Toolkit 或干净机器测试。
+`41876bc` 仅涉及 `pickpick-ui` 的 `copy.rs`、`pages.rs`、`present.rs`、`theme.rs`、`window.rs`。复用现行 Windows 文案和分组标签，移除失效的手势说明、旧图形分支和未用助手。静态核对 `cfg(test)` 内引用，没有运行测试框架、屏蔽警告或扩展公开 API。`.tmp/ui-clean/final-debug.log`、`final-release.log` 记录离线正式构建，两次均重新编译 `pickpick-ui` 与 `pickpick-app`，均为零警告。独立预览入口直接引入生产模块，构建时另有未调用代码提示，未计入正式应用构建。
 
-以上均为本地证据。没有运行测试框架、Mock 或清理操作，未查看私人原图、旧索引或系统回收站内容。安全回归在独立生产入口运行，未在真实窗口点击危险执行。未验项继续按表保留。工作区已有未跟踪 `vc140.pdb` 原样保留，未暂存。未推送、合并或改写历史。
+`.tmp/ui-clean/stage.log` 记录新建暂存、依赖与包布局检查。最终 Release 目录为 `.build/windows/x64/stage/0.1.0-ui-consistency-97981b7be57e42578ad521f83a642eef/`。`.tmp/ui-clean/package.log` 复算 8/8 项通过，EXE SHA-256 为 `C98BE691B7ACF911D32505F8D9D022DB278EE6E09E7443B8F89ECD1601CCE1C6`，清单 SHA-256 为 `F6E49A860F1F8A850B6767E7CF48E7BB26F716426DF90DF5F8A4CBAE91260263`。W2 启动与分析后核验加载位置。仅抽验常用页，本次没有重新执行清单、回收与放回演练，相关结论沿用 W、S、D、R。
+
+W2 与 W 的 15 张同名生成图客户区截图中，两个尺寸的返回首页、打开方式、预览与帮助共 8 张 PNG 逐字节相同。另 7 张按横纵各两像素采样。分组和 JPG 双图差异集中在拍摄时间位置。初始首页与切源失败页存在更大差异。W2 失败在左，前版在右，两轮固定侧均有图像，切回后两侧均恢复。未将这些差异计为逐像素相同。
+
+**首轮包记录**
+
+`.tmp/ui-accept/debug.log` 与 `release.log` 记录 Debug／Release 离线构建，`stage.log` 包含全新暂存、普通与延迟依赖闭包和 `checkLayout.cmake`。首轮目录 `.build/windows/x64/stage/0.1.0-ui-consistency-73da6542f41d4645abd01a1615ac41a7/`。`package-hash.log` 独立复算清单中 8 个文件，EXE SHA-256 为 `B92958E60C29F5A6E8BAFBBB29E3B7BC834A1D23B4FF3753BBB4BEB279CA0620`，清单 SHA-256 为 `E0072FCA7CF4F58715953F05505F6FD87CD4858C10B9937CC7CC4D02B85DB6AC`。W 日志核对 exe、桥、CUDA 运行时及 VC143 运行库均来自该包，驱动来自系统。未在无驱动、无 Toolkit 或干净机器测试。
+
+以上均为本地证据。没有运行测试框架、Mock 或清理操作，仅在 P 中程序化只读预览指定改名副本，未访问原始图库、旧索引或系统回收站内容。安全回归在独立生产入口运行，未在真实窗口点击危险执行。未验项继续按表保留。工作区已有未跟踪 `vc140.pdb` 原样保留，未暂存。未推送、合并或改写历史。
