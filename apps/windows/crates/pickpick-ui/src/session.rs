@@ -420,25 +420,17 @@ impl Shell {
     }
 
     pub fn scroll_trash(&mut self, delta: i32) {
-        if self.full_text.is_some() {
-            let next = self.full_offset as i32 + delta;
-            self.full_offset = next.max(0) as usize;
-            return;
-        }
-        if matches!(self.dialog, Some(AppDialog::Shortcuts)) {
-            let next = self.help_offset as i32 + delta;
-            self.help_offset = next.max(0) as usize;
-            return;
-        }
-        if matches!(self.dialog, Some(AppDialog::Recovery)) {
-            let next = self.recovery_offset as i32 + delta;
-            self.recovery_offset = next.max(0) as usize;
-            return;
-        }
-        if let Some(trash) = &mut self.trash {
-            let next = trash.list_offset as i32 + delta;
-            trash.list_offset = next.max(0) as usize;
-        }
+        let limit = crate::present::present(self, self.group_metrics.width, self.group_metrics.height).scroll_limit;
+        let offset = if self.full_text.is_some() || self.review.is_some() {
+            &mut self.full_offset
+        } else if matches!(self.dialog, Some(AppDialog::Shortcuts)) {
+            &mut self.help_offset
+        } else if matches!(self.dialog, Some(AppDialog::Recovery)) {
+            &mut self.recovery_offset
+        } else if let Some(trash) = &mut self.trash {
+            &mut trash.list_offset
+        } else { return; };
+        *offset = (*offset).min(limit).saturating_add_signed(delta as isize).min(limit);
     }
 
     pub fn can_recycle(&self) -> bool {

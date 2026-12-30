@@ -34,9 +34,10 @@ pub struct TextCmd {
     pub size: f32,
     pub color: Srgb,
     pub max_width: Option<f64>,
+    pub centered: bool,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct HitCmd {
     pub x: f64,
     pub y: f64,
@@ -48,6 +49,7 @@ pub struct HitCmd {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum IconKind {
     Folder,
+    Brand,
     Heart,
     Rotate,
     Trash,
@@ -60,6 +62,24 @@ pub struct IconCmd {
     pub y: f64,
     pub size: f64,
     pub color: Srgb,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ButtonStyle {
+    Quiet,
+    Standard,
+    Primary,
+    Selected,
+    Danger,
+    Disabled,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ButtonCmd {
+    pub hit: HitCmd,
+    pub style: ButtonStyle,
+    pub hovered: bool,
+    pub pressed: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -95,6 +115,10 @@ pub struct ThumbnailCmd {
 #[derive(Clone, Debug)]
 pub struct DisplayList {
     pub rects: Vec<RectCmd>,
+    pub buttons: Vec<ButtonCmd>,
+    pub overlay_buttons: Vec<ButtonCmd>,
+    pub sheet_buttons: Vec<ButtonCmd>,
+    pub scroll_limit: usize,
     pub texts: Vec<TextCmd>,
     pub hits: Vec<HitCmd>,
     pub icons: Vec<IconCmd>,
@@ -128,6 +152,7 @@ pub struct ReviewThumbCmd {
 impl DisplayList {
     pub fn same_overlay(&self, other: &Self) -> bool {
         self.rects == other.rects && self.holes == other.holes
+            && self.buttons == other.buttons && self.overlay_buttons == other.overlay_buttons && self.sheet_buttons == other.sheet_buttons
             && self.histograms == other.histograms && self.icons == other.icons && self.texts == other.texts
             && self.overlay_rects == other.overlay_rects && self.overlay_texts == other.overlay_texts
             && self.sheet_rects == other.sheet_rects && self.sheet_texts == other.sheet_texts
@@ -160,6 +185,10 @@ pub fn present(shell: &Shell, width: f64, height: f64) -> DisplayList {
         metrics,
         list: DisplayList {
             rects: Vec::new(),
+            buttons: Vec::new(),
+            overlay_buttons: Vec::new(),
+            sheet_buttons: Vec::new(),
+            scroll_limit: 0,
             texts: Vec::new(),
             hits: Vec::new(),
             icons: Vec::new(),
@@ -185,7 +214,7 @@ pub fn present(shell: &Shell, width: f64, height: f64) -> DisplayList {
         pen.overlay = index > 0;
         if pen.overlay {
             // The modal may cut through a background label at either edge of the panel.
-            pen.fill(0.0, 0.0, width, height, BACKGROUND);
+            pen.fill(0.0, 0.0, width, height, Srgb::rgb(0xDDE2E9));
         }
         match surface {
             Surface::Home => pen.home(),
@@ -202,8 +231,9 @@ pub fn present(shell: &Shell, width: f64, height: f64) -> DisplayList {
     if shell.full_text.is_some() || shell.review.is_some() {
         pen.overlay = false;
         pen.sheet = true;
-        pen.fill(0.0, 0.0, width, height, SURFACE);
-        pen.hit(0.0, 0.0, width, height, ControlId::CancelDialog);
+        pen.fill(0.0, 0.0, width, height, Srgb::rgb(0xDDE2E9));
+        pen.fill(24.0, 16.0, width - 48.0, height - 32.0, SURFACE);
+        pen.list.scroll_limit = 0;
         let mut text_top = 72.0;
         if let Some(review) = &shell.review {
             let title = if review.failure.is_empty() {
@@ -244,7 +274,7 @@ pub fn present(shell: &Shell, width: f64, height: f64) -> DisplayList {
         if let Some(notice) = &shell.notice {
             if shell.dialog.is_none() && matches!(shell.route, AppRoute::Preview | AppRoute::Groups | AppRoute::Review) {
                 // Header notices share the library title slot, never the bottom action row.
-                pen.bounded_text(120.0, 20.0, notice.clone(), 14.0, DELETE_TEXT, Some(width - 492.0));
+                pen.bounded_text(120.0, 30.0, notice.clone(), 14.0, DELETE_TEXT, Some(width - 492.0));
             } else {
                 pen.bounded_text(28.0, height - 28.0, notice.clone(), 14.0, DELETE_TEXT, Some(width - 56.0));
             }
@@ -325,6 +355,7 @@ impl Pen<'_> {
             size,
             color,
             max_width,
+            centered: false,
         };
         if self.sheet {
             self.list.sheet_texts.push(text);
@@ -351,15 +382,38 @@ impl Pen<'_> {
     }
 
     fn button(&mut self, x: f64, y: f64, width: f64, label: &str, id: ControlId, prominent: bool) {
-        self.fill(x, y, width, 36.0, if prominent { ACCENT } else { SURFACE });
-        self.push_hit(HitCmd {
-            x,
-            y,
-            width,
-            height: 36.0,
-            id,
-        });
-        self.bounded_text(x + 12.0, y + 8.0, label, 16.0, if prominent { SURFACE } else { TEXT }, Some(width - 16.0));
+        let style = match &id {
+            ControlId::Back | ControlId::Help | ControlId::Undo => ButtonStyle::Quiet,
+            ControlId::SwitchPreview | ControlId::SwitchPick if prominent => ButtonStyle::Selected,
+            ControlId::TrashExecute(_) | ControlId::Decide(pickpick_rules::ReviewKeyDecision::Delete | pickpick_rules::ReviewKeyDecision::DeleteBoth) => ButtonStyle::Danger,
+            _ if prominent => ButtonStyle::Primary,
+            _ => ButtonStyle::Standard,
+        };
+        self.styled_button(x, y, width, label, id, style);
+    }
+
+    fn styled_button(&mut self, x: f64, y: f64, width: f64, label: &str, id: ControlId, style: ButtonStyle) {
+        let hit = HitCmd { x, y, width, height: 36.0, id };
+        if style != ButtonStyle::Disabled {
+            self.push_hit(hit.clone());
+        }
+        let command = ButtonCmd { hit, style, hovered: false, pressed: false };
+        let (buttons, texts) = if self.sheet {
+            (&mut self.list.sheet_buttons, &mut self.list.sheet_texts)
+        } else if self.overlay {
+            (&mut self.list.overlay_buttons, &mut self.list.overlay_texts)
+        } else {
+            (&mut self.list.buttons, &mut self.list.texts)
+        };
+        buttons.push(command);
+        let color = match style {
+            ButtonStyle::Primary => SURFACE,
+            ButtonStyle::Selected => ACCENT,
+            ButtonStyle::Danger => DELETE_TEXT,
+            ButtonStyle::Disabled => SECONDARY,
+            _ => TEXT,
+        };
+        texts.push(TextCmd { x: x + 8.0, y: y + 8.0, text: label.to_string(), size: 16.0, color, max_width: Some(width - 16.0), centered: true });
     }
 
     fn icon(&mut self, kind: IconKind, x: f64, y: f64, color: Srgb) {
@@ -394,7 +448,7 @@ impl Pen<'_> {
     fn home(&mut self) {
         let width = self.metrics.width;
         self.fill(0.0, 0.0, width, self.metrics.header_height(), SURFACE);
-        self.icon(IconKind::Folder, 28.0, 18.0, ACCENT);
+        self.list.icons.push(IconCmd { kind: IconKind::Brand, x: 20.0, y: 10.0, size: 34.0, color: ACCENT });
         self.text(56.0, 14.0, copy::APP_NAME, 22.0, TEXT);
         if let Some(manifest) = &self.shell.manifest {
             let title = copy::resume_title(&manifest.name);
@@ -521,8 +575,7 @@ impl Pen<'_> {
                 .as_ref()
                 .map(|id| self.shell.reviews.photo(id).liked)
                 .unwrap_or(false);
-            self.icon(IconKind::Heart, 230.0, y + 8.0, if like { LIKE } else { SECONDARY });
-            self.button(254.0, y, 88.0, if like { "已喜欢" } else { "喜欢" }, ControlId::ToggleLike, false);
+            self.styled_button(220.0, y, 122.0, if like { "♥ 已喜欢" } else { "♡ 喜欢" }, ControlId::ToggleLike, if like { ButtonStyle::Selected } else { ButtonStyle::Standard });
             self.zoom_tools(478.0, y);
         }
         self.button(360.0, y, 110.0, "只看喜欢", ControlId::ToggleFavorites, false);
@@ -678,9 +731,9 @@ impl Pen<'_> {
         self.draw_canvas(canvas, 0, false);
         let y = self.metrics.height - 52.0;
         self.button(24.0, y, 140.0, copy::MARK_DELETE, ControlId::Decide(pickpick_rules::ReviewKeyDecision::Delete), false);
-        self.icon(IconKind::Trash, 136.0, y + 8.0, DELETE);
+
         self.button(176.0, y, 140.0, copy::LIKE_AND_KEEP, ControlId::Decide(pickpick_rules::ReviewKeyDecision::LikeAndKeep), false);
-        self.icon(IconKind::Heart, 288.0, y + 8.0, LIKE);
+
         self.button(328.0, y, 100.0, copy::KEEP, ControlId::Decide(pickpick_rules::ReviewKeyDecision::Keep), true);
         self.text(24.0, y - 28.0, copy::MARK_DOES_NOT_MOVE, 14.0, SECONDARY);
         self.zoom_tools(460.0, y);
@@ -902,7 +955,8 @@ impl Pen<'_> {
     fn line_rows(&mut self, x: f64, y: f64, width: f64, bottom: f64, offset: usize, wrapped: &[String]) {
         let row = 22.0;
         let visible = ((bottom - y) / row).floor().max(1.0) as usize;
-        let offset = offset.min(wrapped.len().saturating_sub(1));
+        self.list.scroll_limit = wrapped.len().saturating_sub(visible);
+        let offset = offset.min(self.list.scroll_limit);
         let mut cursor = y;
         for line in wrapped.iter().skip(offset).take(visible) {
             if cursor + row > bottom {
@@ -925,7 +979,8 @@ impl Pen<'_> {
     ) {
         let row_h = 58.0;
         let visible = ((bottom - y) / row_h).floor().max(1.0) as usize;
-        let offset = offset.min(rows.len().saturating_sub(1));
+        self.list.scroll_limit = rows.len().saturating_sub(visible);
+        let offset = offset.min(self.list.scroll_limit);
         let mut cursor = y;
         for (label, photo_id, full) in rows.iter().skip(offset).take(visible) {
             if cursor + 36.0 > bottom {
@@ -953,8 +1008,8 @@ impl Pen<'_> {
         self.button(12.0, 12.0, 96.0, copy::RETURN_HOME, ControlId::Back, false);
         let pick_x = width - 360.0;
         if let Some(manifest) = &self.shell.manifest {
-            if self.shell.notice.is_none() || self.shell.dialog.is_some() {
-                self.bounded_text(120.0, 20.0, format!("{} · {}", manifest.name, copy::photo_count(manifest.photos.len())), 14.0, TEXT, Some(pick_x - 132.0));
+            {
+                self.bounded_text(120.0, if self.shell.notice.is_some() && self.shell.dialog.is_none() { 8.0 } else { 20.0 }, format!("{} · {}", manifest.name, copy::photo_count(manifest.photos.len())), 14.0, TEXT, Some(pick_x - 132.0));
             }
         }
         self.button(pick_x, 12.0, 110.0, copy::PREVIEW_TITLE, ControlId::SwitchPreview, preview);
@@ -1001,8 +1056,7 @@ impl Pen<'_> {
         };
         self.button(x + 56.0, y, 72.0, &label, ControlId::Fit, false);
         self.button(x + 136.0, y, 48.0, "+", ControlId::ZoomIn, false);
-        self.icon(IconKind::Rotate, x + 196.0, y + 8.0, TEXT);
-        self.button(x + 220.0, y, 72.0, "旋转", ControlId::Rotate, false);
+        self.button(x + 196.0, y, 96.0, "↻ 旋转", ControlId::Rotate, false);
         self.button(x + 300.0, y, 72.0, "JPG", ControlId::SetSource(DisplaySource::Jpeg), false);
         self.button(x + 380.0, y, 72.0, "RAW", ControlId::SetSource(DisplaySource::Raw), false);
     }

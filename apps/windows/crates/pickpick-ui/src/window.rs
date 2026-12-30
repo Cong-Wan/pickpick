@@ -18,7 +18,7 @@ use winit::keyboard::{Key, ModifiersState, NamedKey, PhysicalKey};
 use winit::window::{Theme, Window, WindowId};
 
 use crate::canvas::{rgba_len, resize_rgba, OriginalRequestKey, TextureSlot};
-use crate::present::{DisplayList, IconKind};
+use crate::present::{ButtonCmd, ButtonStyle, DisplayList, IconKind};
 #[path = "desktop.rs"]
 mod desktop;
 use desktop::{Desktop, Frame};
@@ -61,6 +61,9 @@ struct App {
     overlay_pixels: Vec<u8>,
     overlay_texture: Option<wgpu::Texture>,
     overlay_stamp: Option<(u64, u32, u32, u64)>,
+    hover: Option<PointerTarget>,
+    pointer_revision: u64,
+    painted_pointer_revision: u64,
 }
 
 pub fn run() -> Result<(), String> {
@@ -85,6 +88,9 @@ pub fn run() -> Result<(), String> {
         overlay_pixels: Vec::new(),
         overlay_texture: None,
         overlay_stamp: None,
+        hover: None,
+        pointer_revision: 0,
+        painted_pointer_revision: 0,
     };
     let result = event_loop.run_app(&mut app).map_err(|error| error.to_string());
     app.desktop.finish()?;
@@ -110,6 +116,7 @@ impl ApplicationHandler for App {
 
     fn user_event(&mut self, _event_loop: &ActiveEventLoop, _event: ()) {
         self.desktop.refresh();
+        self.update_hover();
         if let Some(gpu) = &self.gpu { gpu.window.request_redraw(); }
     }
 
@@ -164,6 +171,7 @@ impl ApplicationHandler for App {
                 self.modifiers = ModifiersState::empty();
                 self.dragging = false;
                 self.desktop.invalidate_input();
+                self.clear_hover();
             }
             WindowEvent::MouseWheel { delta, .. } => {
                 let lines = match delta {
@@ -223,6 +231,18 @@ impl ApplicationHandler for App {
                     self.desktop.send(move |shell| { shell.canvas.pan_x += dx; shell.canvas.pan_y += dy; });
                 }
                 self.cursor = position;
+                if matches!(self.pressed_target, Some(PointerTarget::Control(_))) && (self.dragging || self.pressed_target != self.target_at(position)) {
+                    self.pressed_target = None;
+                    self.desktop.send(|shell| shell.cancel_pointer());
+                    self.invalidate_pointer_paint();
+                }
+                self.update_hover();
+            }
+            WindowEvent::CursorLeft { .. } => {
+                self.press = None;
+                self.pressed_target = None;
+                self.desktop.invalidate_input();
+                self.clear_hover();
             }
             WindowEvent::MouseInput { state, button, .. } => {
                 if button == MouseButton::Left && state == ElementState::Pressed {
@@ -235,12 +255,14 @@ impl ApplicationHandler for App {
                     } else {
                         self.desktop.send(|shell| shell.cancel_pointer());
                     }
+                    self.invalidate_pointer_paint();
                 }
                 if button == MouseButton::Left && state == ElementState::Released {
                     let cursor = self.cursor;
                     let target = self.pressed_target.take();
                     let valid = self.press.take().is_some() && !self.dragging && target.is_some() && target == self.target_at(cursor);
                     self.dragging = false;
+                    self.invalidate_pointer_paint();
                     if valid {
                         self.finish_click(cursor, target.expect("matched pointer target"));
                     } else {
@@ -284,6 +306,24 @@ impl ApplicationHandler for App {
 }
 
 impl App {
+    fn invalidate_pointer_paint(&mut self) {
+        self.pointer_revision = self.pointer_revision.wrapping_add(1);
+        if let Some(gpu) = &self.gpu { gpu.window.request_redraw(); }
+    }
+
+    fn clear_hover(&mut self) {
+        self.hover = None;
+        self.invalidate_pointer_paint();
+    }
+
+    fn update_hover(&mut self) {
+        let next = self.target_at(self.cursor).filter(|target| matches!(target, PointerTarget::Control(_)));
+        if next != self.hover {
+            self.hover = next;
+            self.invalidate_pointer_paint();
+        }
+    }
+
     fn scale(&self) -> f64 {
         self.gpu.as_ref().map(|gpu| gpu.window.scale_factor()).unwrap_or(1.0)
     }
@@ -388,14 +428,22 @@ impl App {
         }
         let list = &render.list;
         let overlay_stamp = (self.desktop.overlay_revision(), size.width, size.height, scale.to_bits());
-        if self.overlay_stamp != Some(overlay_stamp) {
-            raster_into(&mut self.overlay_pixels, list, size.width, size.height, scale, &mut self.font_system, &mut self.swash);
+        if self.overlay_stamp != Some(overlay_stamp) || self.painted_pointer_revision != self.pointer_revision {
+            let mut painted = list.clone();
+            let buttons = if !painted.sheet_hits.is_empty() { &mut painted.sheet_buttons } else if painted.modal { &mut painted.overlay_buttons } else { &mut painted.buttons };
+            for button in buttons {
+                let target = PointerTarget::Control(button.hit.id.clone());
+                button.hovered = self.hover.as_ref() == Some(&target);
+                button.pressed = button.hovered && self.pressed_target.as_ref() == Some(&target);
+            }
+            raster_into(&mut self.overlay_pixels, &painted, size.width, size.height, scale, &mut self.font_system, &mut self.swash);
             if let Some(texture) = self.overlay_texture.as_ref().filter(|texture| texture.width() == size.width && texture.height() == size.height) {
                 write_rgba(&gpu.queue, texture, &self.overlay_pixels, size.width, size.height);
             } else {
                 self.overlay_texture = Some(upload_texture(&gpu.device, &gpu.queue, &self.overlay_pixels, size.width, size.height));
             }
             self.overlay_stamp = Some(overlay_stamp);
+            self.painted_pointer_revision = self.pointer_revision;
         }
         let photos = std::mem::take(&mut self.photo_textures);
         let gpu = self.gpu.as_mut().expect("gpu");
@@ -758,6 +806,7 @@ fn raster_into(
         draw_curve(pixels, width, height, scale, histogram.x, histogram.y, box_w, box_h, &histogram.green, Srgb::rgb(0x168058));
         draw_curve(pixels, width, height, scale, histogram.x, histogram.y, box_w, box_h, &histogram.blue, Srgb::rgb(0x1769ED));
     }
+    for button in &list.buttons { draw_button(pixels, width, height, scale, button); }
     for icon in &list.icons {
         draw_icon(pixels, width, height, scale, icon.kind, icon.x, icon.y, icon.size, icon.color);
     }
@@ -767,17 +816,46 @@ fn raster_into(
     for rect in &list.overlay_rects {
         fill_rect(pixels, width, height, scale, rect.x, rect.y, rect.width, rect.height, rect.color);
     }
+    for button in &list.overlay_buttons { draw_button(pixels, width, height, scale, button); }
     for text in &list.overlay_texts {
         draw_text(pixels, width, height, scale, font_system, swash, text);
     }
     for rect in &list.sheet_rects {
         fill_rect(pixels, width, height, scale, rect.x, rect.y, rect.width, rect.height, rect.color);
     }
+    for button in &list.sheet_buttons { draw_button(pixels, width, height, scale, button); }
     if let Some(thumb) = &list.review_thumb {
         blit_thumb(pixels, width, height, scale, thumb);
     }
     for text in &list.sheet_texts {
         draw_text(pixels, width, height, scale, font_system, swash, text);
+    }
+}
+
+fn draw_button(pixels: &mut [u8], width: u32, height: u32, scale: f64, button: &ButtonCmd) {
+    use crate::theme::{ACCENT, BACKGROUND, DIVIDER, SELECTED, SURFACE};
+    let (fill, edge) = match button.style {
+        ButtonStyle::Quiet if !button.hovered => return,
+        ButtonStyle::Quiet => (BACKGROUND, BACKGROUND),
+        ButtonStyle::Primary => (if button.hovered { Srgb::rgb(0x105BD4) } else { ACCENT }, ACCENT),
+        ButtonStyle::Selected => (SELECTED, ACCENT),
+        ButtonStyle::Danger => (if button.hovered { Srgb::rgb(0xFFE4E3) } else { Srgb::rgb(0xFFF2F1) }, Srgb::rgb(0xE39B9B)),
+        ButtonStyle::Disabled => (BACKGROUND, DIVIDER),
+        ButtonStyle::Standard => (if button.hovered { BACKGROUND } else { SURFACE }, if button.hovered { Srgb::rgb(0xA8B2C2) } else { DIVIDER }),
+    };
+    let fill = if button.pressed { Srgb::rgb(0xBBC9DE) } else { fill };
+    let hit = &button.hit;
+    let (x, y, w, h) = (hit.x * scale, hit.y * scale, hit.width * scale, hit.height * scale);
+    let radius = 8.0 * scale;
+    for py in (y.floor() as i32).max(0)..((y+h).ceil() as i32).min(height as i32) {
+        for px in (x.floor() as i32).max(0)..((x+w).ceil() as i32).min(width as i32) {
+            let dx = (px as f64 + 0.5 - x - w / 2.0).abs() - w / 2.0 + radius;
+            let dy = (py as f64 + 0.5 - y - h / 2.0).abs() - h / 2.0 + radius;
+            let distance = dx.max(0.0).hypot(dy.max(0.0)) + dx.max(dy).min(0.0) - radius;
+            let coverage = (0.5 - distance).clamp(0.0, 1.0);
+            let color = if distance > -scale { edge } else { fill };
+            blend(pixels, width, px as u32, py as u32, color.with_alpha((coverage * 255.0).round() as u8));
+        }
     }
 }
 
@@ -915,6 +993,14 @@ fn draw_icon(pixels: &mut [u8], width: u32, height: u32, scale: f64, kind: IconK
     let y0 = y * scale;
     let s = size * scale;
     match kind {
+        IconKind::Brand => {
+            let outline = |pixels: &mut [u8], pts: &[(f64,f64)], ink| {
+                for pair in pts.windows(2) { line(pixels,width,height,x0+s*pair[0].0,y0+s*pair[0].1,x0+s*pair[1].0,y0+s*pair[1].1,stroke,ink); }
+            };
+            outline(pixels, &[(0.07,0.18),(0.68,0.07),(0.78,0.69),(0.18,0.8),(0.07,0.18)], color);
+            fill_rect(pixels,width,height,scale,x+size*0.29,y+size*0.25,size*0.63,size*0.63,color);
+            outline(pixels, &[(0.42,0.56),(0.55,0.69),(0.79,0.41)], crate::theme::SURFACE);
+        }
         IconKind::Folder => {
             line(pixels, width, height, x0 + s * 0.1, y0 + s * 0.35, x0 + s * 0.4, y0 + s * 0.35, stroke, color);
             line(pixels, width, height, x0 + s * 0.1, y0 + s * 0.35, x0 + s * 0.1, y0 + s * 0.8, stroke, color);
@@ -947,22 +1033,16 @@ fn draw_icon(pixels: &mut [u8], width: u32, height: u32, scale: f64, kind: IconK
 }
 
 fn line(pixels: &mut [u8], width: u32, height: u32, x0: f64, y0: f64, x1: f64, y1: f64, stroke: f64, color: Srgb) {
-    let steps = (x1 - x0).hypot(y1 - y0).ceil().max(1.0) as i32;
-    for step in 0..=steps {
-        let t = f64::from(step) / f64::from(steps);
-        let x = x0 + (x1 - x0) * t;
-        let y = y0 + (y1 - y0) * t;
-        let radius = stroke * 0.5;
-        let min_x = (x - radius).floor() as i32;
-        let max_x = (x + radius).ceil() as i32;
-        let min_y = (y - radius).floor() as i32;
-        let max_y = (y + radius).ceil() as i32;
-        for py in min_y..=max_y {
-            for px in min_x..=max_x {
-                if px >= 0 && py >= 0 && (px as u32) < width && (py as u32) < height {
-                    blend(pixels, width, px as u32, py as u32, color);
-                }
-            }
+    let radius = stroke * 0.5;
+    let dx = x1 - x0;
+    let dy = y1 - y0;
+    let length_squared = dx * dx + dy * dy;
+    for py in ((y0.min(y1) - radius - 1.0).floor() as i32).max(0)..((y0.max(y1) + radius + 1.0).ceil() as i32).min(height as i32) {
+        for px in ((x0.min(x1) - radius - 1.0).floor() as i32).max(0)..((x0.max(x1) + radius + 1.0).ceil() as i32).min(width as i32) {
+            let (x, y) = (px as f64 + 0.5 - x0, py as f64 + 0.5 - y0);
+            let t = ((x * dx + y * dy) / length_squared.max(f64::EPSILON)).clamp(0.0, 1.0);
+            let coverage = (radius + 0.5 - (x - t * dx).hypot(y - t * dy)).clamp(0.0, 1.0);
+            blend(pixels, width, px as u32, py as u32, color.with_alpha((coverage * f64::from(color.alpha)).round() as u8));
         }
     }
 }
@@ -1001,7 +1081,11 @@ fn draw_text(
             shape_text(&mut buffer, font_system, &format!("{}…", &text.text[..ends[low]]));
         }
     }
-    let x = (text.x * scale).round() as i32;
+    let center_offset = if text.centered {
+        let line_width = buffer.layout_runs().map(|run| run.line_w).fold(0.0_f32, f32::max) as f64;
+        (text.max_width.unwrap_or(0.0) * scale - line_width).max(0.0) / 2.0
+    } else { 0.0 };
+    let x = (text.x * scale + center_offset).round() as i32;
     let y = (text.y * scale).round() as i32;
     let right = text.max_width.map_or(width as i32, |limit| ((text.x + limit) * scale).round() as i32).min(width as i32);
     let color = text.color;
