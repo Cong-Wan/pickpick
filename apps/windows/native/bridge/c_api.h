@@ -1,6 +1,6 @@
-// version: 1.0
+// version: 1.1
 // author: wilbur
-// decription: similarityCore 的 C ABI 声明
+// decription: similarityCore 的 C ABI 声明与 RAW 显影输出约定
 
 #ifndef PICKPICK_C_API_H
 #define PICKPICK_C_API_H
@@ -133,7 +133,7 @@ PICKPICK_API int pickpick_result_copy_fingerprint(const pickpick_analyze_handle*
  * width/height 是按 max_long_edge 缩小后的交付尺寸；source_* 是缩小前的传感器尺寸。
  * max_long_edge <= 0 表示不缩小。
  * 成功时 *out_rgba 由调用方用 pickpick_raw_display_free 释放。
- * out_path：0 为 CPU，1 为 CUDA。
+ * out_path：0 为 CPU，1 为 CUDA。失败时像素为空、尺寸为 0、out_path 为 -1。
  * 返回 0 成功，1 显影失败，2 参数不合法，4 内存不足，6 未知失败。
  * error 可空；非空时写入失败原因，不含“内嵌预览”。
  */

@@ -1,6 +1,6 @@
-# version: 1.0
+# version: 1.1
 # author: wilbur
-# decription: Windows x64 MSVC 构建 similarityCore、CUDA 近邻与 RAW 显影
+# decription: Windows x64 MSVC 构建 similarityCore、CUDA 近邻与 RAW 显影并校验 JPEG SIMD
 
 cmake_minimum_required(VERSION 3.20)
 
@@ -51,7 +51,7 @@ endif()
 set(PICKPICK_LIBJPEG_SRC "" CACHE PATH "libjpeg-turbo source headers")
 set(PICKPICK_LIBJPEG_INCLUDE "" CACHE PATH "libjpeg-turbo generated headers")
 set(PICKPICK_LIBJPEG_LIB "${PICKPICK_OPENCV_WIN}/x64/vc17/staticlib/libjpeg-turbo.lib" CACHE FILEPATH "libjpeg-turbo 静态库")
-foreach(_required "${PICKPICK_LIBJPEG_LIB}" "${PICKPICK_LIBJPEG_INCLUDE}/jconfig.h" "${PICKPICK_LIBJPEG_SRC}/jpeglib.h" "${PICKPICK_LIBJPEG_SRC}/jmorecfg.h")
+foreach(_required "${PICKPICK_LIBJPEG_LIB}" "${PICKPICK_LIBJPEG_INCLUDE}/jconfig.h" "${PICKPICK_LIBJPEG_INCLUDE}/jconfigint.h" "${PICKPICK_LIBJPEG_SRC}/jpeglib.h" "${PICKPICK_LIBJPEG_SRC}/jmorecfg.h")
     if(NOT EXISTS "${_required}" OR IS_DIRECTORY "${_required}")
         message(FATAL_ERROR "缺少 libjpeg-turbo 3.1.2 依赖：${_required}")
     endif()
@@ -59,6 +59,11 @@ endforeach()
 file(STRINGS "${PICKPICK_LIBJPEG_INCLUDE}/jconfig.h" _jpegVersion REGEX "^#define LIBJPEG_TURBO_VERSION_NUMBER +3001002$")
 if(NOT _jpegVersion)
     message(FATAL_ERROR "PICKPICK_LIBJPEG_INCLUDE 必须包含 libjpeg-turbo 3.1.2 配置头")
+endif()
+file(STRINGS "${PICKPICK_LIBJPEG_INCLUDE}/jconfig.h" _jpegSimd REGEX "^#define WITH_SIMD 1$")
+file(STRINGS "${PICKPICK_LIBJPEG_INCLUDE}/jconfigint.h" _jpegTls REGEX "^#define THREAD_LOCAL +__declspec\\(thread\\)")
+if(NOT _jpegSimd OR NOT _jpegTls)
+    message(FATAL_ERROR "PICKPICK_LIBJPEG_INCLUDE 必须启用 NASM SIMD 与 MSVC 线程局部分派")
 endif()
 
 set(PICKPICK_BRIDGE_SOURCES

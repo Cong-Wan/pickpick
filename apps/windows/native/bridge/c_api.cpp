@@ -1,6 +1,6 @@
-// version: 1.0
+// version: 1.1
 // author: wilbur
-// decription: 把照片清单交给 similarityCore 并按错误码 1 到 6 返回
+// decription: 把照片清单交给 similarityCore 并按错误码 1 到 6 返回，RAW 显影失败时清空输出元数据
 
 #include "c_api.h"
 
@@ -793,6 +793,16 @@ int pickpick_raw_display_develop(const char* utf8Path, int maxLongEdge, std::uin
     if (outHeight != nullptr) {
         *outHeight = 0;
     }
+    if (outSourceWidth != nullptr) {
+        *outSourceWidth = 0;
+    }
+    if (outSourceHeight != nullptr) {
+        *outSourceHeight = 0;
+    }
+    if (outPath != nullptr) {
+        *outPath = -1;
+    }
+    copyText("", error, errorCapacity);
     if (utf8Path == nullptr || utf8Path[0] == '\0' || outRgba == nullptr || outWidth == nullptr || outHeight == nullptr) {
         copyText("显影参数不合法", error, errorCapacity);
         return 2;

@@ -1,9 +1,10 @@
-# version: 1.1
+# version: 1.2
 # author: wilbur
-# decription: Local builds, research files and per-user IDE state
+# decription: Local builds, Windows dependency archives, research files and per-user IDE state
 
 /.build/
 /.tmp/
+/third_party/windows/*.tar.gz
 /apps/windows/target/
 /apps/windows/pack/dist/
 /windows/target/

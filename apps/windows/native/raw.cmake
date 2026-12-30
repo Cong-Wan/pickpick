@@ -1,6 +1,6 @@
-# version: 1.0
+# version: 1.1
 # author: wilbur
-# decription: 把 LibRaw 拆包和 pickpick-raw-cuda-v1 显影接到 Windows 构建
+# decription: 把 LibRaw 0.22.3 拆包与 pickpick-raw-cuda-v1 显影接到 Windows 构建
 
 # native/CMakeLists.txt 在 pickpickBridge 之后 include 本文件。
 # 单独构建检查时，外层先 project(... LANGUAGES CXX CUDA) 再 include 本文件。
@@ -27,13 +27,13 @@ endif()
 set(PICKPICK_LIBRAW_LIB "${PICKPICK_LIBRAW_ROOT}/lib/libraw_static.lib")
 foreach(_required "${PICKPICK_LIBRAW_LIB}" "${PICKPICK_LIBRAW_ROOT}/include/libraw/libraw.h" "${PICKPICK_LIBRAW_ROOT}/include/libraw/libraw_version.h")
     if(NOT EXISTS "${_required}" OR IS_DIRECTORY "${_required}")
-        message(FATAL_ERROR "缺少 LibRaw 0.21.4 依赖：${_required}")
+        message(FATAL_ERROR "缺少 LibRaw 0.22.3 依赖：${_required}")
     endif()
 endforeach()
-foreach(_part "MAJOR_VERSION 0" "MINOR_VERSION 21" "PATCH_VERSION 4")
+foreach(_part "MAJOR_VERSION 0" "MINOR_VERSION 22" "PATCH_VERSION 3")
     file(STRINGS "${PICKPICK_LIBRAW_ROOT}/include/libraw/libraw_version.h" _rawVersion REGEX "^#define LIBRAW_${_part}$")
     if(NOT _rawVersion)
-        message(FATAL_ERROR "PICKPICK_LIBRAW_ROOT 必须包含 LibRaw 0.21.4")
+        message(FATAL_ERROR "PICKPICK_LIBRAW_ROOT 必须包含 LibRaw 0.22.3")
     endif()
 endforeach()
 

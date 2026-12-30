@@ -1,6 +1,6 @@
-// version: 1.0
+// version: 1.1
 // author: wilbur
-// decription: Windows JPEG 解码、RAW 内嵌预览与 pickpick-raw-cuda-v1
+// decription: Windows JPEG 解码与方向缩放、RAW 内嵌预览与 pickpick-raw-cuda-v1
 
 #include "win_image_source.h"
 
@@ -358,45 +358,26 @@ std::optional<int> jpegOrientation(const std::uint8_t* data, std::size_t size) {
     return std::nullopt;
 }
 
-void transpose(const std::uint8_t* source, int width, int height, std::uint8_t* destination) {
-    for (int y = 0; y < height; ++y) {
-        for (int x = 0; x < width; ++x) {
-            const std::size_t from = (static_cast<std::size_t>(y) * static_cast<std::size_t>(width) + static_cast<std::size_t>(x)) * 3;
-            const std::size_t to = (static_cast<std::size_t>(x) * static_cast<std::size_t>(height) + static_cast<std::size_t>(y)) * 3;
-            destination[to] = source[from];
-            destination[to + 1] = source[from + 1];
-            destination[to + 2] = source[from + 2];
-        }
-    }
-}
-
 std::vector<std::uint8_t> orientRgb(std::vector<std::uint8_t> rgb, int& width, int& height, int orientation) {
     if (orientation <= 1 || orientation > 8) {
         return rgb;
     }
-    std::vector<std::uint8_t> swapped(rgb.size());
     if (jpegOrientationTransposes(orientation)) {
-        transpose(rgb.data(), width, height, swapped.data());
+        std::vector<std::uint8_t> swapped(rgb.size());
+        cv::Mat source(height, width, CV_8UC3, rgb.data());
+        cv::Mat destination(width, height, CV_8UC3, swapped.data());
+        cv::transpose(source, destination);
         std::swap(width, height);
         rgb.swap(swapped);
     }
     const bool flipX = jpegOrientationFlipsHorizontally(orientation) != 0;
     const bool flipY = jpegOrientationFlipsVertically(orientation) != 0;
-    if (!flipX && !flipY) {
-        return rgb;
+    if (flipX || flipY) {
+        cv::Mat pixels(height, width, CV_8UC3, rgb.data());
+        const int flipCode = flipX ? (flipY ? -1 : 1) : 0;
+        cv::flip(pixels, pixels, flipCode);
     }
-    for (int y = 0; y < height; ++y) {
-        for (int x = 0; x < width; ++x) {
-            const int fromX = flipX ? width - 1 - x : x;
-            const int fromY = flipY ? height - 1 - y : y;
-            const std::size_t from = (static_cast<std::size_t>(fromY) * static_cast<std::size_t>(width) + static_cast<std::size_t>(fromX)) * 3;
-            const std::size_t to = (static_cast<std::size_t>(y) * static_cast<std::size_t>(width) + static_cast<std::size_t>(x)) * 3;
-            swapped[to] = rgb[from];
-            swapped[to + 1] = rgb[from + 1];
-            swapped[to + 2] = rgb[from + 2];
-        }
-    }
-    return swapped;
+    return rgb;
 }
 
 std::vector<std::uint8_t> decodeJpeg(const std::uint8_t* data, std::size_t size, int& width, int& height,

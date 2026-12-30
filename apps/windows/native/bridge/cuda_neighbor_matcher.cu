@@ -1,6 +1,6 @@
-// version: 1.0
+// version: 1.2
 // author: wilbur
-// decription: neighborMatcher 的 CUDA searchPair，双向平方 L2，前 8 名加第 9 名边界
+// decription: neighborMatcher 的 CUDA 距离矩阵、双向 top9、显存工作区复用与取消处理
 
 #include "cuda_neighbor_matcher.h"
 
@@ -15,14 +15,15 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
-#include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstdio>
 #include <cstring>
 #include <deque>
-#include <functional>
 #include <limits>
+#include <memory>
 #include <mutex>
+#include <new>
 #include <string>
 #include <thread>
 #include <utility>
@@ -38,76 +39,117 @@ constexpr int kColumns = 128;
 constexpr int kKept = 8;
 constexpr int kRanked = 9;
 constexpr int kQueueDepth = 2;
-constexpr unsigned long long kMinimumFreeBytes = 32ull * 1024ull * 1024ull;
+constexpr std::size_t kMinimumFreeBytes = 32ull * 1024ull * 1024ull;
+constexpr std::size_t kMaximumWorkspaceBytes = 64ull * 1024ull * 1024ull;
+constexpr int kTileRows = 8;
+constexpr int kTileColumns = 32;
+constexpr int kSelectionThreads = 128;
+constexpr int kWarpSize = 32;
 
-__host__ __device__ float squaredL2(const float* left, const float* right) {
-    float s0 = 0.0f;
-    float s1 = 0.0f;
-    float s2 = 0.0f;
-    float s3 = 0.0f;
-    float s4 = 0.0f;
-    float s5 = 0.0f;
-    float s6 = 0.0f;
-    float s7 = 0.0f;
-    for (int offset = 0; offset < kColumns; offset += 8) {
-        const float d0 = left[offset + 0] - right[offset + 0];
-        const float d1 = left[offset + 1] - right[offset + 1];
-        const float d2 = left[offset + 2] - right[offset + 2];
-        const float d3 = left[offset + 3] - right[offset + 3];
-        const float d4 = left[offset + 4] - right[offset + 4];
-        const float d5 = left[offset + 5] - right[offset + 5];
-        const float d6 = left[offset + 6] - right[offset + 6];
-        const float d7 = left[offset + 7] - right[offset + 7];
-        s0 += d0 * d0;
-        s1 += d1 * d1;
-        s2 += d2 * d2;
-        s3 += d3 * d3;
-        s4 += d4 * d4;
-        s5 += d5 * d5;
-        s6 += d6 * d6;
-        s7 += d7 * d7;
+struct rankedCandidate {
+    int index;
+    float distance;
+};
+
+// Each thread computes one matrix entry. Descriptor tiles are loaded once
+// per block into padded shared arrays, with adjacent threads reading adjacent
+// training rows. Preserve the original eight ordered float accumulators.
+__global__ void distanceMatrix(const float* first, int firstRows, const float* second, int secondRows, float* matrix) {
+    __shared__ float firstTile[kColumns][kTileRows + 1];
+    __shared__ float secondTile[kColumns][kTileColumns + 1];
+    const int firstBase = static_cast<int>(blockIdx.y) * kTileRows;
+    const int secondBase = static_cast<int>(blockIdx.x) * kTileColumns;
+    const int thread = static_cast<int>(threadIdx.y) * kTileColumns + static_cast<int>(threadIdx.x);
+    constexpr int threads = kTileRows * kTileColumns;
+    for (int item = thread; item < kTileRows * kColumns; item += threads) {
+        const int row = item / kColumns;
+        const int column = item % kColumns;
+        firstTile[column][row] = firstBase + row < firstRows ? first[(firstBase + row) * kColumns + column] : 0.0f;
     }
-    return ((s0 + s1) + (s2 + s3)) + ((s4 + s5) + (s6 + s7));
-}
-
-__global__ void searchTop9(const float* query, int queryRows, const float* train, int trainRows, int* indices, float* distances) {
-    const int row = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
-    if (row >= queryRows) {
+    for (int item = thread; item < kTileColumns * kColumns; item += threads) {
+        const int row = item / kColumns;
+        const int column = item % kColumns;
+        secondTile[column][row] = secondBase + row < secondRows ? second[(secondBase + row) * kColumns + column] : 0.0f;
+    }
+    __syncthreads();
+    const int row = firstBase + static_cast<int>(threadIdx.y);
+    const int col = secondBase + static_cast<int>(threadIdx.x);
+    if (row >= firstRows || col >= secondRows) {
         return;
     }
-    float bestDistance[kRanked];
-    int bestIndex[kRanked];
-    for (int slot = 0; slot < kRanked; ++slot) {
-        bestDistance[slot] = INFINITY;
-        bestIndex[slot] = -1;
+    float sums[8] = {};
+#pragma unroll
+    for (int offset = 0; offset < kColumns; offset += 8) {
+#pragma unroll
+        for (int lane = 0; lane < 8; ++lane) {
+            const float delta = firstTile[offset + lane][threadIdx.y] - secondTile[offset + lane][threadIdx.x];
+            sums[lane] += delta * delta;
+        }
     }
-    const float* queryRow = query + static_cast<std::size_t>(row) * kColumns;
-    for (int trainRow = 0; trainRow < trainRows; ++trainRow) {
-        const float distance = squaredL2(queryRow, train + static_cast<std::size_t>(trainRow) * kColumns);
-        if (!isfinite(distance)) {
+    matrix[static_cast<std::size_t>(row) * secondRows + col] =
+        ((sums[0] + sums[1]) + (sums[2] + sums[3])) + ((sums[4] + sums[5]) + (sums[6] + sums[7]));
+}
+
+__device__ bool rankedBefore(const rankedCandidate& left, const rankedCandidate& right) {
+    return left.index >= 0 && (right.index < 0 || left.distance < right.distance ||
+                              (left.distance == right.distance && left.index < right.index));
+}
+
+// A warp owns a query in either direction. Each lane maintains its local
+// top nine, then the warp merges the lists with the same tie-breaking rule.
+__global__ void selectTop9(const float* matrix, int firstRows, int secondRows, rankedCandidate* output) {
+    const int row = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x) / kWarpSize;
+    if (row >= firstRows + secondRows) {
+        return;
+    }
+    const int lane = static_cast<int>(threadIdx.x) % kWarpSize;
+    const bool forward = row < firstRows;
+    const int query = forward ? row : row - firstRows;
+    const int trainRows = forward ? secondRows : firstRows;
+    rankedCandidate best[kRanked];
+#pragma unroll
+    for (int slot = 0; slot < kRanked; ++slot) {
+        best[slot] = {-1, INFINITY};
+    }
+    for (int train = lane; train < trainRows; train += kWarpSize) {
+        const std::size_t offset = forward ? static_cast<std::size_t>(query) * secondRows + train :
+                                             static_cast<std::size_t>(train) * secondRows + query;
+        rankedCandidate next = {train, matrix[offset]};
+        if (!isfinite(next.distance) || !rankedBefore(next, best[kRanked - 1])) {
             continue;
         }
-        int position = kRanked;
+#pragma unroll
         for (int slot = 0; slot < kRanked; ++slot) {
-            if (bestIndex[slot] < 0 || distance < bestDistance[slot] ||
-                (distance == bestDistance[slot] && trainRow < bestIndex[slot])) {
-                position = slot;
-                break;
+            if (rankedBefore(next, best[slot])) {
+                const rankedCandidate previous = best[slot];
+                best[slot] = next;
+                next = previous;
             }
-        }
-        if (position < kRanked) {
-            for (int slot = kRanked - 1; slot > position; --slot) {
-                bestDistance[slot] = bestDistance[slot - 1];
-                bestIndex[slot] = bestIndex[slot - 1];
-            }
-            bestDistance[position] = distance;
-            bestIndex[position] = trainRow;
         }
     }
+    constexpr unsigned mask = 0xffffffffu;
+#pragma unroll
     for (int slot = 0; slot < kRanked; ++slot) {
-        const std::size_t offset = static_cast<std::size_t>(row) * kRanked + static_cast<std::size_t>(slot);
-        indices[offset] = bestIndex[slot];
-        distances[offset] = bestDistance[slot];
+        rankedCandidate winner = best[0];
+#pragma unroll
+        for (int offset = kWarpSize / 2; offset > 0; offset /= 2) {
+            const rankedCandidate other = {__shfl_down_sync(mask, winner.index, offset),
+                                           __shfl_down_sync(mask, winner.distance, offset)};
+            if (rankedBefore(other, winner)) {
+                winner = other;
+            }
+        }
+        const int winningIndex = __shfl_sync(mask, winner.index, 0);
+        if (lane == 0) {
+            output[static_cast<std::size_t>(row) * kRanked + slot] = winner;
+        }
+        if (winningIndex >= 0 && best[0].index == winningIndex) {
+#pragma unroll
+            for (int next = 0; next < kRanked - 1; ++next) {
+                best[next] = best[next + 1];
+            }
+            best[kRanked - 1] = {-1, INFINITY};
+        }
     }
 }
 
@@ -245,16 +287,92 @@ bool cudaFailed(cudaError_t status, const char* step, std::string& error) {
     return true;
 }
 
-struct deviceMemory {
+struct workspaceLayout {
+    std::size_t firstFloats = 0;
+    std::size_t secondFloats = 0;
+    std::size_t matrixFloats = 0;
+    std::size_t rankCount = 0;
+
+    std::size_t bytes() const {
+        return (firstFloats + secondFloats + matrixFloats) * sizeof(float) + rankCount * sizeof(rankedCandidate);
+    }
+};
+
+bool makeLayout(int firstRows, int secondRows, workspaceLayout& layout) {
+    if (firstRows < 0 || secondRows < 0) {
+        return false;
+    }
+    const std::size_t rows = static_cast<std::size_t>(firstRows) + secondRows;
+    constexpr std::size_t bytesPerRow = kColumns * sizeof(float) + kRanked * sizeof(rankedCandidate);
+    // Bound both factors before multiplying, including the CUDA grid y
+    // dimension (firstRows / kTileRows) and int descriptor offsets.
+    if (rows > kMaximumWorkspaceBytes / bytesPerRow) {
+        return false;
+    }
+    layout.firstFloats = static_cast<std::size_t>(firstRows) * kColumns;
+    layout.secondFloats = static_cast<std::size_t>(secondRows) * kColumns;
+    layout.matrixFloats = static_cast<std::size_t>(firstRows) * secondRows;
+    layout.rankCount = rows * kRanked;
+    return layout.bytes() <= kMaximumWorkspaceBytes;
+}
+
+#ifdef PICKPICK_CUDA_NEIGHBOR_CHECK
+// Only the separately compiled native check can observe these real stages or
+// restrict the workspace. The application build has no test controls.
+enum class checkStage { queueFull = 0, uploaded = 1, kernelsSubmitted = 2, readbackSubmitted = 3 };
+void (*checkStageHook)(int, const pickpick::similarity::cancelToken*) noexcept = nullptr;
+std::size_t checkWorkspaceLimit = kMaximumWorkspaceBytes;
+#endif
+
+struct deviceWorkspace {
     void* pointer = nullptr;
-    ~deviceMemory() {
+    std::size_t capacity = 0;
+
+    ~deviceWorkspace() {
         if (pointer != nullptr) {
             cudaFree(pointer);
         }
     }
-    deviceMemory() = default;
-    deviceMemory(const deviceMemory&) = delete;
-    deviceMemory& operator=(const deviceMemory&) = delete;
+    deviceWorkspace() = default;
+    deviceWorkspace(const deviceWorkspace&) = delete;
+    deviceWorkspace& operator=(const deviceWorkspace&) = delete;
+
+    cudaError_t reserve(std::size_t bytes) {
+#ifdef PICKPICK_CUDA_NEIGHBOR_CHECK
+        if (bytes > checkWorkspaceLimit) {
+            return cudaErrorMemoryAllocation;
+        }
+#endif
+        if (bytes <= capacity) {
+            return cudaSuccess;
+        }
+        const std::size_t preferred = std::max(bytes, std::min(capacity * 2, kMaximumWorkspaceBytes));
+        // The worker has drained its stream. Release the old allocation
+        // before growing, so old and new matrices never coexist.
+        if (pointer != nullptr) {
+            const cudaError_t released = cudaFree(pointer);
+            if (released != cudaSuccess) {
+                return released;
+            }
+            pointer = nullptr;
+            capacity = 0;
+        }
+        std::size_t freeBytes = 0;
+        std::size_t totalBytes = 0;
+        const cudaError_t memory = cudaMemGetInfo(&freeBytes, &totalBytes);
+        if (memory != cudaSuccess) {
+            return memory;
+        }
+        if (freeBytes < kMinimumFreeBytes || bytes > freeBytes - kMinimumFreeBytes) {
+            return cudaErrorMemoryAllocation;
+        }
+        const std::size_t allocation = std::min(preferred, freeBytes - kMinimumFreeBytes);
+        const cudaError_t allocated = cudaMalloc(&pointer, allocation);
+        if (allocated == cudaSuccess) {
+            capacity = allocation;
+        }
+        return allocated;
+    }
 };
 
 std::vector<float> packDescriptors(const pickpick::similarity::descriptorView& view) {
@@ -281,7 +399,7 @@ void fillEmptyDirection(pickpick::similarity::neighborDirectionResult& direction
     direction.boundaryDistanceSquared.assign(static_cast<std::size_t>(safeRows), std::numeric_limits<float>::infinity());
 }
 
-pickpick::similarity::neighborDirectionResult convertDirection(const int* indices, const float* distances, int rows, int trainRows) {
+pickpick::similarity::neighborDirectionResult convertDirection(const rankedCandidate* ranks, int rows, int trainRows) {
     pickpick::similarity::neighborDirectionResult direction;
     direction.rows = rows;
     direction.trainRows = trainRows;
@@ -295,31 +413,192 @@ pickpick::similarity::neighborDirectionResult convertDirection(const int* indice
                 direction.candidates[static_cast<std::size_t>(row) * kKept + static_cast<std::size_t>(slot)];
             if (slot < direction.candidateCount) {
                 const std::size_t offset = static_cast<std::size_t>(row) * kRanked + static_cast<std::size_t>(slot);
-                candidate.index = indices[offset];
-                candidate.distanceSquared = distances[offset];
+                candidate.index = ranks[offset].index;
+                candidate.distanceSquared = ranks[offset].distance;
             } else {
                 candidate.index = -1;
                 candidate.distanceSquared = 0.0f;
             }
         }
         direction.boundaryDistanceSquared[static_cast<std::size_t>(row)] =
-            hasBoundary ? distances[static_cast<std::size_t>(row) * kRanked + 8] : std::numeric_limits<float>::infinity();
+            hasBoundary ? ranks[static_cast<std::size_t>(row) * kRanked + kKept].distance : std::numeric_limits<float>::infinity();
     }
     return direction;
 }
 
 class cudaNeighborMatcher final : public pickpick::similarity::neighborMatcher {
+    using cancelToken = pickpick::similarity::cancelToken;
+    using neighborPairResult = pickpick::similarity::neighborPairResult;
+    using descriptorView = pickpick::similarity::descriptorView;
+
 public:
     explicit cudaNeighborMatcher(std::string& failure) {
         worker_ = std::thread([this]() { threadMain(); });
-        std::unique_lock<std::mutex> lock(mutex_);
-        ready_.wait(lock, [this]() { return initDone_; });
-        if (!initOk_) {
-            failure = initReason_.empty() ? "CUDA \u8fd1\u90bb\u641c\u7d22\u540e\u7aef\u4e0d\u53ef\u7528" : initReason_;
+        try {
+            std::unique_lock<std::mutex> lock(mutex_);
+            ready_.wait(lock, [this]() { return initDone_; });
+            if (!initOk_) {
+                failure = initReason_;
+            }
+        } catch (...) {
+            stopWorker();
+            throw;
         }
     }
 
-    ~cudaNeighborMatcher() override {
+    ~cudaNeighborMatcher() override { stopWorker(); }
+
+    std::string backendName() const override { return "cuda"; }
+    std::string backendVersion() const override { return "cuda-l2-topk8-v2"; }
+    std::string shaderSource() const override { return "nvcc-fatbin"; }
+    std::string deviceName() const override { return deviceName_; }
+
+    bool searchPair(const descriptorView& first, const descriptorView& second,
+                    const cancelToken* cancel, neighborPairResult& result) override {
+        result = {};
+        if (isCancelled(cancel)) {
+            result.cancelled = true;
+            return false;
+        }
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (unavailableLocked(result)) {
+                return false;
+            }
+        }
+        if (first.rows < 0 || second.rows < 0) {
+            result.error = "CUDA \u8fd1\u90bb\u8f93\u5165\u63cf\u8ff0\u5b50\u65e0\u6548";
+            return false;
+        }
+        if (first.rows < 2 || second.rows < 2) {
+            try {
+                fillEmptyDirection(result.forward, first.rows, second.rows);
+                fillEmptyDirection(result.backward, second.rows, first.rows);
+            } catch (const std::bad_alloc&) {
+                result = {};
+                result.error = "CUDA host OOM";
+                return false;
+            }
+            if (isCancelled(cancel)) {
+                clearCancelled(result);
+                return false;
+            }
+            result.succeeded = true;
+            return true;
+        }
+        workspaceLayout layout;
+        if (!makeLayout(first.rows, second.rows, layout)) {
+            result.error = "CUDA \u8fd1\u90bb\u8f93\u5165\u65e0\u6548\u6216\u8d85\u8fc7\u663e\u5b58\u989d\u5ea6";
+            return false;
+        }
+        if (!validView(first) || !validView(second)) {
+            result.error = "CUDA \u8fd1\u90bb\u8f93\u5165\u63cf\u8ff0\u5b50\u6216\u884c\u6b65\u957f\u65e0\u6548";
+            return false;
+        }
+
+        std::shared_ptr<pairJob> job;
+        try {
+            job = std::make_shared<pairJob>();
+            job->first = packDescriptors(first);
+            job->second = packDescriptors(second);
+            job->firstRows = first.rows;
+            job->secondRows = second.rows;
+            job->layout = layout;
+            job->cancel = cancel;
+            std::unique_lock<std::mutex> lock(mutex_);
+            while (!stopping_ && !broken_ && inflight_ >= kQueueDepth && !isCancelled(cancel)) {
+#ifdef PICKPICK_CUDA_NEIGHBOR_CHECK
+                if (checkStageHook) checkStageHook(static_cast<int>(checkStage::queueFull), cancel);
+#endif
+                space_.wait_for(lock, std::chrono::milliseconds(5));
+            }
+            if (isCancelled(cancel)) {
+                result.cancelled = true;
+                return false;
+            }
+            if (unavailableLocked(result)) {
+                return false;
+            }
+            jobs_.push_back(job);
+            ++inflight_;
+        } catch (const std::bad_alloc&) {
+            // Packing, construction and queue growth all precede acceptance.
+            result.error = "CUDA host OOM";
+            return false;
+        }
+        work_.notify_one();
+
+        {
+            std::unique_lock<std::mutex> lock(job->mutex);
+            job->readyCondition.wait(lock, [&job]() { return job->ready; });
+            result = std::move(job->value);
+        }
+        if (isCancelled(cancel)) {
+            clearCancelled(result);
+        }
+        return result.succeeded;
+    }
+
+private:
+    struct pairJob {
+        std::vector<float> first;
+        std::vector<float> second;
+        int firstRows = 0;
+        int secondRows = 0;
+        workspaceLayout layout;
+        const cancelToken* cancel = nullptr;
+        std::mutex mutex;
+        std::condition_variable readyCondition;
+        bool ready = false;
+        neighborPairResult value;
+    };
+
+    static bool isCancelled(const cancelToken* cancel) {
+        return cancel != nullptr && cancel->cancelled();
+    }
+
+    static void clearCancelled(neighborPairResult& result) {
+        result.forward = {};
+        result.backward = {};
+        result.succeeded = false;
+        result.cancelled = true;
+        result.error.clear();
+    }
+
+    static bool validView(const descriptorView& view) {
+        if (view.data == nullptr || view.columns != kColumns || view.rowStride < kColumns) {
+            return false;
+        }
+        const auto maxFloats = static_cast<std::size_t>(std::numeric_limits<std::ptrdiff_t>::max()) / sizeof(float);
+        return view.rowStride <= (maxFloats - kColumns) / static_cast<std::size_t>(view.rows - 1);
+    }
+
+    // Called with mutex_ held. The first device failure is stable for every
+    // waiter and future request to this matcher.
+    bool unavailableLocked(neighborPairResult& result) const {
+        if (broken_) {
+            result.error = brokenReason_;
+            return true;
+        }
+        if (stopping_) {
+            result.error = "CUDA \u8fd1\u90bb\u5df2\u5173\u95ed";
+            return true;
+        }
+        return false;
+    }
+
+    void markBroken(const char* reason) {
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (!broken_) {
+                std::snprintf(brokenReason_, sizeof(brokenReason_), "%s", reason && *reason ? reason : "CUDA neighbor failed");
+                broken_ = true;
+            }
+        }
+        space_.notify_all();
+    }
+
+    void stopWorker() {
         {
             std::lock_guard<std::mutex> lock(mutex_);
             stopping_ = true;
@@ -331,139 +610,31 @@ public:
         }
     }
 
-    std::string backendName() const override { return "cuda"; }
-    std::string backendVersion() const override { return "cuda-l2-topk8-v1"; }
-    std::string shaderSource() const override { return "nvcc-fatbin"; }
-    std::string deviceName() const override { return deviceName_; }
-
-    bool searchPair(const pickpick::similarity::descriptorView& first, const pickpick::similarity::descriptorView& second,
-                    const pickpick::similarity::cancelToken* cancel, pickpick::similarity::neighborPairResult& result) override {
-        result = pickpick::similarity::neighborPairResult{};
-        std::string broken;
-        if (isBroken(broken)) {
-            result.error = broken;
-            return false;
-        }
-        if (first.rows < 2 || second.rows < 2) {
-            if (first.rows < 0 || second.rows < 0) {
-                result.error = "CUDA \u8fd1\u90bb\u8f93\u5165\u63cf\u8ff0\u5b50\u65e0\u6548";
-                return false;
-            }
-            fillEmptyDirection(result.forward, first.rows, second.rows);
-            fillEmptyDirection(result.backward, second.rows, first.rows);
-            result.succeeded = true;
-            return true;
-        }
-        std::string reason;
-        if (invalidView(first, reason) || invalidView(second, reason)) {
-            result.error = reason;
-            return false;
-        }
-        if (cancel != nullptr && cancel->cancelled()) {
-            result.cancelled = true;
-            return false;
-        }
-
-        auto done = std::make_shared<jobDone>();
-        std::vector<float> packedFirst = packDescriptors(first);
-        std::vector<float> packedSecond = packDescriptors(second);
-        const int firstRows = first.rows;
-        const int secondRows = second.rows;
-        auto job = [this, done, packedFirst = std::move(packedFirst), packedSecond = std::move(packedSecond), firstRows, secondRows,
-                    cancel]() mutable {
-            pickpick::similarity::neighborPairResult local;
-            try {
-                runPair(packedFirst, packedSecond, firstRows, secondRows, cancel, local);
-            } catch (const std::exception& error) {
-                markBroken(error.what());
-                local = pickpick::similarity::neighborPairResult{};
-                local.error = error.what();
-            } catch (...) {
-                markBroken("CUDA \u8fd1\u90bb\u5de5\u4f5c\u7ebf\u7a0b\u5931\u8d25");
-                local = pickpick::similarity::neighborPairResult{};
-                local.error = "CUDA \u8fd1\u90bb\u5de5\u4f5c\u7ebf\u7a0b\u5931\u8d25";
-            }
-            {
-                std::lock_guard<std::mutex> lock(done->mutex);
-                done->value = std::move(local);
-                done->ready = true;
-            }
-            done->condition.notify_one();
-        };
-
-        {
-            std::unique_lock<std::mutex> lock(mutex_);
-            space_.wait(lock, [this]() { return stopping_ || inflight_ < kQueueDepth; });
-            if (stopping_) {
-                result.error = "CUDA \u8fd1\u90bb\u5df2\u5173\u95ed";
-                return false;
-            }
-            jobs_.push_back(std::move(job));
-            inflight_ += 1;
-            work_.notify_one();
-        }
-
-        {
-            std::unique_lock<std::mutex> lock(done->mutex);
-            done->condition.wait(lock, [&done]() { return done->ready; });
-            result = std::move(done->value);
-        }
-        return result.succeeded;
-    }
-
-private:
-    struct jobDone {
-        std::mutex mutex;
-        std::condition_variable condition;
-        bool ready = false;
-        pickpick::similarity::neighborPairResult value;
-    };
-
-    static bool invalidView(const pickpick::similarity::descriptorView& view, std::string& reason) {
-        if (view.data == nullptr || view.rows < 2 || view.columns != kColumns) {
-            reason = "CUDA \u8fd1\u90bb\u8f93\u5165\u63cf\u8ff0\u5b50\u65e0\u6548";
-            return true;
-        }
-        if (view.rowStride < static_cast<std::size_t>(kColumns)) {
-            reason = "CUDA \u8fd1\u90bb\u8f93\u5165\u884c\u6b65\u957f\u65e0\u6548";
-            return true;
-        }
-        return false;
-    }
-
-    bool isBroken(std::string& reason) const {
-        if (!broken_.load(std::memory_order_acquire)) {
-            return false;
-        }
-        std::lock_guard<std::mutex> lock(brokenMutex_);
-        reason = brokenReason_.empty() ? "CUDA \u8fd1\u90bb\u8bbe\u5907\u5df2\u5931\u8d25\uff0c\u672c\u8bf7\u6c42\u6539\u8d70 CPU" : brokenReason_;
-        return true;
-    }
-
-    void markBroken(const std::string& reason) {
-        {
-            std::lock_guard<std::mutex> lock(brokenMutex_);
-            if (brokenReason_.empty()) {
-                brokenReason_ = reason.empty() ? "CUDA \u8fd1\u90bb\u8bbe\u5907\u5df2\u5931\u8d25\uff0c\u672c\u8bf7\u6c42\u6539\u8d70 CPU" : reason;
-            }
-        }
-        broken_.store(true, std::memory_order_release);
-    }
-
     void threadMain() {
-        const deviceChoice choice = chooseDevice();
-        if (!choice.usable) {
-            publishInit(false, choice.failure);
-        } else if (cudaSetDevice(choice.ordinal) != cudaSuccess || cudaStreamCreate(&stream_) != cudaSuccess) {
-            publishInit(false, "CUDA \u6d41\u521b\u5efa\u5931\u8d25");
-        } else {
-            deviceName_ = choice.name;
-            ordinal_ = choice.ordinal;
-            publishInit(true, {});
+        try {
+            const deviceChoice choice = chooseDevice();
+            if (!choice.usable) {
+                publishInit(false, choice.failure.c_str());
+                return;
+            }
+            if (cudaSetDevice(choice.ordinal) != cudaSuccess || cudaStreamCreate(&stream_) != cudaSuccess) {
+                publishInit(false, "CUDA \u6d41\u521b\u5efa\u5931\u8d25");
+                return;
+            }
+            std::memcpy(deviceName_, choice.name, sizeof(deviceName_));
+            publishInit(true, "");
+        } catch (...) {
+            if (stream_ != nullptr) {
+                cudaStreamDestroy(stream_);
+                stream_ = nullptr;
+            }
+            publishInit(false, "CUDA neighbor initialization failed");
+            return;
         }
 
+        deviceWorkspace workspace;
         while (true) {
-            std::function<void()> job;
+            std::shared_ptr<pairJob> job;
             {
                 std::unique_lock<std::mutex> lock(mutex_);
                 work_.wait(lock, [this]() { return stopping_ || !jobs_.empty(); });
@@ -473,157 +644,190 @@ private:
                 job = std::move(jobs_.front());
                 jobs_.pop_front();
             }
-            try {
-                job();
-            } catch (const std::exception& error) {
-                markBroken(error.what());
-            } catch (...) {
-                markBroken("CUDA \u8fd1\u90bb\u5de5\u4f5c\u7ebf\u7a0b\u5931\u8d25");
-            }
-            {
-                std::lock_guard<std::mutex> lock(mutex_);
-                inflight_ -= 1;
-            }
-            space_.notify_one();
+            processJob(*job, workspace);
         }
-        if (stream_ != nullptr) {
-            cudaStreamDestroy(stream_);
-            stream_ = nullptr;
-        }
+        cudaStreamSynchronize(stream_);
+        cudaStreamDestroy(stream_);
+        stream_ = nullptr;
+        // workspace is destroyed here on the worker's selected CUDA device.
     }
 
-    void publishInit(bool ok, const std::string& reason) {
+    void publishInit(bool ok, const char* reason) {
         {
             std::lock_guard<std::mutex> lock(mutex_);
             initOk_ = ok;
-            initReason_ = reason;
+            std::snprintf(initReason_, sizeof(initReason_), "%s", reason && *reason ? reason : "CUDA neighbor initialization failed");
             initDone_ = true;
         }
         ready_.notify_all();
     }
 
-    bool upload(const std::vector<float>& host, deviceMemory& device, std::string& error) const {
-        if (cudaFailed(cudaMalloc(&device.pointer, host.size() * sizeof(float)), "\u5206\u914d", error)) {
-            return false;
+    // Every dequeued job reaches this completion path, including host result
+    // allocation failures. Error reporting itself must not strand a waiter.
+    void processJob(pairJob& job, deviceWorkspace& workspace) {
+        neighborPairResult local;
+        try {
+            runPair(job, workspace, local);
+        } catch (const std::exception& error) {
+            markBroken(error.what());
+        } catch (...) {
+            markBroken("CUDA neighbor worker failed");
         }
-        if (cudaFailed(cudaMemcpyAsync(device.pointer, host.data(), host.size() * sizeof(float), cudaMemcpyHostToDevice, stream_), "\u4e0a\u4f20",
-                       error)) {
+        if (isCancelled(job.cancel)) {
+            clearCancelled(local);
+        } else if (!local.succeeded) {
+            local.forward = {};
+            local.backward = {};
+            if (local.error.empty()) {
+                try {
+                    std::lock_guard<std::mutex> lock(mutex_);
+                    local.error = broken_ ? brokenReason_ : "CUDA neighbor failed";
+                } catch (const std::bad_alloc&) {
+                    local.error = "CUDA host OOM";
+                }
+            }
+        }
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            --inflight_;
+        }
+        space_.notify_all();
+        {
+            std::lock_guard<std::mutex> lock(job.mutex);
+            job.value = std::move(local);
+            job.ready = true;
+        }
+        job.readyCondition.notify_one();
+    }
+
+    // An async submission error may follow an earlier successful submission.
+    // Always drain the stream before returning or allocating/reporting errors.
+    bool finishPhase(cudaError_t submitted, const char* step, neighborPairResult& result) {
+        const cudaError_t synced = cudaStreamSynchronize(stream_);
+        if (synced != cudaSuccess) {
+            cudaDeviceSynchronize();
+        }
+        const cudaError_t status = submitted != cudaSuccess ? submitted : synced;
+        if (cudaFailed(status, step, result.error)) {
+            markBroken(result.error.c_str());
             return false;
         }
         return true;
     }
 
-    void runPair(const std::vector<float>& first, const std::vector<float>& second, int firstRows, int secondRows,
-                 const pickpick::similarity::cancelToken* cancel, pickpick::similarity::neighborPairResult& result) {
-        std::string broken;
-        if (isBroken(broken)) {
-            result.error = broken;
+    void runPair(const pairJob& job, deviceWorkspace& workspace, neighborPairResult& result) {
+        if (isCancelled(job.cancel)) {
+            result.cancelled = true;
             return;
         }
-        if (cudaSetDevice(ordinal_) != cudaSuccess) {
-            markBroken("CUDA \u8bbe\u5907\u65e0\u6cd5\u9009\u4e2d");
-            result.error = "CUDA \u8bbe\u5907\u65e0\u6cd5\u9009\u4e2d";
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (unavailableLocked(result)) {
+                return;
+            }
+        }
+        const workspaceLayout& layout = job.layout;
+        const cudaError_t reserved = workspace.reserve(layout.bytes());
+        if (cudaFailed(reserved, "\u5206\u914d", result.error)) {
+            markBroken(result.error.c_str());
             return;
         }
-        if (cancel != nullptr && cancel->cancelled()) {
+        static_assert(alignof(rankedCandidate) <= alignof(float));
+        float* first = static_cast<float*>(workspace.pointer);
+        float* second = first + layout.firstFloats;
+        float* matrix = second + layout.secondFloats;
+        auto* ranks = reinterpret_cast<rankedCandidate*>(matrix + layout.matrixFloats);
+        std::vector<rankedCandidate> hostRanks(layout.rankCount);
+        if (isCancelled(job.cancel)) {
             result.cancelled = true;
             return;
         }
 
-        deviceMemory firstDevice;
-        deviceMemory secondDevice;
-        deviceMemory forwardIndex;
-        deviceMemory forwardDistance;
-        deviceMemory backwardIndex;
-        deviceMemory backwardDistance;
-        std::string error;
-        if (!upload(first, firstDevice, error) || !upload(second, secondDevice, error)) {
-            markBroken(error);
-            result.error = error;
+        cudaError_t submitted = cudaMemcpyAsync(first, job.first.data(), layout.firstFloats * sizeof(float), cudaMemcpyHostToDevice, stream_);
+        if (submitted == cudaSuccess && !isCancelled(job.cancel)) {
+            submitted = cudaMemcpyAsync(second, job.second.data(), layout.secondFloats * sizeof(float), cudaMemcpyHostToDevice, stream_);
+        }
+        if (!finishPhase(submitted, "\u4e0a\u4f20", result)) {
             return;
         }
-        const std::size_t forwardSlots = static_cast<std::size_t>(firstRows) * kRanked;
-        const std::size_t backwardSlots = static_cast<std::size_t>(secondRows) * kRanked;
-        if (cudaFailed(cudaMalloc(&forwardIndex.pointer, forwardSlots * sizeof(int)), "\u5206\u914d", error) ||
-            cudaFailed(cudaMalloc(&forwardDistance.pointer, forwardSlots * sizeof(float)), "\u5206\u914d", error) ||
-            cudaFailed(cudaMalloc(&backwardIndex.pointer, backwardSlots * sizeof(int)), "\u5206\u914d", error) ||
-            cudaFailed(cudaMalloc(&backwardDistance.pointer, backwardSlots * sizeof(float)), "\u5206\u914d", error)) {
-            markBroken(error);
-            result.error = error;
-            return;
-        }
-        if (cancel != nullptr && cancel->cancelled()) {
+#ifdef PICKPICK_CUDA_NEIGHBOR_CHECK
+        if (checkStageHook) checkStageHook(static_cast<int>(checkStage::uploaded), job.cancel);
+#endif
+        if (isCancelled(job.cancel)) {
             result.cancelled = true;
             return;
         }
 
-        const int threads = 128;
-        const int forwardBlocks = (firstRows + threads - 1) / threads;
-        const int backwardBlocks = (secondRows + threads - 1) / threads;
-        searchTop9<<<forwardBlocks, threads, 0, stream_>>>(static_cast<const float*>(firstDevice.pointer), firstRows,
-                                                           static_cast<const float*>(secondDevice.pointer), secondRows,
-                                                           static_cast<int*>(forwardIndex.pointer),
-                                                           static_cast<float*>(forwardDistance.pointer));
-        searchTop9<<<backwardBlocks, threads, 0, stream_>>>(static_cast<const float*>(secondDevice.pointer), secondRows,
-                                                            static_cast<const float*>(firstDevice.pointer), firstRows,
-                                                            static_cast<int*>(backwardIndex.pointer),
-                                                            static_cast<float*>(backwardDistance.pointer));
-        const cudaError_t launched = cudaGetLastError();
-        const cudaError_t synced = launched == cudaSuccess ? cudaStreamSynchronize(stream_) : launched;
-        result.commandBuffers = 1;
-        result.dispatches = 2;
-        if (synced != cudaSuccess) {
-            error = std::string("CUDA \u8fd1\u90bb\u6267\u884c\u5931\u8d25: ") + cudaGetErrorString(synced);
-            markBroken(error);
-            result.error = error;
+        const dim3 threads(kTileColumns, kTileRows);
+        const dim3 blocks((job.secondRows + kTileColumns - 1) / kTileColumns, (job.firstRows + kTileRows - 1) / kTileRows);
+        distanceMatrix<<<blocks, threads, 0, stream_>>>(first, job.firstRows, second, job.secondRows, matrix);
+        submitted = cudaGetLastError();
+        if (submitted == cudaSuccess) {
+            result.commandBuffers = 1;
+            ++result.dispatches;
+            if (!isCancelled(job.cancel)) {
+                constexpr int rowsPerBlock = kSelectionThreads / kWarpSize;
+                const int selectionBlocks = (job.firstRows + job.secondRows + rowsPerBlock - 1) / rowsPerBlock;
+                selectTop9<<<selectionBlocks, kSelectionThreads, 0, stream_>>>(matrix, job.firstRows, job.secondRows, ranks);
+                submitted = cudaGetLastError();
+                if (submitted == cudaSuccess) ++result.dispatches;
+            }
+        }
+#ifdef PICKPICK_CUDA_NEIGHBOR_CHECK
+        if (checkStageHook) checkStageHook(static_cast<int>(checkStage::kernelsSubmitted), job.cancel);
+#endif
+        if (!finishPhase(submitted, "\u6267\u884c", result)) {
             return;
         }
-        if (cancel != nullptr && cancel->cancelled()) {
+        if (isCancelled(job.cancel)) {
             result.cancelled = true;
             return;
         }
 
-        std::vector<int> forwardIndices(forwardSlots);
-        std::vector<float> forwardDistances(forwardSlots);
-        std::vector<int> backwardIndices(backwardSlots);
-        std::vector<float> backwardDistances(backwardSlots);
-        if (cudaFailed(cudaMemcpy(forwardIndices.data(), forwardIndex.pointer, forwardSlots * sizeof(int), cudaMemcpyDeviceToHost), "\u56de\u8bfb",
-                       error) ||
-            cudaFailed(cudaMemcpy(forwardDistances.data(), forwardDistance.pointer, forwardSlots * sizeof(float), cudaMemcpyDeviceToHost),
-                       "\u56de\u8bfb", error) ||
-            cudaFailed(cudaMemcpy(backwardIndices.data(), backwardIndex.pointer, backwardSlots * sizeof(int), cudaMemcpyDeviceToHost), "\u56de\u8bfb",
-                       error) ||
-            cudaFailed(cudaMemcpy(backwardDistances.data(), backwardDistance.pointer, backwardSlots * sizeof(float), cudaMemcpyDeviceToHost),
-                       "\u56de\u8bfb", error)) {
-            markBroken(error);
-            result.error = error;
+        submitted = cudaMemcpyAsync(hostRanks.data(), ranks, layout.rankCount * sizeof(rankedCandidate), cudaMemcpyDeviceToHost, stream_);
+#ifdef PICKPICK_CUDA_NEIGHBOR_CHECK
+        if (checkStageHook) checkStageHook(static_cast<int>(checkStage::readbackSubmitted), job.cancel);
+#endif
+        if (!finishPhase(submitted, "\u56de\u8bfb", result)) {
             return;
         }
-        result.forward = convertDirection(forwardIndices.data(), forwardDistances.data(), firstRows, secondRows);
-        result.backward = convertDirection(backwardIndices.data(), backwardDistances.data(), secondRows, firstRows);
+        if (isCancelled(job.cancel)) {
+            result.cancelled = true;
+            return;
+        }
+        result.forward = convertDirection(hostRanks.data(), job.firstRows, job.secondRows);
+        result.backward = convertDirection(hostRanks.data() + static_cast<std::size_t>(job.firstRows) * kRanked, job.secondRows, job.firstRows);
         result.succeeded = true;
     }
 
-    std::string deviceName_;
-    int ordinal_ = 0;
+    char deviceName_[128] = {};
     cudaStream_t stream_ = nullptr;
-    std::atomic<bool> broken_{false};
-    mutable std::mutex brokenMutex_;
-    std::string brokenReason_;
     std::mutex mutex_;
     std::condition_variable ready_;
     std::condition_variable work_;
     std::condition_variable space_;
-    std::deque<std::function<void()>> jobs_;
+    std::deque<std::shared_ptr<pairJob>> jobs_;
     int inflight_ = 0;
     bool stopping_ = false;
+    bool broken_ = false;
+    char brokenReason_[512] = {};
     bool initDone_ = false;
     bool initOk_ = false;
-    std::string initReason_;
+    char initReason_[512] = {};
     std::thread worker_;
 };
 
 }  // namespace
+
+#ifdef PICKPICK_CUDA_NEIGHBOR_CHECK
+extern "C" void pickpick_cuda_check_set_stage_hook(void (*hook)(int, const pickpick::similarity::cancelToken*) noexcept) {
+    checkStageHook = hook;
+}
+
+extern "C" void pickpick_cuda_check_set_workspace_limit(std::size_t limit) {
+    checkWorkspaceLimit = limit;
+}
+#endif
 
 extern "C" int pickpick_cuda_device_usable(pickpick_cuda_probe_pod* out) {
     try {

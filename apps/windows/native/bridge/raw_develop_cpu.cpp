@@ -1,23 +1,29 @@
-// version: 1.0
+// version: 1.2
 // author: wilbur
-// decription: pickpick-raw-cuda-v1 的 CPU 显影，LibRaw 只拆包
+// decription: pickpick-raw-cuda-v1 的 CPU 显影，LibRaw 拆包、数据错误拒绝与有效画幅处理
 
 #include "raw_develop.h"
 
 #include "similarityCore/imageSource.h"
 
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
 #ifndef LIBRAW_NODLL
 #define LIBRAW_NODLL
 #endif
 #include "libraw/libraw.h"
 
-#define WIN32_LEAN_AND_MEAN
-#define NOMINMAX
 #include <windows.h>
 
 #include <atomic>
 #include <cstring>
+#include <limits>
 #include <mutex>
+#include <new>
 #include <stdexcept>
 #include <utility>
 
@@ -140,6 +146,37 @@ void developPrepared(const rawStage& stage, const std::uint16_t* samples, int st
     image.path = rawDevelopPath::cpu;
 }
 
+void checkRawStatus(int status, const char* message) {
+    if (status == LIBRAW_UNSUFFICIENT_MEMORY) {
+        throw std::bad_alloc();
+    }
+    if (status == LIBRAW_TOO_BIG) {
+        throw similarity::sourceError("RAW 超过解包或显影额度");
+    }
+    if (status != LIBRAW_SUCCESS) {
+        throw similarity::sourceError(std::string(message) + ": " + libraw_strerror(status));
+    }
+}
+
+// The CFA is an eight-row, two-column pattern. The black pattern also uses
+// coordinates local to the active rectangle; retain both phases when cropping.
+bool preservesRawPhase(const libraw_data_t& data, int dx, int dy) {
+    for (int row = 0; row < 8; ++row) {
+        for (int col = 0; col < 2; ++col) {
+            if (rawColorIndex(row, col, data.idata.filters) != rawColorIndex(row + dy, col + dx, data.idata.filters)) {
+                return false;
+            }
+        }
+    }
+    const unsigned rows = data.color.cblack[4];
+    const unsigned cols = data.color.cblack[5];
+    if (rows == 0 && cols == 0) {
+        return true;
+    }
+    return rows > 0 && cols > 0 && rows <= 4098u && cols <= 4098u && rows * cols <= 4098u &&
+           static_cast<unsigned>(dy) % rows == 0 && static_cast<unsigned>(dx) % cols == 0;
+}
+
 bayerFrame unpackRaw(const std::wstring& path, std::vector<std::uint16_t>& samples, std::vector<float>& pattern) {
     LibRaw raw;
     raw.imgdata.params.output_color = 1;
@@ -150,26 +187,41 @@ bayerFrame unpackRaw(const std::wstring& path, std::vector<std::uint16_t>& sampl
     int opened = 0;
     try {
         opened = raw.open_file(path.c_str());
+    } catch (const std::bad_alloc&) {
+        throw;
     } catch (...) {
         throw similarity::sourceError("无法读取此 RAW");
     }
-    if (opened != 0) {
-        throw similarity::sourceError("无法读取此 RAW");
+    checkRawStatus(opened, "无法读取此 RAW");
+    const char* decoder = raw.unpack_function_name();
+    const int identifiedErrors = raw.error_count();
+    if (identifiedErrors != 0) {
+        throw similarity::sourceError("RAW 识别数据错误: " + std::to_string(identifiedErrors));
     }
     const auto pixels = static_cast<std::uint64_t>(raw.imgdata.sizes.raw_width) * raw.imgdata.sizes.raw_height;
     WIN32_FILE_ATTRIBUTE_DATA attributes{};
-    if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &attributes) || attributes.nFileSizeHigh != 0 ||
-        pixels * 24 + attributes.nFileSizeLow > (1280ull << 20)) {
-        throw similarity::sourceError("RAW 显影超过 1280 MiB 在途额度或无法核对大小");
+    if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &attributes)) {
+        throw similarity::sourceError("无法核对 RAW 文件大小");
+    }
+    constexpr std::uint64_t memoryLimit = 1280ull << 20;
+    if (attributes.nFileSizeHigh != 0 || pixels * 24 + attributes.nFileSizeLow > memoryLimit) {
+        throw similarity::sourceError("RAW 显影超过 1280 MiB 在途额度");
+    }
+    if (pixels == 0) {
+        throw similarity::sourceError("无法显影此 RAW 原图");
     }
     int unpacked = 0;
     try {
         unpacked = raw.unpack();
+    } catch (const std::bad_alloc&) {
+        throw;
     } catch (...) {
-        throw similarity::sourceError("无法读取此 RAW");
+        throw similarity::sourceError("无法解包此 RAW");
     }
-    if (unpacked != 0) {
-        throw similarity::sourceError("无法读取此 RAW");
+    checkRawStatus(unpacked, "无法解包此 RAW");
+    if (raw.error_count() != identifiedErrors) {
+        throw similarity::sourceError(std::string("RAW 解包数据错误 (") + (decoder ? decoder : "unknown") + "): " +
+                                      std::to_string(raw.error_count()));
     }
 
     const libraw_data_t& data = raw.imgdata;
@@ -177,10 +229,10 @@ bayerFrame unpackRaw(const std::wstring& path, std::vector<std::uint16_t>& sampl
     if (bayer == nullptr || data.idata.filters <= 1000 || data.idata.colors < 3 || data.idata.is_foveon != 0) {
         throw similarity::sourceError("无法显影此 RAW 原图");
     }
-    const int width = data.sizes.width;
-    const int height = data.sizes.height;
-    const int left = data.sizes.left_margin;
-    const int top = data.sizes.top_margin;
+    int width = data.sizes.width;
+    int height = data.sizes.height;
+    int left = data.sizes.left_margin;
+    int top = data.sizes.top_margin;
     const int rawWidth = data.sizes.raw_width;
     const int rawHeight = data.sizes.raw_height;
     if (width <= 0 || height <= 0 || left < 0 || top < 0 || width > rawWidth || height > rawHeight || left > rawWidth - width ||
@@ -188,11 +240,32 @@ bayerFrame unpackRaw(const std::wstring& path, std::vector<std::uint16_t>& sampl
         throw similarity::sourceError("无法显影此 RAW 原图");
     }
     int stride = rawWidth;
-    if (data.sizes.raw_pitch >= static_cast<unsigned>(rawWidth) * 2u) {
-        stride = static_cast<int>(data.sizes.raw_pitch / 2u);
+    if (data.sizes.raw_pitch != 0) {
+        if (data.sizes.raw_pitch % sizeof(std::uint16_t) != 0 ||
+            data.sizes.raw_pitch / sizeof(std::uint16_t) < static_cast<unsigned>(rawWidth) ||
+            data.sizes.raw_pitch / sizeof(std::uint16_t) > static_cast<unsigned>(std::numeric_limits<int>::max())) {
+            throw similarity::sourceError("RAW Bayer 行距无效");
+        }
+        stride = static_cast<int>(data.sizes.raw_pitch / sizeof(std::uint16_t));
     }
-    if (stride < rawWidth) {
-        throw similarity::sourceError("无法显影此 RAW 原图");
+    if (static_cast<std::uint64_t>(stride) * rawHeight * 24 + attributes.nFileSizeLow > memoryLimit) {
+        throw similarity::sourceError("RAW 显影超过 1280 MiB 在途额度");
+    }
+
+    // Panasonic encoding 8 supplies the manufacturer's active rectangle in
+    // sensor coordinates. Preserve the original rectangle if it is unsuitable.
+    if (decoder && std::strcmp(decoder, "panasonicC8_load_raw()") == 0) {
+        const auto& crop = data.sizes.raw_inset_crops[0];
+        const int dx = static_cast<int>(crop.cleft) - left;
+        const int dy = static_cast<int>(crop.ctop) - top;
+        if (crop.cwidth >= 3 && crop.cheight >= 3 && dx >= 0 && dy >= 0 &&
+            crop.cwidth <= width && crop.cheight <= height && dx <= width - crop.cwidth && dy <= height - crop.cheight &&
+            preservesRawPhase(data, dx, dy)) {
+            left = crop.cleft;
+            top = crop.ctop;
+            width = crop.cwidth;
+            height = crop.cheight;
+        }
     }
 
     samples.resize(static_cast<std::size_t>(width) * static_cast<std::size_t>(height));
@@ -395,6 +468,10 @@ int maxAbsDiff(const pickpick::win::developedImage& left, const pickpick::win::d
 }  // namespace
 
 int main() {
+    std::cout << "LibRaw " << LibRaw::version() << " runtime " << LibRaw::versionNumber() << " headers " << LIBRAW_VERSION << '\n';
+    if (LibRaw::versionNumber() != LIBRAW_VERSION) {
+        fail("LibRaw 库与头文件的完整版本不一致");
+    }
     constexpr unsigned filters = 0xB4B4B4B4u;
 
     const int redCode = referenceSrgb(1.f);

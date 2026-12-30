@@ -1,17 +1,16 @@
 # pickpick Windows
 
-在 Windows x64 构建时需要 VS 2022 Build Tools 的 C++ 工具、Windows SDK、CMake、Ninja、CUDA Toolkit 13.5 和 Rust 1.101.0 MSVC。预先准备 Cargo 锁文件对应的离线缓存及[依赖源包](../../third_party/windows/README.md)。用 PowerShell 5.1 从仓库根目录运行。若 Rust 在 PATH，省略 `-RustBin`。脚本从自身位置定位仓库。构建机无需 NVIDIA 设备即可编译所有 CPU 和 CUDA 后端，但必须提供所列 Toolkit、JPEG、OpenCV、LibRaw、Exiv2 静态库和 MSVC 动态 CRT。
+在 Windows x64 构建时需要 VS 2022 Build Tools 的 C++ 工具、Windows SDK、CMake、Ninja、NASM、CUDA Toolkit 13.5 和 Rust 1.101.0 MSVC。预先准备 Cargo 锁文件对应的离线缓存及[依赖源包](../../third_party/windows/README.md)。用 PowerShell 5.1 从仓库根目录运行。示例使用 PATH 中的 Rust。如需指定工具链，向各入口传入 `-RustBin <目录>`。脚本从自身位置定位仓库。构建机无需 NVIDIA 设备即可编译所有 CPU 和 CUDA 后端，但必须提供所列 Toolkit、JPEG、OpenCV、LibRaw、Exiv2 静态库和 MSVC 动态 CRT。
 
 ```powershell
-$tools = @{ RustBin = '../third_party/rust-stable-msvc/bin' }
-& ./scripts/windows/bootstrap.ps1 @tools -Offline -CacheRoot ../third_party
-& ./scripts/windows/build.ps1 @tools -Configuration Debug
-& ./scripts/windows/verify.ps1 @tools -Configuration Debug
-& ./scripts/windows/build.ps1 @tools -Configuration Release -Stage
-& ./scripts/windows/verify.ps1 @tools -Configuration Release
+& ./scripts/windows/bootstrap.ps1 -Offline
+& ./scripts/windows/build.ps1 -Configuration Debug
+& ./scripts/windows/verify.ps1 -Configuration Debug
+& ./scripts/windows/build.ps1 -Configuration Release -Stage
+& ./scripts/windows/verify.ps1 -Configuration Release
 ```
 
-`-CacheRoot` 只在冷构建时传入。复用缓存时去掉该参数，或向各入口显式传入 `-DependencyRoot`。旧安装过渡配置是 `-DependencyRoot ../third_party`。可通过 `PICKPICK_VCVARS64` 指定批处理，通过 `-CudaRoot` 覆盖 `CUDA_PATH`。构建机需要 Toolkit。`-BuildRoot` 可换用新的输出目录。显式编译目标时，构建和验证同时传 `-Target x86_64-pc-windows-msvc`。
+首次构建时，`bootstrap.ps1` 默认从仓库内的 `third_party/windows/` 读取三个源包，生成 LibRaw 0.22.3 和启用线程局部 SIMD 分派的 libjpeg-turbo 3.1.2。NASM 必须可用。再次运行时直接校验当前配方的完整安装清单。要从其他目录读取源包，可在首次构建时传入 `-CacheRoot <目录>`。要复用指定的安装目录，向各入口传入相同的 `-DependencyRoot <目录>`。可通过 `PICKPICK_VCVARS64` 指定批处理，通过 `-CudaRoot` 覆盖 `CUDA_PATH`。构建机需要 Toolkit。`-BuildRoot` 可换用新的输出目录。显式编译目标时，构建和验证同时传 `-Target x86_64-pc-windows-msvc`。
 
 构建使用 CMake Ninja 的 `native/<配置>` 和 Cargo 的 `cargo/[目标三元组/]<配置>`，均在 `.build/windows/x64` 下。`build.ps1` 自动传入桥接 DLL、JPEG 与 Exiv2 路径，从 Cargo JSON 获取 EXE，并核对 EXE 目录下的桥接及 CUDA 运行库摘要。缺少必须的库、头文件或运行库时构建失败。`-Stage` 只接受 Release，显式使用同一构建的 `pickpick.exe` 与 `pickpick_bridge.dll`。`stage/<应用版本>` 必须尚不存在，目录内的 `MANIFEST.sha256` 记录 EXE、桥接 DLL、VC143 CRT、CUDA 运行库与示例说明，递归检查包内 PE 普通和延迟导入。重新验收使用新的 `-BuildRoot` 并显式复用依赖目录。暂存包仍需干净机器安装及许可证核对。
 

@@ -1,6 +1,6 @@
-// version: 1.0
+// version: 1.1
 // author: wilbur
-// decription: Link the required JPEG and analysis bridges for MSVC.
+// decription: Link the required JPEG and analysis bridges and validate SIMD configuration for MSVC.
 #![allow(non_snake_case)]
 
 use std::env;
@@ -28,12 +28,17 @@ fn main() {
     let include = requiredPath("PICKPICK_LIBJPEG_INCLUDE");
     let src = requiredPath("PICKPICK_LIBJPEG_SRC");
     assert!(lib.is_file() && lib.ends_with("libjpeg-turbo.lib"), "expected libjpeg-turbo.lib: {}", lib.display());
-    for header in [include.join("jconfig.h"), src.join("jpeglib.h"), src.join("jmorecfg.h")] {
+    for header in [include.join("jconfig.h"), include.join("jconfigint.h"), src.join("jpeglib.h"), src.join("jmorecfg.h")] {
         assert!(header.is_file(), "missing JPEG header {}", header.display());
     }
     let config = std::fs::read_to_string(include.join("jconfig.h")).expect("read JPEG jconfig.h");
     assert!(config.lines().any(|line| line.split_whitespace().eq(["#define", "LIBJPEG_TURBO_VERSION_NUMBER", "3001002"])),
         "expected libjpeg-turbo 3.1.2");
+    assert!(config.lines().any(|line| line.split_whitespace().eq(["#define", "WITH_SIMD", "1"])),
+        "expected NASM SIMD libjpeg-turbo");
+    let configInt = std::fs::read_to_string(include.join("jconfigint.h")).expect("read JPEG jconfigint.h");
+    assert!(configInt.lines().any(|line| line.split_whitespace().eq(["#define", "THREAD_LOCAL", "__declspec(thread)"])),
+        "expected MSVC thread-local SIMD dispatch");
     // Fail before invoking the C/C++ compiler when a required bridge/runtime is absent.
     let native = requiredPath("PICKPICK_BRIDGE_DIR");
     let dll = native.join("pickpick_bridge.dll");

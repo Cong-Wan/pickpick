@@ -1,6 +1,6 @@
-# version: 1.0
+# version: 1.1
 # author: wilbur
-# decription: Validate one x64 dependency installation and supply both build systems.
+# decription: Validate one x64 dependency installation with SIMD and LibRaw identity and supply both build systems.
 
 $opencv = "$DependencyRoot\opencv-4.14.0-msvc"
 $libraw = "$DependencyRoot\libraw"
@@ -8,32 +8,37 @@ $env:PICKPICK_EXIV2_ROOT = "$DependencyRoot\exiv2-0.28.5-md"
 $env:PICKPICK_LIBJPEG_LIB = "$opencv\x64\vc17\staticlib\libjpeg-turbo.lib"
 $env:PICKPICK_LIBJPEG_SRC = "$DependencyRoot\jpeg"
 $env:PICKPICK_LIBJPEG_INCLUDE = "$DependencyRoot\jpeg"
-if (!(Test-Path "$DependencyRoot\jpeg")) {
-    $env:PICKPICK_LIBJPEG_SRC = "$DependencyRoot\opencv-4.14.0\3rdparty\libjpeg-turbo\src"
-    $env:PICKPICK_LIBJPEG_INCLUDE = "$DependencyRoot\opencv-4.14.0-msvc-final-build\3rdparty\libjpeg-turbo"
-}
 $env:PICKPICK_CUDART = "$CudaRoot\bin\x64\cudart64_13.dll"
 $required = @(
     "$opencv\x64\vc17\staticlib\OpenCVConfig.cmake", "$opencv\x64\vc17\staticlib\opencv_core4140.lib",
-    $env:PICKPICK_LIBJPEG_LIB, "$env:PICKPICK_LIBJPEG_SRC\jpeglib.h", "$env:PICKPICK_LIBJPEG_SRC\jmorecfg.h", "$env:PICKPICK_LIBJPEG_INCLUDE\jconfig.h",
+    $env:PICKPICK_LIBJPEG_LIB, "$env:PICKPICK_LIBJPEG_SRC\jpeglib.h", "$env:PICKPICK_LIBJPEG_SRC\jmorecfg.h", "$env:PICKPICK_LIBJPEG_INCLUDE\jconfig.h", "$env:PICKPICK_LIBJPEG_INCLUDE\jconfigint.h",
+    "$DependencyRoot\installed.sha256", "$DependencyRoot\recipe.txt",
     "$libraw\include\libraw\libraw.h", "$libraw\include\libraw\libraw_version.h", "$libraw\lib\libraw_static.lib",
     "$env:PICKPICK_EXIV2_ROOT\include\exiv2\exiv2.hpp", "$env:PICKPICK_EXIV2_ROOT\include\exiv2\exv_conf.h", "$env:PICKPICK_EXIV2_ROOT\lib\exiv2.lib",
     "$CudaRoot\bin\nvcc.exe", $env:PICKPICK_CUDART
 )
 $missing = $required | Where-Object { !(Test-Path -LiteralPath $_ -PathType Leaf) }
-if ($missing) { throw "Need OpenCV 4.14.0, JPEG 3.1.2, Exiv2 0.28.5, LibRaw 0.21.4, CUDA 13.5. Missing:`n$($missing -join "`n")" }
+if ($missing) { throw "Need OpenCV 4.14.0, JPEG 3.1.2 SIMD, Exiv2 0.28.5, LibRaw 0.22.3, CUDA 13.5. Missing:`n$($missing -join "`n")" }
 if (!(Select-String -LiteralPath "$env:PICKPICK_LIBJPEG_INCLUDE\jconfig.h" -Pattern '^#define LIBJPEG_TURBO_VERSION_NUMBER +3001002$' -Quiet)) { throw 'Expected libjpeg-turbo 3.1.2' }
-foreach ($part in 'MAJOR_VERSION 0','MINOR_VERSION 21','PATCH_VERSION 4') {
-    if (!(Select-String -LiteralPath "$libraw\include\libraw\libraw_version.h" -Pattern "^#define LIBRAW_$part$" -Quiet)) { throw 'Expected LibRaw 0.21.4' }
+if (!(Select-String -LiteralPath "$env:PICKPICK_LIBJPEG_INCLUDE\jconfig.h" -Pattern '^#define WITH_SIMD 1$' -Quiet) -or
+    !(Select-String -LiteralPath "$env:PICKPICK_LIBJPEG_INCLUDE\jconfigint.h" -Pattern '^#define THREAD_LOCAL +__declspec\(thread\)\s*$' -Quiet)) { throw 'Expected NASM SIMD with MSVC thread-local dispatch' }
+foreach ($part in 'MAJOR_VERSION 0','MINOR_VERSION 22','PATCH_VERSION 3') {
+    if (!(Select-String -LiteralPath "$libraw\include\libraw\libraw_version.h" -Pattern "^#define LIBRAW_$part$" -Quiet)) { throw 'Expected LibRaw 0.22.3' }
 }
-if (Test-Path "$DependencyRoot\installed.sha256") {
-    foreach ($entry in Get-Content "$DependencyRoot\installed.sha256" -Encoding UTF8) {
-        $digest, $relative = $entry -split '  ',2
-        if ((Get-FileHash -LiteralPath "$DependencyRoot\$relative").Hash -ne $digest) { throw "Dependency mismatch: $relative" }
-    }
-} elseif ((Get-FileHash "$env:PICKPICK_EXIV2_ROOT\lib\exiv2.lib").Hash -ne '32acf6fb4913da5a46055afc6725b33a01447988c0ce50da037d72b67a34f783' -or
-          (Get-FileHash "$env:PICKPICK_EXIV2_ROOT\include\exiv2\exv_conf.h").Hash -ne '74ed9c511fae13df532a416b8080b068ea521194015dd715948d32e7e57799d2') {
-    throw 'Unverified Exiv2 headers or archive. Use bootstrap.ps1 -CacheRoot to generate installed.sha256.'
+$recipeInfo = "$DependencyRoot\recipe.txt"
+$identity = @(Get-Content -LiteralPath $recipeInfo -Encoding UTF8)
+if ($identity.Count -lt 3 -or $identity[0] -ne $recipeId -or $identity[1] -ne 'JPEG 3.1.2 NASM SIMD MSVC TLS' -or $identity[2] -notmatch '^NASM version ') {
+    throw 'Dependency recipe mismatch. Use bootstrap.ps1 to build a fresh dependency root.'
+}
+$installed = @{}
+foreach ($entry in Get-Content "$DependencyRoot\installed.sha256" -Encoding UTF8) {
+    $digest, $relative = $entry -split '  ',2
+    if (!$relative -or $installed.ContainsKey($relative) -or (Get-FileHash -LiteralPath "$DependencyRoot\$relative").Hash -ne $digest) { throw "Dependency mismatch: $relative" }
+    $installed[$relative] = $true
+}
+foreach ($file in Get-ChildItem $opencv,$env:PICKPICK_EXIV2_ROOT,"$DependencyRoot\jpeg",$libraw,$recipeInfo -File -Recurse) {
+    $relative = $file.FullName.Substring($DependencyRoot.Length+1)
+    if (!$installed.ContainsKey($relative)) { throw "Missing dependency checksum: $relative" }
 }
 foreach ($tool in 'cmake','ninja','cl','cargo','rustc') { Get-Command $tool -CommandType Application -ErrorAction Stop | Select-Object -First 1 -ExpandProperty Source }
 $rustVersion = invokeChecked rustc @('-Vv')
