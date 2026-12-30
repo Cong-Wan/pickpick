@@ -1667,6 +1667,7 @@ impl Shell {
         };
         let dialog_id = self.next_id();
         self.dialog_id = Some(dialog_id);
+        self.mode_offset = 0;
         self.dialog = Some(AppDialog::Mode(ModeContext::Current {
             library_id,
             revision: self.revision,
@@ -1885,6 +1886,7 @@ impl Shell {
         let space_note = pickpick_platform::confirm_notice(&imported.root, bytes);
         let protect_dir = pickpick_platform::planned_protect_dir(&imported.root, &token).unwrap_or_default();
         let photo_ids: Vec<String> = targets.iter().map(|target| target.photo_id.clone()).collect::<BTreeSet<_>>().into_iter().collect();
+        self.notice = None;
         self.confirm = Some(ConfirmCredential {
             library_id: manifest.library_id.clone(),
             revision: self.revision,

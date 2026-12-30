@@ -62,6 +62,7 @@ struct App {
     overlay_texture: Option<wgpu::Texture>,
     overlay_stamp: Option<(u64, u32, u32, u64)>,
     hover: Option<PointerTarget>,
+    cursor_inside: bool,
     pointer_revision: u64,
     painted_pointer_revision: u64,
 }
@@ -89,6 +90,7 @@ pub fn run() -> Result<(), String> {
         overlay_texture: None,
         overlay_stamp: None,
         hover: None,
+        cursor_inside: false,
         pointer_revision: 0,
         painted_pointer_revision: 0,
     };
@@ -138,6 +140,7 @@ impl ApplicationHandler for App {
                     self.pressed_key = Some((physical, logical));
                     self.press = None;
                     self.pressed_target = None;
+                    self.invalidate_pointer_paint();
                     self.dragging = false;
                     self.last_click = None;
                     logical
@@ -171,6 +174,7 @@ impl ApplicationHandler for App {
                 self.modifiers = ModifiersState::empty();
                 self.dragging = false;
                 self.desktop.invalidate_input();
+                self.cursor_inside = false;
                 self.clear_hover();
             }
             WindowEvent::MouseWheel { delta, .. } => {
@@ -199,6 +203,7 @@ impl ApplicationHandler for App {
                     self.pressed_target = None;
                     self.last_click = None;
                     self.dragging = false;
+                    self.invalidate_pointer_paint();
                     self.desktop.send(|shell| shell.cancel_pointer());
                     if self.desktop.frame.as_ref().is_some_and(|frame| frame.modal) {
                         self.desktop.send(move |shell| shell.scroll_trash(lines));
@@ -231,6 +236,7 @@ impl ApplicationHandler for App {
                     self.desktop.send(move |shell| { shell.canvas.pan_x += dx; shell.canvas.pan_y += dy; });
                 }
                 self.cursor = position;
+                self.cursor_inside = true;
                 if matches!(self.pressed_target, Some(PointerTarget::Control(_))) && (self.dragging || self.pressed_target != self.target_at(position)) {
                     self.pressed_target = None;
                     self.desktop.send(|shell| shell.cancel_pointer());
@@ -239,6 +245,7 @@ impl ApplicationHandler for App {
                 self.update_hover();
             }
             WindowEvent::CursorLeft { .. } => {
+                self.cursor_inside = false;
                 self.press = None;
                 self.pressed_target = None;
                 self.desktop.invalidate_input();
@@ -324,7 +331,7 @@ impl App {
     }
 
     fn update_hover(&mut self) {
-        let next = self.target_at(self.cursor).filter(|target| matches!(target, PointerTarget::Control(_)));
+        let next = self.cursor_inside.then(|| self.target_at(self.cursor)).flatten().filter(|target| matches!(target, PointerTarget::Control(_)));
         if next != self.hover {
             self.hover = next;
             self.invalidate_pointer_paint();
