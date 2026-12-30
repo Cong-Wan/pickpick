@@ -50,6 +50,8 @@ pub const SELECTED: Srgb = Srgb::rgb(0xE9F1FF);
 pub const CANVAS: Srgb = Srgb::rgb(0xE9EAEC);
 pub const KEEP: Srgb = Srgb::rgb(0x168058);
 pub const DELETE: Srgb = Srgb::rgb(0xD73D3D);
+// Small warning labels need a higher contrast on the light canvas and background.
+pub const DELETE_TEXT: Srgb = Srgb::rgb(0xB92F2F);
 pub const LIKE: Srgb = Srgb::rgb(0xE23867);
 
 #[derive(Clone, Copy, Debug, PartialEq)]

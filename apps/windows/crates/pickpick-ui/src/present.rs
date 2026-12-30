@@ -15,7 +15,7 @@ use crate::copy::{self, grouping_note};
 use crate::pages::{self, PickPart, Surface};
 use crate::session::{ControlId, GroupViewport, Shell, TrashPhase};
 use crate::session::thumbnail::{Thumbnail, ThumbnailKey};
-use crate::theme::{Metrics, Srgb, ACCENT, BACKGROUND, CANVAS, DELETE, DIVIDER, KEEP, LIKE, SECONDARY, SELECTED, SURFACE, TEXT};
+use crate::theme::{Metrics, Srgb, ACCENT, BACKGROUND, CANVAS, DELETE, DELETE_TEXT, DIVIDER, KEEP, LIKE, SECONDARY, SELECTED, SURFACE, TEXT};
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct RectCmd {
@@ -183,6 +183,10 @@ pub fn present(shell: &Shell, width: f64, height: f64) -> DisplayList {
     let surfaces = pages::visible(shell);
     for (index, surface) in surfaces.iter().copied().enumerate() {
         pen.overlay = index > 0;
+        if pen.overlay {
+            // The modal may cut through a background label at either edge of the panel.
+            pen.fill(0.0, 0.0, width, height, BACKGROUND);
+        }
         match surface {
             Surface::Home => pen.home(),
             Surface::OpenMode => pen.open_mode(),
@@ -207,7 +211,7 @@ pub fn present(shell: &Shell, width: f64, height: f64) -> DisplayList {
             } else {
                 format!("复核 {} 失败：{}", review.photo_id, review.failure)
             };
-            pen.text(48.0, 28.0, title, 16.0, TEXT);
+            pen.bounded_text(48.0, 28.0, title, 16.0, TEXT, Some(width - 96.0));
             if !review.rgba.is_empty() && review.width > 0 && review.height > 0 {
                 let fitted = fit_thumb(review.width, review.height, 220.0, 140.0);
                 pen.list.review_thumb = Some(ReviewThumbCmd {
@@ -232,13 +236,18 @@ pub fn present(shell: &Shell, width: f64, height: f64) -> DisplayList {
         pen.button(148.0, height - 72.0, 72.0, "上", ControlId::TrashScroll(-1), false);
         pen.button(228.0, height - 72.0, 72.0, "下", ControlId::TrashScroll(1), false);
         if let Some(notice) = &shell.notice {
-            pen.text(320.0, height - 64.0, notice.clone(), 13.0, DELETE);
+            pen.bounded_text(320.0, height - 64.0, notice.clone(), 14.0, DELETE_TEXT, Some(width - 348.0));
         }
     } else {
         pen.sheet = false;
         pen.overlay = shell.dialog.is_some();
         if let Some(notice) = &shell.notice {
-            pen.text(28.0, height - 28.0, notice.clone(), 13.0, DELETE);
+            if shell.dialog.is_none() && matches!(shell.route, AppRoute::Preview | AppRoute::Groups | AppRoute::Review) {
+                // Header notices share the library title slot, never the bottom action row.
+                pen.bounded_text(120.0, 20.0, notice.clone(), 14.0, DELETE_TEXT, Some(width - 492.0));
+            } else {
+                pen.bounded_text(28.0, height - 28.0, notice.clone(), 14.0, DELETE_TEXT, Some(width - 56.0));
+            }
         }
     }
     if shell.busy {
@@ -258,18 +267,27 @@ fn fit_thumb(width: u32, height: u32, max_w: f64, max_h: f64) -> (f64, f64) {
 }
 
 fn wrap_lines(lines: &[String], width: f64) -> Vec<String> {
-    let columns = ((width / 8.0).floor() as usize).max(8);
+    let columns = (width.floor() as usize).max(16);
     let mut wrapped = Vec::new();
-    for line in lines {
+    for line in lines.iter().flat_map(|line| line.split('\n')) {
+        let line = line.strip_suffix('\r').unwrap_or(line);
         let mut row = String::new();
         let mut used = 0usize;
         if line.is_empty() {
             wrapped.push(String::new());
             continue;
         }
-        for ch in line.chars() {
-            let units = if ch.is_ascii() { 1 } else { 2 };
-            if used > 0 && used + units > columns {
+        let mut chars = line.chars().peekable();
+        while let Some(ch) = chars.next() {
+            // Conservative logical-pixel advances for the 14 DIP body face.
+            let units = match ch {
+                'M' | 'W' | 'm' | 'w' | '@' | '%' | '&' => 16,
+                'A'..='Z' => 10,
+                ch if ch.is_ascii() => 8,
+                _ => 16,
+            };
+            let trailing = if chars.peek().is_some_and(|next| "，。；：！？、）】》".contains(*next)) { 16 } else { 0 };
+            if used > 0 && used + units + trailing > columns {
                 wrapped.push(std::mem::take(&mut row));
                 used = 0;
             }
@@ -341,7 +359,7 @@ impl Pen<'_> {
             height: 36.0,
             id,
         });
-        self.bounded_text(x + 12.0, y + 9.0, label, 14.0, if prominent { SURFACE } else { TEXT }, Some(width - 14.0));
+        self.bounded_text(x + 12.0, y + 8.0, label, 16.0, if prominent { SURFACE } else { TEXT }, Some(width - 16.0));
     }
 
     fn icon(&mut self, kind: IconKind, x: f64, y: f64, color: Srgb) {
@@ -358,12 +376,15 @@ impl Pen<'_> {
         let Some(key) = self.shell.thumbnail_key(photo_id) else { return; };
         let value = self.shell.thumbnail(&key).cloned();
         self.fill(x, y, width, height, if selected { ACCENT } else { CANVAS });
+        if selected && !matches!(value, Some(Ok(_))) {
+            self.fill(x + 2.0, y + 2.0, width - 4.0, height - 4.0, CANVAS);
+        }
         self.list.thumbnails.push(ThumbnailCmd { key: key.clone(), x: x + 2.0, y: y + 2.0, width: width - 4.0, height: height - 4.0, selected, value: value.clone() });
         match value {
-            None => self.bounded_text(x + 4.0, y + 4.0, "载入…", 10.0, SECONDARY, Some(width - 8.0)),
+            None => self.bounded_text(x + 4.0, y + 4.0, "载入…", 12.0, TEXT, Some(width - 8.0)),
             Some(Err(reason)) => {
-                self.bounded_text(x + 4.0, y + 4.0, reason, 10.0, DELETE, Some(width - 8.0));
-                self.bounded_text(x + 4.0, y + height - 15.0, "重试", 10.0, TEXT, Some(width - 8.0));
+                self.bounded_text(x + 4.0, y + 2.0, reason, 12.0, DELETE_TEXT, Some(width - 8.0));
+                self.bounded_text(x + 4.0, y + height - 18.0, "重试", 12.0, TEXT, Some(width - 8.0));
                 self.push_hit(HitCmd { x, y: y + height - 18.0, width, height: 18.0, id: ControlId::RetryThumbnail(key) });
             }
             Some(Ok(_)) => {}
@@ -373,8 +394,8 @@ impl Pen<'_> {
     fn home(&mut self) {
         let width = self.metrics.width;
         self.fill(0.0, 0.0, width, self.metrics.header_height(), SURFACE);
-        self.text(28.0, 18.0, copy::APP_NAME, 22.0, TEXT);
-        self.icon(IconKind::Folder, 28.0, 46.0, ACCENT);
+        self.icon(IconKind::Folder, 28.0, 18.0, ACCENT);
+        self.text(56.0, 14.0, copy::APP_NAME, 22.0, TEXT);
         if let Some(manifest) = &self.shell.manifest {
             let title = copy::resume_title(&manifest.name);
             self.button(width - 450.0, 12.0, 160.0, &title, ControlId::ResumeLibrary, false);
@@ -385,7 +406,7 @@ impl Pen<'_> {
         self.text(120.0, zone_y + 36.0, copy::DROP_TITLE, 24.0, TEXT);
         self.text(120.0, zone_y + 74.0, copy::DROP_DETAIL, 14.0, SECONDARY);
         self.button(120.0, zone_y + 120.0, 180.0, copy::CHOOSE_FOLDER, ControlId::OpenFolder, true);
-        self.text(310.0, zone_y + 128.0, "Ctrl O", 13.0, SURFACE);
+        self.text(310.0, zone_y + 128.0, "Ctrl O", 14.0, SECONDARY);
         let mut card_x = 80.0;
         for album in crate::samples::albums() {
             self.hit(card_x, zone_y + 250.0, 220.0, 88.0, ControlId::Sample(album.id.to_string()));
@@ -394,7 +415,7 @@ impl Pen<'_> {
                 card_x + 16.0,
                 zone_y + 296.0,
                 format!("{} · {} 天", copy::photo_count(album.count), album.days),
-                13.0,
+                14.0,
                 SECONDARY,
             );
             card_x += 240.0;
@@ -404,51 +425,56 @@ impl Pen<'_> {
         } else {
             copy::SAFETY_CONFIRMED
         };
-        self.text(28.0, self.metrics.height - 64.0, safety, 12.0, SECONDARY);
-        self.text(width - 120.0, self.metrics.height - 64.0, copy::VERSION, 12.0, SECONDARY);
+        self.text(28.0, self.metrics.height - 64.0, safety, 14.0, SECONDARY);
+        self.text(width - 120.0, self.metrics.height - 64.0, copy::VERSION, 14.0, SECONDARY);
     }
 
     fn open_mode(&mut self) {
         let manifest = self.shell.candidate.as_ref().or(self.shell.manifest.as_ref());
         self.fill(180.0, 120.0, self.metrics.width - 360.0, 360.0, SURFACE);
         self.text(210.0, 148.0, copy::MODE_TITLE, 22.0, TEXT);
-        self.button(self.metrics.width - 250.0, 140.0, 72.0, copy::CLOSE, ControlId::CancelDialog, false);
+        self.button(self.metrics.width - 260.0, 140.0, 72.0, copy::CLOSE, ControlId::CancelDialog, false);
         if let Some(manifest) = manifest {
-            self.text(210.0, 190.0, manifest.name.clone(), 18.0, TEXT);
+            self.bounded_text(210.0, 190.0, manifest.name.clone(), 18.0, TEXT, Some(self.metrics.width - 420.0));
             self.text(210.0, 220.0, format!("·  {}", copy::photo_count(manifest.photos.len())), 14.0, SECONDARY);
             if !manifest.warnings.is_empty() {
-                self.text(210.0, 246.0, format!("{} 项警告", manifest.warnings.len()), 13.0, DELETE);
+                self.text(210.0, 246.0, format!("{} 项警告", manifest.warnings.len()), 14.0, DELETE_TEXT);
             }
             if manifest.is_sample() {
-                self.text(210.0, 270.0, copy::SAMPLE_GROUPING, 13.0, ACCENT);
+                self.text(210.0, 270.0, copy::SAMPLE_GROUPING, 14.0, ACCENT);
             }
         }
-        self.button(210.0, 310.0, 280.0, copy::PREVIEW_TITLE, ControlId::ChoosePreview, false);
-        self.text(210.0, 352.0, copy::PREVIEW_DETAIL, 13.0, SECONDARY);
-        self.button(520.0, 310.0, 280.0, copy::PICK_TITLE, ControlId::ChoosePick, true);
-        self.text(520.0, 352.0, copy::PICK_DETAIL, 13.0, SECONDARY);
-        self.text(210.0, 420.0, copy::MODE_NOTE, 12.0, SECONDARY);
+        let column = ((self.metrics.width - 450.0) / 2.0).clamp(180.0, 280.0);
+        let right = 210.0 + column + 30.0;
+        self.button(210.0, 310.0, column, copy::PREVIEW_TITLE, ControlId::ChoosePreview, false);
+        self.scroll_lines(210.0, 352.0, column, 414.0, 0, &[copy::PREVIEW_DETAIL.to_string()]);
+        self.button(right, 310.0, column, copy::PICK_TITLE, ControlId::ChoosePick, true);
+        self.scroll_lines(right, 352.0, column, 414.0, 0, &[copy::PICK_DETAIL.to_string()]);
+        self.text(210.0, 420.0, copy::MODE_NOTE, 14.0, SECONDARY);
     }
 
     fn analysis(&mut self) {
         self.text(48.0, 48.0, copy::ANALYSIS_TITLE, 22.0, TEXT);
         if let Some(manifest) = &self.shell.manifest {
-            self.text(48.0, 84.0, format!("{} · {}", manifest.name, copy::photo_count(manifest.photos.len())), 14.0, SECONDARY);
+            self.bounded_text(48.0, 84.0, format!("{} · {}", manifest.name, copy::photo_count(manifest.photos.len())), 14.0, SECONDARY, Some(self.metrics.width - 96.0));
         }
         if let Some(failure) = &self.shell.failure {
             let title = if self.shell.stale_notice().is_some() { "图库已暂停，等待磁盘核对" } else { copy::ANALYSIS_FAILED };
-            self.text(48.0, 140.0, title, 20.0, DELETE);
-            self.text(48.0, 176.0, failure.message.clone(), 14.0, TEXT);
-            self.button(48.0, 240.0, 96.0, copy::BACK, ControlId::Back, false);
+            self.text(48.0, 140.0, title, 20.0, DELETE_TEXT);
+            let width = self.metrics.width - 96.0;
+            let lines = wrap_lines(std::slice::from_ref(&failure.message), width);
+            let actions_y = (182.0 + lines.len() as f64 * 22.0).max(240.0).min(self.metrics.height - 118.0);
+            self.line_rows(48.0, 176.0, width, actions_y, 0, &lines);
+            self.button(48.0, actions_y, 96.0, copy::BACK, ControlId::Back, false);
             if failure.input_changed {
-                self.button(160.0, 240.0, 120.0, copy::REIMPORT, ControlId::Reimport, false);
+                self.button(160.0, actions_y, 120.0, copy::REIMPORT, ControlId::Reimport, false);
             }
             if self.shell.can_reconcile() {
-                self.button(300.0, 240.0, 128.0, "重新核对磁盘", ControlId::ReconcileLibrary, true);
+                self.button(300.0, actions_y, 128.0, "重新核对磁盘", ControlId::ReconcileLibrary, true);
             } else if self.shell.stale_notice().is_none() {
-                self.button(300.0, 240.0, 96.0, copy::RETRY, ControlId::RetryAnalysis, true);
+                self.button(300.0, actions_y, 96.0, copy::RETRY, ControlId::RetryAnalysis, true);
             }
-            self.text(48.0, 300.0, "已比较 —", 13.0, SECONDARY);
+            self.text(48.0, actions_y + 60.0, "已比较 —", 14.0, SECONDARY);
             return;
         }
         self.text(48.0, 140.0, format!("日期 {}", self.shell.analysis_days), 14.0, TEXT);
@@ -463,15 +489,14 @@ impl Pen<'_> {
         let canvas = self.canvas_rect(1);
         self.draw_canvas(canvas, 0, false);
         let ids = self.shell.shown_preview_ids();
-        let label = if ids.is_empty() && self.shell.viewer.favorites_only {
-            copy::FAVORITES_EMPTY.to_string()
-        } else {
-            format!("{} / {}", self.shell.viewer.index.unwrap_or(0) + 1, ids.len().max(1))
-        };
-        let label_x = canvas.0 + 12.0 + histogram_box().0 + 12.0;
-        self.bounded_text(label_x + 4.0, canvas.1 + 16.0, label, 13.0, TEXT, Some(142.0));
-        if ids.is_empty() && self.shell.viewer.favorites_only {
+        let empty_favorites = ids.is_empty() && self.shell.viewer.favorites_only;
+        if empty_favorites {
+            let label_x = canvas.0 + 12.0 + histogram_box().0 + 12.0;
+            self.text(label_x, canvas.1 + 16.0, copy::FAVORITES_EMPTY, 14.0, TEXT);
             self.button(label_x, canvas.1 + 48.0, 140.0, copy::SHOW_ALL, ControlId::ShowAllPhotos, false);
+        } else {
+            let label = format!("{} / {}", self.shell.viewer.index.unwrap_or(0) + 1, ids.len().max(1));
+            self.bounded_text(canvas.0 + canvas.2 - 150.0, canvas.1 + canvas.3 + 2.0, label, 14.0, TEXT, Some(134.0));
         }
         if !ids.is_empty() {
             let cell = 76.0;
@@ -517,7 +542,7 @@ impl Pen<'_> {
                 return;
             }
             let offset = self.shell.date_offset.min(snapshot.days.len().saturating_sub(view.date_rows));
-            self.text(16.0, y, format!("{}–{} / {} 天", offset + 1, (offset + view.date_rows).min(snapshot.days.len()), snapshot.days.len()), 12.0, SECONDARY);
+            self.text(16.0, y, format!("{}–{} / {} 天", offset + 1, (offset + view.date_rows).min(snapshot.days.len()), snapshot.days.len()), 14.0, SECONDARY);
             y += 28.0;
             for day in snapshot.days.iter().skip(offset).take(view.date_rows) {
                 let selected = self.shell.selected_day.as_deref() == Some(day.day_key.as_str());
@@ -545,7 +570,7 @@ impl Pen<'_> {
                     content_x,
                     self.metrics.header_height() + 46.0,
                     format!("保留 {}    喜欢 {}    待删除 {}", counts.kept, counts.liked, counts.deleted),
-                    13.0,
+                    14.0,
                     SECONDARY,
                 );
                 let note = grouping_note(
@@ -553,7 +578,7 @@ impl Pen<'_> {
                     snapshot.source == GroupingSource::DateOnly,
                     &day.day_key,
                 );
-                self.text(content_x, self.metrics.header_height() + 68.0, note, 13.0, ACCENT);
+                self.text(content_x, self.metrics.header_height() + 68.0, note, 14.0, TEXT);
                 if !day.failures.is_empty() {
                     let shown = day
                         .failures
@@ -562,12 +587,13 @@ impl Pen<'_> {
                         .map(|item| format!("{} {}", item.photo_id, item.reason))
                         .collect::<Vec<_>>()
                         .join("；");
-                    self.text(
+                    self.bounded_text(
                         content_x,
                         self.metrics.header_height() + 92.0,
                         format!("{} 张分析失败：{shown}", day.failures.len()),
-                        12.0,
-                        DELETE,
+                        14.0,
+                        DELETE_TEXT,
+                        Some(content_w),
                     );
                 }
                 let trash_label = if self.shell.is_sample() {
@@ -576,8 +602,8 @@ impl Pen<'_> {
                     format!("待删除 {}", counts.deleted)
                 };
                 self.button(content_x + content_w - 220.0, self.metrics.header_height() + 16.0, 210.0, &trash_label, ControlId::TrashOpen, false);
-                if self.shell.is_sample() {
-                    self.text(content_x, self.metrics.header_height() + 92.0, copy::SAMPLE_TRASH_DISABLED, 12.0, SECONDARY);
+                if self.shell.is_sample() && day.failures.is_empty() {
+                    self.text(content_x, self.metrics.header_height() + 92.0, copy::SAMPLE_TRASH_DISABLED, 14.0, SECONDARY);
                 }
                 let card_top = self.metrics.header_height() + 120.0;
                 let normal = day.normal_group.is_some();
@@ -598,10 +624,10 @@ impl Pen<'_> {
                     };
                     self.fill(x, y + 24.0, width, height, if self.shell.group_focus == Some(index) { SELECTED } else { SURFACE });
                     self.push_hit(HitCmd { x, y: y + 24.0, width, height, id: ControlId::OpenGroup(group.group_id.clone()) });
-                    self.text(x + 8.0, y + 32.0, label, 13.0, TEXT);
+                    self.bounded_text(x + 8.0, y + 32.0, label, 14.0, TEXT, Some(width - 16.0));
                     let residual = group.member_ids.iter().filter(|id| self.shell.is_residual(id)).count();
                     if residual > 0 {
-                        self.text(x + 8.0, y + 56.0, format!("{residual} 张配对残留 · 须复核原图"), 13.0, DELETE);
+                        self.text(x + 8.0, y + 56.0, format!("{residual} 张配对残留 · 须复核原图"), 14.0, DELETE_TEXT);
                     }
                     let image_y = y + if residual > 0 { 80.0 } else { 54.0 };
                     let image_h = y + 24.0 + height - image_y - 8.0;
@@ -656,7 +682,7 @@ impl Pen<'_> {
         self.button(176.0, y, 140.0, copy::LIKE_AND_KEEP, ControlId::Decide(pickpick_rules::ReviewKeyDecision::LikeAndKeep), false);
         self.icon(IconKind::Heart, 288.0, y + 8.0, LIKE);
         self.button(328.0, y, 100.0, copy::KEEP, ControlId::Decide(pickpick_rules::ReviewKeyDecision::Keep), true);
-        self.text(24.0, y - 28.0, copy::MARK_DOES_NOT_MOVE, 12.0, SECONDARY);
+        self.text(24.0, y - 28.0, copy::MARK_DOES_NOT_MOVE, 14.0, SECONDARY);
         self.zoom_tools(460.0, y);
     }
 
@@ -673,7 +699,7 @@ impl Pen<'_> {
         self.button(274.0, y, 180.0, copy::DELETE_BOTH, ControlId::Decide(pickpick_rules::ReviewKeyDecision::DeleteBoth), false);
         self.button(464.0, y, 110.0, copy::KEEP_RIGHT, ControlId::Decide(pickpick_rules::ReviewKeyDecision::KeepRight), false);
         let tool_y = self.tool_row(590.0, y).1;
-        self.text(24.0, tool_y - 24.0, copy::MARK_DOES_NOT_MOVE, 12.0, SECONDARY);
+        self.text(24.0, tool_y - 24.0, copy::MARK_DOES_NOT_MOVE, 14.0, SECONDARY);
         self.zoom_tools(590.0, y);
     }
 
@@ -689,7 +715,7 @@ impl Pen<'_> {
         self.text(80.0, 180.0, copy::BUFFER_DONE, 28.0, TEXT);
         if self.shell.show_auto_kept {
             let name = self.shell.auto_kept_name.as_deref().unwrap_or("");
-            self.text(80.0, 224.0, format!("{} {name}", copy::AUTO_KEPT_PREFIX), 16.0, KEEP);
+            self.bounded_text(80.0, 224.0, format!("{} {name}", copy::AUTO_KEPT_PREFIX), 16.0, KEEP, Some(self.metrics.width - 160.0));
         }
         self.text(80.0, 268.0, format!("按 Ctrl Z {}", copy::BUFFER_HINT), 14.0, SECONDARY);
         self.button(80.0, 320.0, 120.0, copy::RETURN_GROUPS, ControlId::Back, false);
@@ -754,14 +780,16 @@ impl Pen<'_> {
         let footer = self.metrics.height - 118.0;
         match phase {
             TrashPhase::Manifest => {
-                self.text(148.0, 92.0, copy::TRASH_RULE, 12.0, SECONDARY);
+                let rule = wrap_lines(&[copy::TRASH_RULE.to_string()], width - 56.0);
+                let list_top = 102.0 + rule.len() as f64 * 22.0;
+                self.line_rows(148.0, 92.0, width - 56.0, list_top, 0, &rule);
                 let rows = trash.as_ref().map(|item| item.rows.clone()).unwrap_or_default();
                 let selected = trash.as_ref().map(|item| item.selected.clone()).unwrap_or_default();
                 let offset = trash.as_ref().map(|item| item.list_offset).unwrap_or(0);
                 if rows.is_empty() {
-                    self.text(148.0, 140.0, copy::TRASH_EMPTY, 14.0, TEXT);
+                    self.text(148.0, list_top + 16.0, copy::TRASH_EMPTY, 14.0, TEXT);
                 }
-                self.scroll_block(148.0, 124.0, width - 56.0, footer - 8.0, offset, &rows.iter().map(|row| {
+                self.scroll_block(148.0, list_top, width - 56.0, footer - 8.0, offset, &rows.iter().map(|row| {
                     let mark = if selected.contains(&row.photo_id) { "已勾选" } else { "未勾选" };
                     let files = if row.relative_names.is_empty() {
                         format!("{} 个文件", row.file_count)
@@ -791,7 +819,7 @@ impl Pen<'_> {
                     (label, row.photo_id.clone(), full)
                 }).collect::<Vec<_>>(), true);
                 let (photos, files) = trash_counts(self.shell);
-                self.text(148.0, footer, copy::selected_trash(photos, files), 13.0, TEXT);
+                self.text(148.0, footer, copy::selected_trash(photos, files), 14.0, TEXT);
                 self.button(148.0, footer + 28.0, 72.0, copy::CANCEL, ControlId::CancelDialog, false);
                 self.button(228.0, footer + 28.0, 120.0, copy::TRASH_CLEAR, ControlId::TrashClearSelected, false);
                 self.button(356.0, footer + 28.0, 72.0, "上", ControlId::TrashScroll(-1), false);
@@ -857,7 +885,7 @@ impl Pen<'_> {
     fn recovery(&mut self) {
         self.fill(120.0, 48.0, self.metrics.width - 240.0, self.metrics.height - 96.0, SURFACE);
         self.text(148.0, 64.0, "未完成的保护记录", 20.0, TEXT);
-        self.text(148.0, 96.0, "启动时只对账，不自动续删。下面的按钮只放回下一份暂存原件，不消耗回收站副本。", 12.0, SECONDARY);
+        self.text(148.0, 96.0, "启动时只对账，不自动续删。下面的按钮只放回下一份暂存原件，不消耗回收站副本。", 14.0, SECONDARY);
         let lines = self.shell.recovery_lines.clone();
         self.scroll_lines(148.0, 124.0, self.metrics.width - 296.0, self.metrics.height - 168.0, self.shell.recovery_offset, &lines);
         let footer = self.metrics.height - 90.0;
@@ -868,7 +896,10 @@ impl Pen<'_> {
     }
 
     fn scroll_lines(&mut self, x: f64, y: f64, width: f64, bottom: f64, offset: usize, lines: &[String]) {
-        let wrapped = wrap_lines(lines, width);
+        self.line_rows(x, y, width, bottom, offset, &wrap_lines(lines, width));
+    }
+
+    fn line_rows(&mut self, x: f64, y: f64, width: f64, bottom: f64, offset: usize, wrapped: &[String]) {
         let row = 22.0;
         let visible = ((bottom - y) / row).floor().max(1.0) as usize;
         let offset = offset.min(wrapped.len().saturating_sub(1));
@@ -877,7 +908,7 @@ impl Pen<'_> {
             if cursor + row > bottom {
                 break;
             }
-            self.text(x, cursor, line.clone(), 12.0, TEXT);
+            self.bounded_text(x, cursor, line, 14.0, TEXT, Some(width));
             cursor += row;
         }
     }
@@ -922,7 +953,9 @@ impl Pen<'_> {
         self.button(12.0, 12.0, 96.0, copy::RETURN_HOME, ControlId::Back, false);
         let pick_x = width - 360.0;
         if let Some(manifest) = &self.shell.manifest {
-            self.bounded_text(120.0, 20.0, format!("{} · {}", manifest.name, copy::photo_count(manifest.photos.len())), 14.0, TEXT, Some(pick_x - 132.0));
+            if self.shell.notice.is_none() || self.shell.dialog.is_some() {
+                self.bounded_text(120.0, 20.0, format!("{} · {}", manifest.name, copy::photo_count(manifest.photos.len())), 14.0, TEXT, Some(pick_x - 132.0));
+            }
         }
         self.button(pick_x, 12.0, 110.0, copy::PREVIEW_TITLE, ControlId::SwitchPreview, preview);
         self.button(pick_x + 120.0, 12.0, 110.0, copy::PICK_TITLE, ControlId::SwitchPick, !preview);
@@ -947,7 +980,7 @@ impl Pen<'_> {
             }
         }
         let day = self.shell.selected_day.as_deref().unwrap_or("");
-        self.text(140.0, self.metrics.header_height() + 40.0, copy::day_heading(day), 12.0, SECONDARY);
+        self.text(140.0, self.metrics.header_height() + 36.0, copy::day_heading(day), 14.0, SECONDARY);
     }
 
     fn tool_row(&self, x: f64, y: f64) -> (f64, f64) {
@@ -976,7 +1009,8 @@ impl Pen<'_> {
 
     fn canvas_rect(&self, panes: usize) -> (f64, f64, f64, f64) {
         let top = self.metrics.header_height() + if panes == 1 && self.shell.route == AppRoute::Preview { 8.0 } else { 56.0 };
-        let bottom = if self.shell.route == AppRoute::Preview { 154.0 } else { 88.0 }
+        // Reserve a caption row outside the photo scissor, before the filmstrip or tools.
+        let bottom = if self.shell.route == AppRoute::Preview { 178.0 } else { 112.0 }
             + if panes == 2 && self.tool_row(590.0, 0.0).1 < 0.0 { 44.0 } else { 0.0 };
         (24.0, top, self.metrics.width - 48.0, (self.metrics.height - top - bottom).max(80.0))
     }
@@ -1022,11 +1056,17 @@ impl Pen<'_> {
             });
         }
         if texture.key.is_some() {
-            self.bounded_text(rect.0 + 16.0, rect.1 + rect.3 - 28.0, self.source_label(slot), 12.0, SECONDARY, Some(rect.2 - 32.0));
+            let page_label_space = if self.shell.route == AppRoute::Preview { 150.0 } else { 0.0 };
+            self.bounded_text(rect.0 + 16.0, rect.1 + rect.3 + 2.0, self.source_label(slot), 14.0, TEXT, Some(rect.2 - 32.0 - page_label_space));
         }
         if let Some(message) = &texture.failure {
-            self.bounded_text(rect.0 + 24.0, rect.1 + rect.3 / 2.0, message.clone(), 13.0, SECONDARY, Some(rect.2 - 48.0));
-            self.button(rect.0 + 24.0, rect.1 + rect.3 / 2.0 + 24.0, 88.0, "重试", ControlId::RetryImage(slot), false);
+            let lines = wrap_lines(std::slice::from_ref(message), rect.2 - 48.0);
+            let top = rect.1 + 24.0;
+            let bottom = rect.1 + rect.3 - 60.0;
+            let text_y = (rect.1 + rect.3 / 2.0 - (lines.len().saturating_sub(1) as f64 * 11.0)).max(top);
+            let button_y = (text_y + lines.len() as f64 * 22.0 + 2.0).min(bottom);
+            self.line_rows(rect.0 + 24.0, text_y, rect.2 - 48.0, button_y, 0, &lines);
+            self.button(rect.0 + 24.0, button_y, 88.0, "重试", ControlId::RetryImage(slot), false);
         }
         if let Some(histogram) = &texture.histogram {
             let (x, y) = histogram_origin(rect.0, rect.1);

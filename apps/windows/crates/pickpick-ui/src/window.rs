@@ -976,7 +976,8 @@ fn draw_text(
     swash: &mut SwashCache,
     text: &crate::present::TextCmd,
 ) {
-    let metrics = Metrics::new(text.size * scale as f32, text.size * scale as f32 * 1.25);
+    let font_px = text.size * scale as f32;
+    let metrics = Metrics::new(font_px, (font_px * 1.25).ceil());
     let mut buffer = Buffer::new(font_system, metrics);
     buffer.set_wrap(font_system, Wrap::None);
     buffer.set_size(font_system, None, Some(height as f32));
@@ -1000,9 +1001,9 @@ fn draw_text(
             shape_text(&mut buffer, font_system, &format!("{}…", &text.text[..ends[low]]));
         }
     }
-    let x = (text.x * scale) as i32;
-    let y = (text.y * scale) as i32;
-    let right = text.max_width.map_or(width as i32, |limit| ((text.x + limit) * scale) as i32).min(width as i32);
+    let x = (text.x * scale).round() as i32;
+    let y = (text.y * scale).round() as i32;
+    let right = text.max_width.map_or(width as i32, |limit| ((text.x + limit) * scale).round() as i32).min(width as i32);
     let color = text.color;
     buffer.draw(font_system, swash, Color::rgba(color.red, color.green, color.blue, color.alpha), |glyph_x, glyph_y, w, h, glyph| {
         let origin_x = x + glyph_x;
