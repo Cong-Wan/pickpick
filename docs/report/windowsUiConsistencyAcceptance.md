@@ -53,6 +53,6 @@
 
 ## 发布结果与保留项
 
-`.tmp/ui-accept/debug.log` 与 `release.log` 记录 Debug／Release 离线构建，`stage.log` 包含全新暂存、普通与延迟依赖闭包和 `checkLayout.cmake`。新目录 `.build/windows/x64/stage/0.1.0-ui-consistency-7ec6533fdc524d8fa4be83735b18234b/`。`package-hash.log` 独立复算清单中 8 个文件，EXE SHA-256 为 `EDEDB7AAA62FF2EC8175B63A11D4786D680E23EA23DAB5B3309F429A0B885998`，清单 SHA-256 为 `CE52706478076F9722E8DAFA8E28017131409D67DDAA3A1AFFF0F1B1366DAEBE`。W 日志核对 exe、桥、CUDA 运行时及 VC143 运行库均来自该包，驱动来自系统。未在无驱动、无 Toolkit 或干净机器测试。
+`.tmp/ui-accept/debug.log` 与 `release.log` 记录 Debug／Release 离线构建，`stage.log` 包含全新暂存、普通与延迟依赖闭包和 `checkLayout.cmake`。新目录 `.build/windows/x64/stage/0.1.0-ui-consistency-73da6542f41d4645abd01a1615ac41a7/`。`package-hash.log` 独立复算清单中 8 个文件，EXE SHA-256 为 `B92958E60C29F5A6E8BAFBBB29E3B7BC834A1D23B4FF3753BBB4BEB279CA0620`，清单 SHA-256 为 `E0072FCA7CF4F58715953F05505F6FD87CD4858C10B9937CC7CC4D02B85DB6AC`。W 日志核对 exe、桥、CUDA 运行时及 VC143 运行库均来自该包，驱动来自系统。未在无驱动、无 Toolkit 或干净机器测试。
 
 以上均为本地证据。没有运行测试框架、Mock 或清理操作，未查看私人原图、旧索引或系统回收站内容。安全回归在独立生产入口运行，未在真实窗口点击危险执行。未验项继续按表保留。工作区已有未跟踪 `vc140.pdb` 原样保留，未暂存。未推送、合并或改写历史。
