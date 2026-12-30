@@ -17,6 +17,7 @@
 #include <opencv2/imgproc.hpp>
 
 #include <algorithm>
+#include <condition_variable>
 #include <cstdlib>
 #include <cstring>
 #include <memory>
@@ -33,8 +34,31 @@ extern "C" void pickpick_wic_free(std::uint8_t* rgb);
 namespace pickpick::win {
 namespace {
 
-// Bound concurrent full-size source buffers independently of the feature pool.
-std::mutex analysisDecode;
+constexpr std::uint64_t decodeLimit = 1280ull << 20;
+std::mutex decodeMutex;
+std::condition_variable decodeReady;
+std::uint64_t availableBytes = decodeLimit;
+
+class decodePermit {
+public:
+    explicit decodePermit(std::uint64_t bytes) : bytes_(bytes) {
+        if (bytes > decodeLimit) throw similarity::sourceError("解码超过 1280 MiB 在途额度");
+        std::unique_lock lock(decodeMutex);
+        decodeReady.wait(lock, [&] { return availableBytes >= bytes_; });
+        availableBytes -= bytes_;
+    }
+    decodePermit(const decodePermit&) = delete;
+    decodePermit& operator=(const decodePermit&) = delete;
+    ~decodePermit() {
+        {
+            std::lock_guard lock(decodeMutex);
+            availableBytes += bytes_;
+        }
+        decodeReady.notify_all();
+    }
+private:
+    std::uint64_t bytes_;
+};
 
 struct jpegFailure : jpeg_error_mgr {
     jmp_buf jump;
@@ -45,7 +69,7 @@ void jpegExit(j_common_ptr info) {
     longjmp(failure->jump, 1);
 }
 
-std::vector<std::uint8_t> readFile(const std::string& path) {
+std::unique_ptr<FILE, int (*)(FILE*)> openSource(const std::string& path) {
     if (path.empty()) {
         throw similarity::sourceError("无法读取此文件");
     }
@@ -59,23 +83,29 @@ std::vector<std::uint8_t> readFile(const std::string& path) {
     if (file == nullptr) {
         throw similarity::sourceError("无法读取此文件");
     }
-    std::unique_ptr<FILE, int (*)(FILE*)> closer(file, std::fclose);
-    if (std::fseek(file, 0, SEEK_END) != 0) {
-        throw similarity::sourceError("无法读取此文件");
-    }
-    const long length = std::ftell(file);
-    if (length < 0 || length > (1280ll << 20)) {
-        throw similarity::sourceError("无法读取此文件");
-    }
-    if (std::fseek(file, 0, SEEK_SET) != 0) {
-        throw similarity::sourceError("无法读取此文件");
-    }
-    std::vector<std::uint8_t> bytes(static_cast<std::size_t>(length));
-    if (length > 0 && std::fread(bytes.data(), 1, bytes.size(), file) != bytes.size()) {
-        throw similarity::sourceError("无法读取此文件");
-    }
-    return bytes;
+    return {file, std::fclose};
 }
+
+class sourceReader {
+public:
+    explicit sourceReader(const std::string& path) : file_(openSource(path)) {
+        if (std::fseek(file_.get(), 0, SEEK_END) != 0) throw similarity::sourceError("无法读取此文件");
+        const long length = std::ftell(file_.get());
+        if (length < 0 || static_cast<std::uint64_t>(length) > decodeLimit) throw similarity::sourceError("无法读取此文件");
+        size = static_cast<std::size_t>(length);
+    }
+    std::vector<std::uint8_t> read(std::uint64_t offset, std::size_t count) const {
+        if (offset > size || count > size - offset || std::fseek(file_.get(), static_cast<long>(offset), SEEK_SET) != 0) {
+            throw similarity::sourceError("无法读取此文件");
+        }
+        std::vector<std::uint8_t> bytes(count);
+        if (count && std::fread(bytes.data(), 1, count, file_.get()) != count) throw similarity::sourceError("无法读取此文件");
+        return bytes;
+    }
+    std::size_t size = 0;
+private:
+    std::unique_ptr<FILE, int (*)(FILE*)> file_;
+};
 
 bool endsWithFold(const std::string& path, const char* extension) {
     const std::size_t length = std::strlen(extension);
@@ -122,12 +152,12 @@ std::optional<std::uint64_t> scalarValue(std::uint16_t type, const std::uint8_t*
     return std::nullopt;
 }
 
-std::optional<std::vector<directoryEntry>> readDirectory(const std::uint8_t* data, std::size_t size, std::uint64_t directory, bool little,
-                                                         bool needNext) {
+std::optional<std::vector<directoryEntry>> readDirectory(const sourceReader& file, std::uint64_t directory, bool little, bool needNext) {
+    const auto size = file.size;
     if (directory < 8 || directory > size || size - directory < 2) {
         return std::nullopt;
     }
-    const int count = read16(data + directory, little);
+    const int count = read16(file.read(directory, 2).data(), little);
     if (count <= 0 || count > 4096) {
         return std::nullopt;
     }
@@ -138,7 +168,8 @@ std::optional<std::vector<directoryEntry>> readDirectory(const std::uint8_t* dat
     }
     std::vector<directoryEntry> entries;
     entries.reserve(static_cast<std::size_t>(count));
-    const std::uint8_t* cursor = data + directory + 2;
+    const auto bytes = file.read(directory + 2, body + tail);
+    const std::uint8_t* cursor = bytes.data();
     for (int index = 0; index < count; ++index) {
         const std::uint8_t* entry = cursor + static_cast<std::size_t>(index) * 12;
         const auto value = scalarValue(read16(entry + 2, little), entry + 8, little);
@@ -174,8 +205,8 @@ bool inside(std::uint64_t offset, std::uint64_t length, std::size_t size) {
     return length > 0 && offset <= size && length <= size - offset;
 }
 
-std::optional<previewSegment> locateRw2(const std::uint8_t* data, std::size_t size, std::uint64_t directory, bool little) {
-    const auto entries = readDirectory(data, size, directory, little, false);
+std::optional<previewSegment> locateRw2(const sourceReader& file, std::uint64_t directory, bool little) {
+    const auto entries = readDirectory(file, directory, little, false);
     if (!entries) {
         return std::nullopt;
     }
@@ -191,20 +222,21 @@ std::optional<previewSegment> locateRw2(const std::uint8_t* data, std::size_t si
             orientation = static_cast<int>(entry.value);
         }
     }
-    if (!found || !inside(found->offset, found->length, size)) {
+    if (!found || !inside(found->offset, found->length, file.size)) {
         return std::nullopt;
     }
     found->orientation = orientation;
     return found;
 }
 
-std::optional<previewSegment> locateCr2(const std::uint8_t* data, std::size_t size, std::uint64_t directory, bool little) {
+std::optional<previewSegment> locateCr2(const sourceReader& file, std::uint64_t directory, bool little) {
+    const auto size = file.size;
     std::optional<previewSegment> best;
     std::uint64_t cursor = directory;
     std::uint64_t previous = 0;
     for (int depth = 0; depth < 8 && cursor >= 8 && cursor != previous; ++depth) {
         previous = cursor;
-        const auto entries = readDirectory(data, size, cursor, little, true);
+        const auto entries = readDirectory(file, cursor, little, true);
         if (!entries || entries->empty()) {
             break;
         }
@@ -245,10 +277,11 @@ std::optional<previewSegment> locateCr2(const std::uint8_t* data, std::size_t si
     return best;
 }
 
-std::optional<previewSegment> locateRawPreview(const std::vector<std::uint8_t>& bytes) {
-    if (bytes.size() < 16) {
+std::optional<previewSegment> locateRawPreview(const sourceReader& file) {
+    if (file.size < 16) {
         return std::nullopt;
     }
+    const auto bytes = file.read(0, 16);
     const bool little = bytes[0] == 0x49 && bytes[1] == 0x49;
     const bool big = bytes[0] == 0x4D && bytes[1] == 0x4D;
     if (!little && !big) {
@@ -257,10 +290,10 @@ std::optional<previewSegment> locateRawPreview(const std::vector<std::uint8_t>& 
     const std::uint16_t magic = read16(bytes.data() + 2, little);
     const std::uint64_t directory = read32(bytes.data() + 4, little);
     if (magic == 0x0055) {
-        return locateRw2(bytes.data(), bytes.size(), directory, little);
+        return locateRw2(file, directory, little);
     }
     if (magic == 42 && bytes[8] == 0x43 && bytes[9] == 0x52 && bytes[10] == 0x02) {
-        return locateCr2(bytes.data(), bytes.size(), directory, little);
+        return locateCr2(file, directory, little);
     }
     return std::nullopt;
 }
@@ -366,7 +399,8 @@ std::vector<std::uint8_t> orientRgb(std::vector<std::uint8_t> rgb, int& width, i
     return flipped;
 }
 
-std::vector<std::uint8_t> decodeJpeg(const std::uint8_t* data, std::size_t size, int& width, int& height, std::optional<int>& orientation) {
+std::vector<std::uint8_t> decodeJpeg(const std::uint8_t* data, std::size_t size, int& width, int& height,
+                                     std::optional<int>& orientation, std::uint64_t reserved) {
     if (size < 4 || data[0] != 0xFF || data[1] != 0xD8) {
         throw similarity::sourceError("无法解码 JPEG");
     }
@@ -381,9 +415,11 @@ std::vector<std::uint8_t> decodeJpeg(const std::uint8_t* data, std::size_t size,
     jpeg_create_decompress(&info);
     jpeg_mem_src(&info, const_cast<unsigned char*>(data), static_cast<unsigned long>(size));
     jpeg_read_header(&info, TRUE);
-    if (static_cast<std::uint64_t>(info.image_width) * info.image_height * 8 + size > (1280ull << 20)) {
+    const auto required = static_cast<std::uint64_t>(info.image_width) * info.image_height * 8 + size;
+    if (required > reserved) {
         jpeg_destroy_decompress(&info);
-        throw similarity::sourceError("JPEG 解码超过 1280 MiB 在途额度");
+        if (required > decodeLimit) throw similarity::sourceError("JPEG 解码超过 1280 MiB 在途额度");
+        return {};
     }
     info.out_color_space = JCS_RGB;
     jpeg_start_decompress(&info);
@@ -417,8 +453,7 @@ similarity::pixelBuffer deliverRgb(std::vector<std::uint8_t> rgb, int fullWidth,
         cv::Mat source(height, width, CV_8UC3, rgb.data());
         cv::Mat scaled;
         cv::resize(source, scaled, cv::Size(nextWidth, nextHeight), 0, 0, cv::INTER_AREA);
-        rgb.resize(static_cast<std::size_t>(nextWidth) * static_cast<std::size_t>(nextHeight) * 3);
-        std::memcpy(rgb.data(), scaled.data, rgb.size());
+        rgb = std::vector<std::uint8_t>(scaled.datastart, scaled.dataend);
         width = nextWidth;
         height = nextHeight;
     }
@@ -431,6 +466,24 @@ similarity::pixelBuffer deliverRgb(std::vector<std::uint8_t> rgb, int fullWidth,
     buffer.rowBytes = width * 3;
     buffer.format = similarity::pixelFormat::rgb8;
     return buffer;
+}
+
+similarity::pixelBuffer fetchJpeg(const sourceReader& input, previewSegment segment, int maxLongEdge,
+                                  int& sourceWidth, int& sourceHeight) {
+    // 大图先释放普通额度再独占解码，避免多个线程各持有部分额度并相互等待。
+    for (const auto reserved : {decodeLimit / 4, decodeLimit}) {
+        if (segment.length > reserved) continue;
+        const decodePermit permit(reserved);
+        const auto bytes = input.read(segment.offset, segment.length);
+        int width = 0;
+        int height = 0;
+        std::optional<int> orientation;
+        auto rgb = decodeJpeg(bytes.data(), bytes.size(), width, height, orientation, reserved);
+        if (rgb.empty()) continue;
+        rgb = orientRgb(std::move(rgb), width, height, orientation.value_or(segment.orientation));
+        return deliverRgb(std::move(rgb), width, height, maxLongEdge, sourceWidth, sourceHeight);
+    }
+    throw similarity::sourceError("JPEG 解码超过 1280 MiB 在途额度");
 }
 
 bool isStillPath(const std::string& path) {
@@ -558,8 +611,7 @@ bool winImageSource::supports(const similarity::photoAsset& asset, similarity::s
             return false;
         }
         try {
-            std::lock_guard<std::mutex> lock(analysisDecode);
-            return locateRawPreview(readFile(file->path)).has_value();
+            return locateRawPreview(sourceReader(file->path)).has_value();
         } catch (const similarity::sourceError&) {
             return false;
         }
@@ -572,48 +624,31 @@ bool winImageSource::supports(const similarity::photoAsset& asset, similarity::s
 
 similarity::pixelBuffer winImageSource::fetch(const similarity::photoAsset& asset, similarity::sourceKind kind, int maxLongEdge,
                                               int& sourceWidth, int& sourceHeight) {
-    std::lock_guard<std::mutex> lock(analysisDecode);
-    if (kind == similarity::sourceKind::jpeg) {
-        const similarity::sourceFile* jpeg = jpegFile(asset);
-        const similarity::sourceFile* still = jpeg == nullptr ? stillFile(asset) : nullptr;
-        const similarity::sourceFile* file = jpeg != nullptr ? jpeg : still;
-        if (file == nullptr) {
-            throw similarity::sourceError("来源不存在");
-        }
-        const std::vector<std::uint8_t> bytes = readFile(file->path);
-        int width = 0;
-        int height = 0;
-        std::vector<std::uint8_t> rgb;
-        if (still != nullptr) {
-            rgb = decodeStill(bytes.data(), bytes.size(), width, height);
-        } else {
-            std::optional<int> exifOrientation;
-            rgb = decodeJpeg(bytes.data(), bytes.size(), width, height, exifOrientation);
-            rgb = orientRgb(std::move(rgb), width, height, exifOrientation.value_or(1));
-        }
-        return deliverRgb(std::move(rgb), width, height, maxLongEdge, sourceWidth, sourceHeight);
-    }
-    if (kind == similarity::sourceKind::rawPreview) {
-        const similarity::sourceFile* file = rawFile(asset);
-        if (file == nullptr) {
-            throw similarity::sourceError("来源不存在");
-        }
-        const std::vector<std::uint8_t> container = readFile(file->path);
-        const std::optional<previewSegment> segment = locateRawPreview(container);
-        if (!segment) {
-            throw similarity::sourceError("无法定位 RAW 内嵌预览");
+    if (kind == similarity::sourceKind::jpeg || kind == similarity::sourceKind::rawPreview) {
+        const bool preview = kind == similarity::sourceKind::rawPreview;
+        const auto* file = preview ? rawFile(asset) : jpegFile(asset);
+        const bool still = !preview && !file;
+        if (still) file = stillFile(asset);
+        if (!file) throw similarity::sourceError("来源不存在");
+        const sourceReader input(file->path);
+        previewSegment segment{0, input.size, 1};
+        if (preview) {
+            const auto embedded = locateRawPreview(input);
+            if (!embedded) throw similarity::sourceError("无法定位 RAW 内嵌预览");
+            segment = *embedded;
         }
         int width = 0;
         int height = 0;
-        std::optional<int> exifOrientation;
-        std::vector<std::uint8_t> rgb =
-            decodeJpeg(container.data() + segment->offset, static_cast<std::size_t>(segment->length), width, height, exifOrientation);
-        // 内嵌 JPEG 已有 EXIF 时只用该值；否则用容器方向。两者不叠加。
-        const int orientation = exifOrientation.value_or(segment->orientation == 0 ? 1 : segment->orientation);
-        rgb = orientRgb(std::move(rgb), width, height, orientation);
-        return deliverRgb(std::move(rgb), width, height, maxLongEdge, sourceWidth, sourceHeight);
+        if (still) {
+            const decodePermit permit(decodeLimit);
+            const auto bytes = input.read(0, input.size);
+            auto rgb = decodeStill(bytes.data(), bytes.size(), width, height);
+            return deliverRgb(std::move(rgb), width, height, maxLongEdge, sourceWidth, sourceHeight);
+        }
+        return fetchJpeg(input, segment, maxLongEdge, sourceWidth, sourceHeight);
     }
     if (kind == similarity::sourceKind::rawDecode) {
+        const decodePermit permit(decodeLimit);
         const similarity::sourceFile* file = rawFile(asset);
         if (file == nullptr) {
             throw similarity::sourceError("来源不存在");
