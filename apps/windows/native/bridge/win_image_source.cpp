@@ -385,19 +385,18 @@ std::vector<std::uint8_t> orientRgb(std::vector<std::uint8_t> rgb, int& width, i
     if (!flipX && !flipY) {
         return rgb;
     }
-    std::vector<std::uint8_t> flipped(rgb.size());
     for (int y = 0; y < height; ++y) {
         for (int x = 0; x < width; ++x) {
             const int fromX = flipX ? width - 1 - x : x;
             const int fromY = flipY ? height - 1 - y : y;
             const std::size_t from = (static_cast<std::size_t>(fromY) * static_cast<std::size_t>(width) + static_cast<std::size_t>(fromX)) * 3;
             const std::size_t to = (static_cast<std::size_t>(y) * static_cast<std::size_t>(width) + static_cast<std::size_t>(x)) * 3;
-            flipped[to] = rgb[from];
-            flipped[to + 1] = rgb[from + 1];
-            flipped[to + 2] = rgb[from + 2];
+            swapped[to] = rgb[from];
+            swapped[to + 1] = rgb[from + 1];
+            swapped[to + 2] = rgb[from + 2];
         }
     }
-    return flipped;
+    return swapped;
 }
 
 std::vector<std::uint8_t> decodeJpeg(const std::uint8_t* data, std::size_t size, int& width, int& height,
@@ -452,9 +451,10 @@ similarity::pixelBuffer deliverRgb(std::vector<std::uint8_t> rgb, int fullWidth,
         const int nextWidth = std::max(1, static_cast<int>(std::lround(width * scale)));
         const int nextHeight = std::max(1, static_cast<int>(std::lround(height * scale)));
         cv::Mat source(height, width, CV_8UC3, rgb.data());
-        cv::Mat scaled;
-        cv::resize(source, scaled, cv::Size(nextWidth, nextHeight), 0, 0, cv::INTER_AREA);
-        rgb = std::vector<std::uint8_t>(scaled.datastart, scaled.dataend);
+        std::vector<std::uint8_t> resized(static_cast<std::size_t>(nextWidth) * nextHeight * 3);
+        cv::Mat scaled(nextHeight, nextWidth, CV_8UC3, resized.data());
+        cv::resize(source, scaled, scaled.size(), 0, 0, cv::INTER_AREA);
+        rgb = std::move(resized);
         width = nextWidth;
         height = nextHeight;
     }
