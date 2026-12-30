@@ -24,7 +24,7 @@ pub use scan::{
     EntryClass, ObservedSource, ScanOptions, ScannedLibrary, TrackedSource,
 };
 pub use protect::{
-    confirm_notice, index_dir, new_token, open_recorded_dir, planned_protect_dir, reconcile_lines, refuse_if_space_short,
+    confirm_notice, index_dir, new_token, next_staged_restore, open_recorded_dir, planned_protect_dir, reconcile_lines, refuse_if_space_short,
     restore_next_staged, restore_one, run, run_cancellable, ProtectFileReport, ProtectReport, ProtectRequest, ProtectTarget,
     StopAfter,
 };

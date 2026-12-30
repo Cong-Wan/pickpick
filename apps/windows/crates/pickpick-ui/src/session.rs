@@ -82,7 +82,7 @@ pub enum ControlId {
     TrashReview(String),
     TrashScroll(i32),
     TrashOpenProtect,
-    TrashRetry,
+    TrashRetry { token: String, relative: String },
     ReconcileLibrary,
     TrashRestore,
     TrashDismiss,
@@ -311,6 +311,8 @@ pub struct Shell {
     pub failure: Option<FailureState>,
     pub trash: Option<TrashUi>,
     pub recovery_lines: Vec<String>,
+    pub recovery_candidate: Option<(String, String)>,
+    pub protect_dir_available: bool,
     pub recovery_offset: usize,
     pub full_text: Option<String>,
     pub full_offset: usize,
@@ -360,6 +362,7 @@ impl Default for Shell {
 impl Shell {
     pub fn new() -> Self {
         let recovery_lines = pickpick_platform::reconcile_lines();
+        let recovery_candidate = pickpick_platform::next_staged_restore();
         let pending = recovery_lines.iter().any(|line| line.contains("未完成"));
         Self {
             route: AppRoute::Home,
@@ -387,6 +390,8 @@ impl Shell {
             failure: None,
             trash: None,
             recovery_lines,
+            recovery_candidate,
+            protect_dir_available: false,
             recovery_offset: 0,
             full_text: None,
             full_offset: 0,
@@ -429,7 +434,7 @@ impl Shell {
     }
 
     pub fn load_recovery(&mut self) {
-        self.recovery_lines = pickpick_platform::reconcile_lines();
+        self.refresh_recovery();
         let pending = self.recovery_lines.iter().any(|line| line.contains("未完成"));
         if pending && self.dialog.is_none() {
             self.dialog = Some(AppDialog::Recovery);
@@ -922,7 +927,7 @@ impl Shell {
                 id,
                 ControlId::TrashRestore | ControlId::TrashOpenProtect | ControlId::TrashScroll(_) | ControlId::TrashDismiss | ControlId::ReconcileLibrary
             ),
-            Some(AppDialog::Recovery) => matches!(id, ControlId::CancelDialog | ControlId::TrashScroll(_) | ControlId::TrashRetry),
+            Some(AppDialog::Recovery) => matches!(id, ControlId::CancelDialog | ControlId::TrashScroll(_) | ControlId::TrashShowFull(_) | ControlId::TrashRetry { .. }),
         }
     }
 
@@ -1014,7 +1019,7 @@ impl Shell {
             ControlId::TrashReview(photo_id) => self.review_original(&photo_id),
             ControlId::TrashScroll(delta) => self.scroll_trash(delta),
             ControlId::TrashOpenProtect => self.open_protect_dir(),
-            ControlId::TrashRetry => self.retry_protect(),
+            ControlId::TrashRetry { token, relative } => self.retry_protect(token, relative),
             ControlId::ReconcileLibrary => {
                 if self.can_reconcile() { self.reconcile_disk(); }
             }
@@ -1161,6 +1166,7 @@ impl Shell {
         self.thumbnails = ThumbnailCache::default();
         self.failure = None;
         self.trash = None;
+        self.protect_dir_available = false;
         self.rotations.clear();
         self.group_rotations.clear();
         self.auto_kept_name = None;
@@ -1996,6 +2002,7 @@ impl Shell {
                 if let Some(message) = &self.notice { lines.push(message.clone()); }
             }
         }
+        self.protect_dir_available = !report.protect_dir.is_empty() && std::path::Path::new(&report.protect_dir).is_dir();
         if let Some(trash) = &mut self.trash {
             trash.protect_dir = report.protect_dir.clone();
             trash.operation_token = report.operation_token.clone();
@@ -2292,10 +2299,24 @@ impl Shell {
         }
     }
 
-    fn retry_protect(&mut self) {
-        if self.cancel_requested() { return; }
-        let note = pickpick_platform::restore_next_staged();
+    fn refresh_recovery(&mut self) {
         self.recovery_lines = pickpick_platform::reconcile_lines();
+        self.recovery_candidate = pickpick_platform::next_staged_restore();
+    }
+
+    fn retry_protect(&mut self, token: String, relative: String) {
+        if self.cancel_requested() { return; }
+        let displayed = (token, relative);
+        if self.recovery_candidate.as_ref() != Some(&displayed) || pickpick_platform::next_staged_restore().as_ref() != Some(&displayed) {
+            self.refresh_recovery();
+            self.notice = Some("下一份保护记录已变化，请重新核对。此次未移动文件。".to_string());
+            return;
+        }
+        if self.cancel_requested() { return; }
+        let report = pickpick_platform::restore_one(&displayed.0, &displayed.1, pickpick_platform::StopAfter::RunToEnd);
+        let note = format!("{}：{}。这次只归位暂存原件，未续删，也未消耗回收站副本。", displayed.1, report.note);
+        self.refresh_recovery();
+        self.recovery_offset = 0;
         if self.imported.is_some() && self.manifest.is_some() {
             self.pre_delete = None;
             self.invalidate_disk_view(format!("{note} 请重新导入以核对恢复后的文件"));
@@ -2401,7 +2422,7 @@ impl Shell {
         self.review = None;
         self.full_text = None;
         self.slots.iter_mut().for_each(TextureSlot::invalidate);
-        self.recovery_lines = pickpick_platform::reconcile_lines();
+        self.refresh_recovery();
         if let Some(trash) = &mut self.trash { trash.selected.clear(); }
     }
 

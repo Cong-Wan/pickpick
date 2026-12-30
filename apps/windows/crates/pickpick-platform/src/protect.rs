@@ -242,7 +242,8 @@ pub fn restore_next_staged() -> String {
     )
 }
 
-fn next_staged_restore() -> Option<(String, String)> {
+/// Read the next eligible journal and relative file name without moving any file.
+pub fn next_staged_restore() -> Option<(String, String)> {
     let entries = fs::read_dir(index_dir()).ok()?;
     for entry in entries.flatten() {
         let path = entry.path();

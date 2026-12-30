@@ -967,7 +967,7 @@ impl Pen<'_> {
                 if trash.moved_files == 0 { lines.insert(0, copy::TRASH_NOTHING_MOVED.to_string()); }
                 self.scroll_lines(left, 154.0, inner, footer - 8.0, trash.list_offset, &lines);
                 self.styled_button(left, footer + 30.0, 110.0, copy::TRASH_RESTORE, ControlId::TrashRestore, if remaining > 0 { ButtonStyle::Standard } else { ButtonStyle::Disabled });
-                self.styled_button(left + 118.0, footer + 30.0, 130.0, "打开保护目录", ControlId::TrashOpenProtect, if !trash.protect_dir.is_empty() && std::path::Path::new(&trash.protect_dir).is_dir() { ButtonStyle::Standard } else { ButtonStyle::Disabled });
+                self.styled_button(left + 118.0, footer + 30.0, 130.0, "打开保护目录", ControlId::TrashOpenProtect, if self.shell.protect_dir_available { ButtonStyle::Standard } else { ButtonStyle::Disabled });
                 self.button(left + 256.0, footer + 30.0, 56.0, "上", ControlId::TrashScroll(-1), false);
                 self.button(left + 320.0, footer + 30.0, 56.0, "下", ControlId::TrashScroll(1), false);
                 if self.shell.can_reconcile() { self.button(left + inner - 240.0, footer + 30.0, 140.0, "重试核对磁盘", ControlId::ReconcileLibrary, false); }
@@ -982,13 +982,28 @@ impl Pen<'_> {
         self.fill(left - 24.0, 32.0, width, self.metrics.height - 64.0, SURFACE);
         self.text(left, 50.0, "保护记录 · 启动对账", 22.0, TEXT);
         self.bounded_text(left, 88.0, "启动时只对账。每次显式放回一份暂存原件，回收站副本保留，无自动续删。", 14.0, SECONDARY, Some(width - 48.0));
-        self.scroll_lines(left, 128.0, width - 48.0, self.metrics.height - 122.0, self.shell.recovery_offset, &self.shell.recovery_lines);
+        let candidate = self.shell.recovery_candidate.as_ref();
+        let top = if let Some((token, relative)) = candidate {
+            let prefix = format!("操作 {token} ");
+            let record = self.shell.recovery_lines.iter().skip_while(|line| !line.starts_with(&prefix)).skip(1).take_while(|line| !line.starts_with("操作 ")).find(|line| line.starts_with(&format!("未完成 {relative} 阶段 ")));
+            let detail = record.map_or_else(|| format!("保护记录尾号 {}", &token[token.len().saturating_sub(8)..]), |line| line.to_string());
+            self.fill(left, 118.0, width - 48.0, 76.0, BACKGROUND);
+            self.bounded_text(left + 10.0, 128.0, format!("下一份：{relative}"), 16.0, TEXT, Some(width - 142.0));
+            let original = record.and_then(|line| line.split_once(" 原路径 ")).and_then(|(_, value)| value.split_once(" 暂存 " )).map(|(path, _)| path).unwrap_or("原路径见保护记录");
+            self.bounded_text(left + 10.0, 156.0, format!("记录尾号 {} · {original}", &token[token.len().saturating_sub(8)..]), 14.0, SECONDARY, Some(width - 142.0));
+            self.button(left + width - 128.0, 136.0, 70.0, "全文", ControlId::TrashShowFull(detail), false);
+            210.0
+        } else {
+            self.text(left, 124.0, "当前没有可显式放回的暂存原件", 16.0, SECONDARY);
+            158.0
+        };
+        self.scroll_lines(left, top, width - 48.0, self.metrics.height - 122.0, self.shell.recovery_offset, &self.shell.recovery_lines);
         let footer = self.metrics.height - 90.0;
         self.button(left, footer, 88.0, copy::CLOSE, ControlId::CancelDialog, false);
         self.button(left + 98.0, footer, 64.0, "上", ControlId::TrashScroll(-1), false);
         self.button(left + 172.0, footer, 64.0, "下", ControlId::TrashScroll(1), false);
-        let pending = self.shell.recovery_lines.iter().any(|line| line.starts_with("未完成") && (line.contains("阶段 staged ") || line.contains("阶段 restore_intent ") || line.contains("原件已按身份和校验在保护目录")));
-        self.styled_button(left + width - 268.0, footer, 220.0, "放回下一份暂存原件", ControlId::TrashRetry, if pending { ButtonStyle::Standard } else { ButtonStyle::Disabled });
+        let id = candidate.map_or_else(|| ControlId::TrashRetry { token: String::new(), relative: String::new() }, |(token, relative)| ControlId::TrashRetry { token: token.clone(), relative: relative.clone() });
+        self.styled_button(left + width - 268.0, footer, 220.0, "放回上述暂存原件", id, if candidate.is_some() { ButtonStyle::Standard } else { ButtonStyle::Disabled });
     }
 
     fn scroll_lines(&mut self, x: f64, y: f64, width: f64, bottom: f64, offset: usize, lines: &[String]) {
