@@ -63,6 +63,7 @@ pub enum ControlId {
     Fit,
     RetryImage(usize),
     Rotate,
+    RotateLeft,
     SetSource(DisplaySource),
     ToggleLike,
     ToggleFavorites,
@@ -960,7 +961,8 @@ impl Shell {
                     if slot.failure.is_some() { slot.invalidate(); self.sync_slots(); }
                 }
             }
-            ControlId::Rotate => self.rotate(),
+            ControlId::Rotate => self.rotate(90),
+            ControlId::RotateLeft => self.rotate(-90),
             ControlId::SetSource(source) => self.set_source(source),
             ControlId::ToggleLike => self.apply_input(InputAction::ToggleLike),
             ControlId::ToggleFavorites => self.toggle_favorites(),
@@ -1510,7 +1512,7 @@ impl Shell {
         self.sync_slots();
     }
 
-    fn rotate(&mut self) {
+    fn rotate(&mut self, degrees: i32) {
         if !matches!(self.route, AppRoute::Preview | AppRoute::Review) {
             return;
         }
@@ -1518,12 +1520,12 @@ impl Shell {
             let Some(group) = self.selected_group.clone() else {
                 return;
             };
-            let next = (self.rotation_degrees(&group) + 90).rem_euclid(360);
+            let next = (self.rotation_degrees(&group) + degrees).rem_euclid(360);
             self.group_rotations.retain(|(id, _)| id != &group);
             self.group_rotations.push((group, next));
             next
         } else if let Some(id) = self.canvas_photo_id() {
-            let next = (self.rotation_degrees(&id) + 90).rem_euclid(360);
+            let next = (self.rotation_degrees(&id) + degrees).rem_euclid(360);
             self.rotations.retain(|(photo, _)| photo != &id);
             self.rotations.push((id, next));
             next
@@ -1535,12 +1537,17 @@ impl Shell {
         self.sync_slots();
     }
 
+    pub fn can_switch_source(&self) -> bool {
+        let visible = self.visible_photos();
+        let count = if self.is_comparing() { 2 } else { 1 };
+        visible.iter().take(count).any(|photo| fixed_source(photo).is_none())
+    }
+
     fn set_source(&mut self, source: DisplaySource) {
         if !matches!(self.route, AppRoute::Preview | AppRoute::Review) {
             return;
         }
-        let visible = self.visible_photos();
-        if visible.is_empty() || visible.iter().all(|item| fixed_source(item).is_some()) {
+        if !self.can_switch_source() {
             return;
         }
         self.source = source;

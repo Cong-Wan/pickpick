@@ -814,7 +814,10 @@ fn raster_into(
     for histogram in &list.histograms {
         let (box_w, box_h) = crate::canvas::histogram_box();
         fill_rect(pixels, width, height, scale, histogram.x, histogram.y, box_w, box_h, Srgb::rgb(0x101820).with_alpha(200));
-        draw_curve(pixels, width, height, scale, histogram.x, histogram.y, box_w, box_h, &histogram.red, Srgb::rgb(0xE23867));
+        for part in [0.25, 0.5, 0.75] {
+            fill_rect(pixels, width, height, scale, histogram.x + 6.0 + (box_w - 12.0) * part, histogram.y + 20.0, 0.5, box_h - 26.0, Srgb::rgb(0xFFFFFF).with_alpha(45));
+        }
+        draw_curve(pixels, width, height, scale, histogram.x, histogram.y, box_w, box_h, &histogram.red, Srgb::rgb(0xFF6666));
         draw_curve(pixels, width, height, scale, histogram.x, histogram.y, box_w, box_h, &histogram.green, Srgb::rgb(0x168058));
         draw_curve(pixels, width, height, scale, histogram.x, histogram.y, box_w, box_h, &histogram.blue, Srgb::rgb(0x1769ED));
     }
@@ -994,17 +997,19 @@ fn draw_curve(
     y: f64,
     box_w: f64,
     box_h: f64,
-    samples: &[f32; 64],
+    samples: &[f32; 256],
     color: Srgb,
 ) {
-    let stroke = (crate::theme::ICON_STROKE * scale).max(1.0);
-    for index in 1..64 {
+    let stroke = (1.1 * scale).max(1.0);
+    for index in 1..256 {
         let previous = samples[index - 1].clamp(0.0, 1.0) as f64;
         let current = samples[index].clamp(0.0, 1.0) as f64;
-        let x0 = x + box_w * (index - 1) as f64 / 63.0;
-        let x1 = x + box_w * index as f64 / 63.0;
-        let y0 = y + box_h - 6.0 - previous * (box_h - 12.0);
-        let y1 = y + box_h - 6.0 - current * (box_h - 12.0);
+        let x0 = x + 6.0 + (box_w - 12.0) * (index - 1) as f64 / 255.0;
+        let x1 = x + 6.0 + (box_w - 12.0) * index as f64 / 255.0;
+        let bottom = y + box_h - 6.0;
+        let y0 = bottom - previous * (box_h - 26.0);
+        let y1 = bottom - current * (box_h - 26.0);
+        fill_rect(pixels, width, height, scale, x0, y0, x1 - x0, bottom - y0, color.with_alpha(20));
         line(pixels, width, height, x0 * scale, y0 * scale, x1 * scale, y1 * scale, stroke, color);
     }
 }

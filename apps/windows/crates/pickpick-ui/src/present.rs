@@ -98,9 +98,9 @@ pub struct PhotoCmd {
 pub struct HistogramCmd {
     pub x: f64,
     pub y: f64,
-    pub red: [f32; 64],
-    pub green: [f32; 64],
-    pub blue: [f32; 64],
+    pub red: [f32; 256],
+    pub green: [f32; 256],
+    pub blue: [f32; 256],
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -578,44 +578,37 @@ impl Pen<'_> {
     fn preview(&mut self) {
         self.chrome(true);
         let canvas = self.canvas_rect(1);
-        self.draw_canvas(canvas, 0, false);
         let ids = self.shell.shown_preview_ids();
-        let empty_favorites = ids.is_empty() && self.shell.viewer.favorites_only;
-        if empty_favorites {
-            let label_x = canvas.0 + 12.0 + histogram_box().0 + 12.0;
-            self.text(label_x, canvas.1 + 16.0, copy::FAVORITES_EMPTY, 14.0, TEXT);
-            self.button(label_x, canvas.1 + 48.0, 140.0, copy::SHOW_ALL, ControlId::ShowAllPhotos, false);
-        } else {
-            let label = format!("{} / {}", self.shell.viewer.index.unwrap_or(0) + 1, ids.len().max(1));
-            self.bounded_text(canvas.0 + canvas.2 - 150.0, canvas.1 + canvas.3 + 2.0, label, 14.0, TEXT, Some(134.0));
-        }
-        if !ids.is_empty() {
-            let cell = 76.0;
-            let count = ((canvas.2 / cell).floor() as usize).max(1).min(ids.len());
-            let index = self.shell.viewer.index.unwrap_or(0).min(ids.len() - 1);
-            let first = index.saturating_sub(count / 2).min(ids.len() - count);
-            for (offset, id) in ids.iter().skip(first).take(count).enumerate() {
-                let x = canvas.0 + offset as f64 * cell;
-                let y = self.metrics.height - 140.0;
-                self.push_hit(HitCmd { x, y, width: cell - 4.0, height: 72.0, id: ControlId::SelectPhoto(id.clone()) });
-                self.thumbnail(id, x, y, cell - 4.0, 72.0, self.shell.viewer.photo_id.as_ref() == Some(id));
-            }
-        }
+        let index = self.shell.viewer.index.unwrap_or(0);
+        let liked = self.shell.reviews.counts(&self.shell.preview_order()).liked;
         let y = self.metrics.height - 52.0;
-        if self.shell.viewer.photo_id.is_some() {
-            self.button(24.0, y, 88.0, "上一张", ControlId::MovePhoto(-1), false);
-            self.button(120.0, y, 88.0, "下一张", ControlId::MovePhoto(1), false);
-            let like = self
-                .shell
-                .viewer
-                .photo_id
-                .as_ref()
-                .map(|id| self.shell.reviews.photo(id).liked)
-                .unwrap_or(false);
-            self.styled_button(220.0, y, 122.0, if like { "♥ 已喜欢" } else { "♡ 喜欢" }, ControlId::ToggleLike, if like { ButtonStyle::Selected } else { ButtonStyle::Standard });
-            self.zoom_tools(478.0, y);
+        let filter = if self.shell.viewer.favorites_only { ButtonStyle::Selected } else { ButtonStyle::Standard };
+        self.styled_button(self.metrics.width - 164.0, y, 140.0, &format!("只看喜欢 {liked}"), ControlId::ToggleFavorites, filter);
+        if ids.is_empty() {
+            self.fill(canvas.0, canvas.1, canvas.2, canvas.3, CANVAS);
+            self.center_text(canvas.0, canvas.1 + canvas.3 / 2.0 - 34.0, canvas.2, copy::FAVORITES_EMPTY, 20.0, TEXT);
+            self.button(self.metrics.width / 2.0 - 70.0, canvas.1 + canvas.3 / 2.0 + 6.0, 140.0, copy::SHOW_ALL, ControlId::ShowAllPhotos, false);
+            return;
         }
-        self.button(360.0, y, 110.0, "只看喜欢", ControlId::ToggleFavorites, false);
+        self.draw_canvas(canvas, 0, false);
+        self.bounded_text(canvas.0 + canvas.2 - 150.0, canvas.1 + canvas.3 + 2.0, format!("{} / {}", index + 1, ids.len()), 14.0, TEXT, Some(134.0));
+        let (thumb_w, thumb_h) = if self.metrics.short() { (70.0, 48.0) } else { (80.0, 58.0) };
+        let cell = thumb_w + 6.0;
+        let count = ((canvas.2 / cell).floor() as usize).max(1).min(ids.len());
+        let first = index.min(ids.len()-1).saturating_sub(count / 2).min(ids.len() - count);
+        let strip_x = (self.metrics.width - (count as f64 * cell - 6.0)) / 2.0;
+        for (offset, id) in ids.iter().skip(first).take(count).enumerate() {
+            let x = strip_x + offset as f64 * cell;
+            let thumb_y = self.metrics.height - 132.0;
+            self.push_hit(HitCmd { x, y: thumb_y, width: thumb_w, height: thumb_h, id: ControlId::SelectPhoto(id.clone()) });
+            self.thumbnail(id, x, thumb_y, thumb_w, thumb_h, self.shell.viewer.photo_id.as_ref() == Some(id));
+            if self.shell.reviews.photo(id).liked { self.text(x + thumb_w - 22.0, thumb_y + thumb_h - 22.0, "♥", 16.0, LIKE); }
+        }
+        self.styled_button(24.0, y, 86.0, "← 上一张", ControlId::MovePhoto(-1), if index > 0 { ButtonStyle::Standard } else { ButtonStyle::Disabled });
+        self.styled_button(118.0, y, 86.0, "下一张 →", ControlId::MovePhoto(1), if index + 1 < ids.len() { ButtonStyle::Standard } else { ButtonStyle::Disabled });
+        let like = self.shell.viewer.photo_id.as_ref().is_some_and(|id| self.shell.reviews.photo(id).liked);
+        self.styled_button(self.metrics.width / 2.0 - 78.0, y, 156.0, if like { "♥ 已喜欢 · 空格" } else { "♡ 喜欢 · 空格" }, ControlId::ToggleLike, if like { ButtonStyle::Selected } else { ButtonStyle::Standard });
+        self.zoom_tools((self.metrics.width - 456.0) / 2.0, self.metrics.header_height() + 8.0);
     }
 
     fn groups(&mut self) {
@@ -1061,7 +1054,7 @@ impl Pen<'_> {
     }
 
     fn tool_row(&self, x: f64, y: f64) -> (f64, f64) {
-        if x + 452.0 > self.metrics.width - 24.0 {
+        if x + 456.0 > self.metrics.width - 24.0 {
             (24.0, y - 44.0)
         } else {
             (x, y)
@@ -1070,21 +1063,24 @@ impl Pen<'_> {
 
     fn zoom_tools(&mut self, x: f64, y: f64) {
         let (x, y) = self.tool_row(x, y);
-        self.button(x, y, 48.0, "−", ControlId::ZoomOut, false);
-        let label = if (self.shell.canvas.zoom - 1.0).abs() < 0.001 {
-            copy::FIT.to_string()
+        let zoom = self.shell.canvas.zoom;
+        self.styled_button(x, y, 40.0, "−", ControlId::ZoomOut, if zoom > crate::canvas::ZOOM_FIT { ButtonStyle::Standard } else { ButtonStyle::Disabled });
+        let label = if (zoom - 1.0).abs() < 0.001 { copy::FIT.to_string() } else { format!("{zoom:.1} 倍") };
+        self.button(x + 46.0, y, 72.0, &label, ControlId::Fit, false);
+        self.styled_button(x + 124.0, y, 40.0, "+", ControlId::ZoomIn, if zoom < crate::canvas::ZOOM_MAX { ButtonStyle::Standard } else { ButtonStyle::Disabled });
+        self.button(x + 170.0, y, 72.0, "↶ 90°", ControlId::RotateLeft, false);
+        self.button(x + 248.0, y, 72.0, "↷ 90°", ControlId::Rotate, false);
+        if self.shell.can_switch_source() {
+            self.styled_button(x + 326.0, y, 62.0, "JPG", ControlId::SetSource(DisplaySource::Jpeg), if self.shell.source == DisplaySource::Jpeg { ButtonStyle::Selected } else { ButtonStyle::Standard });
+            self.styled_button(x + 394.0, y, 62.0, "RAW", ControlId::SetSource(DisplaySource::Raw), if self.shell.source == DisplaySource::Raw { ButtonStyle::Selected } else { ButtonStyle::Standard });
         } else {
-            format!("{:.1}", self.shell.canvas.zoom)
-        };
-        self.button(x + 56.0, y, 72.0, &label, ControlId::Fit, false);
-        self.button(x + 136.0, y, 48.0, "+", ControlId::ZoomIn, false);
-        self.button(x + 196.0, y, 96.0, "↻ 旋转", ControlId::Rotate, false);
-        self.button(x + 300.0, y, 72.0, "JPG", ControlId::SetSource(DisplaySource::Jpeg), false);
-        self.button(x + 380.0, y, 72.0, "RAW", ControlId::SetSource(DisplaySource::Raw), false);
+            let sources = self.shell.slots.iter().filter_map(|slot| slot.key.as_ref()).map(|key| source_name(self.shell, key)).collect::<Vec<_>>();
+            self.center_text(x + 326.0, y + 9.0, 130.0, if sources.len() > 1 && sources[0] != sources[1] { "两侧固定来源".to_string() } else { sources.first().map_or("固定来源".to_string(), |source| format!("{source} · 固定")) }, 14.0, SECONDARY);
+        }
     }
 
     fn canvas_rect(&self, panes: usize) -> (f64, f64, f64, f64) {
-        let top = self.metrics.header_height() + if panes == 1 && self.shell.route == AppRoute::Preview { 8.0 } else { 56.0 };
+        let top = self.metrics.header_height() + if panes == 1 && self.shell.route == AppRoute::Preview { 54.0 } else { 56.0 };
         // Reserve a caption row outside the photo scissor, before the filmstrip or tools.
         let bottom = if self.shell.route == AppRoute::Preview { 178.0 } else { 112.0 }
             + if panes == 2 && self.tool_row(590.0, 0.0).1 < 0.0 { 44.0 } else { 0.0 };
@@ -1148,51 +1144,28 @@ impl Pen<'_> {
             let (x, y) = histogram_origin(rect.0, rect.1);
             let (box_w, box_h) = histogram_box();
             self.fill(x, y, box_w, box_h, Srgb::rgb(0x101820).with_alpha(180));
+            self.text(x + 7.0, y + 4.0, "RGB", 12.0, SURFACE);
             self.list.histograms.push(HistogramCmd {
                 x,
                 y,
-                red: sample_curve(&histogram.red),
-                green: sample_curve(&histogram.green),
-                blue: sample_curve(&histogram.blue),
+                red: histogram.red,
+                green: histogram.green,
+                blue: histogram.blue,
             });
         }
     }
 
     fn source_label(&self, slot: usize) -> String {
-        let key = self.shell.slots[slot].key.as_ref();
-        let name = key
-            .and_then(|item| self.shell.photo(&item.photo_id))
-            .map(|photo| photo.display_name.clone())
-            .unwrap_or_default();
-        let source = key.map(|item| item.source).unwrap_or(DisplaySource::Jpeg);
-        let residual = if key.is_some_and(|item| self.shell.is_residual(&item.photo_id)) { " · 配对残留须复核" } else { "" };
-        let state = if self.shell.slots[slot].failure.is_some() {
-            "失败"
-        } else if self.shell.slots[slot].rgba.is_some() {
-            match source {
-                DisplaySource::Raw => "真实显影",
-                DisplaySource::Jpeg => {
-                    if self
-                        .shell
-                        .photo(key.map(|item| item.photo_id.as_str()).unwrap_or(""))
-                        .and_then(|photo| photo.sample.as_ref())
-                        .is_some()
-                    {
-                        "示例主图"
-                    } else {
-                        "JPG 主图"
-                    }
-                }
-            }
-        } else {
-            "等待载入原图"
-        };
-        let mark = match source {
-            DisplaySource::Jpeg => "JPG",
-            DisplaySource::Raw => "RAW 显影",
-        };
-        format!("{mark} · {state}{residual} · {name}")
+        let texture = &self.shell.slots[slot];
+        let Some(key) = texture.key.as_ref() else { return "等待载入原图".to_string(); };
+        let photo = self.shell.photo(&key.photo_id);
+        let name = photo.and_then(|photo| crate::canvas::source_file(photo, key.source)).map(|file| file.relative_name.clone()).unwrap_or_else(|| self.shell.display_name(&key.photo_id));
+        let source = source_name(self.shell, key);
+        let residual = if self.shell.is_residual(&key.photo_id) { " · 配对残留须复核" } else { "" };
+        let state = if texture.failure.is_some() { "失败" } else if texture.rgba.is_some() { if key.source == DisplaySource::Raw { "真实显影" } else { "已载入" } } else { "载入中" };
+        format!("{source} · {state}{residual} · {name}")
     }
+
 }
 
 fn group_time_range(shell: &Shell, ids: &[String]) -> String {
@@ -1204,13 +1177,15 @@ fn group_time_range(shell: &Shell, ids: &[String]) -> String {
     }
 }
 
-fn sample_curve(values: &[f32; 256]) -> [f32; 64] {
-    let mut curve = [0.0; 64];
-    for (index, slot) in curve.iter_mut().enumerate() {
-        let start = index * 4;
-        *slot = values[start..start + 4].iter().sum::<f32>() / 4.0;
+fn source_name(shell: &Shell, key: &crate::canvas::OriginalRequestKey) -> String {
+    if key.source == DisplaySource::Raw { return "RAW".to_string(); }
+    let photo = shell.photo(&key.photo_id);
+    if photo.is_some_and(|photo| photo.sample.is_some()) { return "示例".to_string(); }
+    let file = photo.and_then(|photo| crate::canvas::source_file(photo, key.source));
+    if file.is_some_and(|file| file.kind == pickpick_core::FileKind::Other) {
+        return file.and_then(|file| file.relative_name.rsplit_once('.')).map_or("图像".to_string(), |(_, ext)| ext.to_ascii_uppercase());
     }
-    curve
+    "JPG".to_string()
 }
 
 fn trash_counts(shell: &Shell) -> (usize, usize) {
