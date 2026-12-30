@@ -213,7 +213,7 @@ struct ArmedPointer {
     context: PressContext,
 }
 
-/// The header and each card row fit entirely inside the content viewport.
+/// 键盘导航按完整行定位，绘制时允许末行超出窗口。
 #[derive(Clone, Copy)]
 pub struct GroupViewport {
     pub columns: usize,
@@ -327,7 +327,6 @@ pub struct Shell {
     pub full_text: Option<String>,
     pub full_offset: usize,
     sheet_generation: u64,
-    pub help_offset: usize,
     pub mode_offset: usize,
     pub(crate) import_progress: Option<ImportProgress>,
     analysis_started: Option<std::time::Instant>,
@@ -407,7 +406,6 @@ impl Shell {
             full_text: None,
             full_offset: 0,
             sheet_generation: 0,
-            help_offset: 0,
             mode_offset: 0,
             import_progress: None,
             analysis_started: None,
@@ -489,7 +487,7 @@ impl Shell {
         } else if matches!(self.dialog, Some(AppDialog::Mode(_))) {
             &mut self.mode_offset
         } else if matches!(self.dialog, Some(AppDialog::Shortcuts)) {
-            &mut self.help_offset
+            return;
         } else if matches!(self.dialog, Some(AppDialog::Recovery)) {
             &mut self.recovery_offset
         } else if let Some(trash) = &mut self.trash {
@@ -956,7 +954,7 @@ impl Shell {
         }
         match &self.dialog {
             None => true,
-            Some(AppDialog::Shortcuts) => matches!(id, ControlId::CancelDialog | ControlId::TrashScroll(_)),
+            Some(AppDialog::Shortcuts) => matches!(id, ControlId::CancelDialog),
             Some(AppDialog::Template { .. }) => matches!(id, ControlId::CancelDialog | ControlId::Template(_) | ControlId::RetryThumbnail(_)),
             Some(AppDialog::Mode(_)) => matches!(id, ControlId::CancelDialog | ControlId::ChoosePreview | ControlId::ChoosePick | ControlId::TrashScroll(_)),
             Some(AppDialog::TrashManifest { .. }) => matches!(
@@ -1097,7 +1095,6 @@ impl Shell {
             InputAction::Back => self.back(),
             InputAction::Help => {
                 if self.dialog.is_none() && self.route != AppRoute::Buffer {
-                    self.help_offset = 0;
                     self.dialog = Some(AppDialog::Shortcuts);
                 }
             }

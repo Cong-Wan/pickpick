@@ -670,8 +670,15 @@ impl Pen<'_> {
         self.styled_button(content_x + content_w - 210.0, header + 14.0, 210.0, &trash_label, ControlId::TrashOpen, if enabled { ButtonStyle::Standard } else { ButtonStyle::Disabled });
         let normal = day.normal_group.is_some();
         let total_rows = view.rows(groups.len(), normal);
-        let offset = self.shell.group_offset.min(view.last_offset(total_rows, normal));
-        let visible = view.visible_rows(offset, total_rows, normal);
+        let last = view.last_offset(total_rows, normal);
+        let offset = self.shell.group_offset.min(last);
+        if last > 0 {
+            let track = self.metrics.height - view.card_top - 8.0;
+            let thumb = (track * view.visible_rows(offset, total_rows, normal) as f64 / total_rows as f64).max(28.0);
+            let top = view.card_top + (track - thumb) * offset as f64 / last as f64;
+            self.fill(content_x + content_w + 9.0, view.card_top, 5.0, track, DIVIDER);
+            self.fill(content_x + content_w + 9.0, top, 5.0, thumb, SECONDARY);
+        }
         let card_w = similar_card_width(content_w, day.similar_groups.len(), narrow);
         if !normal || day.similar_groups.is_empty() {
             let label = format!("{} · 无", if !normal { copy::NORMAL_PHOTOS } else { copy::SIMILAR_PHOTOS });
@@ -679,15 +686,17 @@ impl Pen<'_> {
         }
         for (index, group) in groups.iter().enumerate() {
             let row = view.row_for(index, normal);
-            if row < offset || row >= offset + visible { continue; }
+            if row < offset { continue; }
             let row_y = view.row_y(row, offset, normal);
-            let first = (normal && index == 0) || (!normal && index == 0) || (normal && index == 1);
+            if row_y >= self.metrics.height { break; }
+            let first = index == 0 || (normal && index == 1);
             if first {
                 let kind = pages::group_kind_label(group.kind);
                 let title = if group.kind == GroupKind::Normal { format!("{kind} · {} 张", group.member_ids.len()) } else { format!("{kind} · {} 组", day.similar_groups.len()) };
                 self.text(content_x, row_y, title, 16.0, TEXT);
             }
             let y = row_y + if row <= usize::from(normal) { 26.0 } else { 0.0 };
+            if y >= self.metrics.height { break; }
             let (x, width, image_h, label) = if group.kind == GroupKind::Normal {
                 (content_x, content_w, normal_card_height(self.metrics.height), copy::NORMAL_PHOTOS.to_string())
             } else {
@@ -696,7 +705,7 @@ impl Pen<'_> {
             };
             let height = view.row_height(row, normal);
             self.fill(x, y, width, height, if self.shell.group_focus == Some(index) { SELECTED } else { SURFACE });
-            self.push_hit(HitCmd { x, y, width, height, id: ControlId::OpenGroup(group.group_id.clone()) });
+            self.push_hit(HitCmd { x, y, width, height: height.min(self.metrics.height - y), id: ControlId::OpenGroup(group.group_id.clone()) });
             let image_x = x + 4.0;
             let image_y = y + 4.0;
             let image_w = width - 8.0;
@@ -829,39 +838,45 @@ impl Pen<'_> {
     }
 
     fn shortcuts(&mut self) {
-        let width = 560.0;
-        let height = (self.metrics.height - 64.0).min(736.0);
-        let x = (self.metrics.width - width) / 2.0;
-        let y = (self.metrics.height - height) / 2.0;
-        self.fill(x, y, width, height, SURFACE);
-        self.text(x + 24.0, y + 20.0, copy::SHORTCUTS, 22.0, TEXT);
-        self.button(x + width - 96.0, y + 16.0, 72.0, copy::CLOSE, ControlId::CancelDialog, false);
-        let entries = [
+        let navigation = [
             ("通用", ""), ("选择文件夹（首页、浏览、分组、挑选）", "Ctrl+O"), ("快捷键帮助", "?"), ("返回、关闭、处理期间取消", "Esc"),
             ("放大 / 缩小 / 适应窗口", "+  −  R"), ("旋转、放大后平移", "工具按钮 / 拖动"),
             ("浏览", ""), ("上一张 / 下一张", "←  →"), ("切换喜欢", "空格 / 双击"),
             ("分组导航", ""), ("选择日期 / 切换分区焦点", "↑  ↓ / Tab"), ("定位组 / 打开组", "←  → / Enter"),
+        ];
+        let review = [
             ("正常组", ""), (copy::MARK_DELETE, "←  A"), (copy::KEEP, "→  D"), (copy::LIKE_AND_KEEP, "空格 / 双击"),
             ("相似组", ""), ("保留左侧 / 保留右侧", "←  →"), (copy::KEEP_BOTH, "空格"), (copy::DELETE_BOTH, "Delete / Backspace"),
             ("模板与撤回", ""), ("模板窗口选择左侧 / 右侧", "←  →"), (copy::CANCEL_TEMPLATE, "Esc"), ("挑选与完成页撤回", "Ctrl+Z"), ("完成页返回分组", "Esc / 点击空白"),
         ];
-        let top = y + 68.0;
-        let footer = y + height - 48.0;
-        let visible = ((footer - top) / 28.0).floor() as usize;
-        self.list.scroll_limit = entries.len().saturating_sub(visible);
-        let offset = self.shell.help_offset.min(self.list.scroll_limit);
-        for (index, (label, key)) in entries.iter().skip(offset).take(visible).enumerate() {
-            let row_y = top + index as f64 * 28.0;
-            if key.is_empty() { self.fill(x + 24.0, row_y, width - 48.0, 24.0, BACKGROUND); }
-            self.bounded_text(x + 30.0, row_y + 3.0, *label, 14.0, if key.is_empty() { ACCENT } else { TEXT }, Some(width - 214.0));
-            if !key.is_empty() {
-                self.fill(x + width - 178.0, row_y, 154.0, 24.0, BACKGROUND);
-                self.center_text(x + width - 178.0, row_y + 3.0, 154.0, *key, 14.0, SECONDARY);
+        let columns = [navigation.as_slice(), review.as_slice()];
+        let rows = columns.iter().map(|column| column.len()).max().unwrap_or(1);
+        let width = (self.metrics.width * 0.82).clamp(920.0, 1240.0).min(self.metrics.width - 32.0);
+        let row_h = ((self.metrics.height - 142.0) / rows as f64).clamp(28.0, 44.0);
+        let height = 88.0 + rows as f64 * row_h;
+        let x = (self.metrics.width - width) / 2.0;
+        let y = (self.metrics.height - height) / 2.0;
+        let column_w = (width - 80.0) / 2.0;
+        self.fill(x, y, width, height, SURFACE);
+        self.text(x + 24.0, y + 20.0, copy::SHORTCUTS, 22.0, TEXT);
+        self.button(x + width - 96.0, y + 16.0, 72.0, copy::CLOSE, ControlId::CancelDialog, false);
+        for (column, items) in columns.iter().enumerate() {
+            let left = x + 24.0 + column as f64 * (column_w + 32.0);
+            for (index, &(label, key)) in items.iter().enumerate() {
+                let top = y + 68.0 + index as f64 * row_h;
+                let baseline = top + (row_h - 20.0) / 2.0;
+                if key.is_empty() {
+                    self.fill(left, top + row_h - 3.0, column_w, 1.0, DIVIDER);
+                    self.text(left, baseline, label, 16.0, ACCENT);
+                    continue;
+                }
+                let key_w = (column_w * 0.33).clamp(138.0, 164.0);
+                let key_x = left + column_w - key_w;
+                self.bounded_text(left, baseline, label, 15.0, TEXT, Some(column_w - key_w - 8.0));
+                self.fill(key_x, top + 4.0, key_w, row_h - 8.0, BACKGROUND);
+                self.center_text(key_x, baseline, key_w, key, 14.0, TEXT);
             }
         }
-        self.text(x + 24.0, footer + 13.0, format!("{}–{} / {} · 滚动查看", offset + 1, (offset + visible).min(entries.len()), entries.len()), 14.0, SECONDARY);
-        self.button(x + width - 164.0, footer + 4.0, 64.0, "上", ControlId::TrashScroll(-1), false);
-        self.button(x + width - 92.0, footer + 4.0, 64.0, "下", ControlId::TrashScroll(1), false);
     }
 
     fn trash(&mut self, phase: TrashPhase) {
