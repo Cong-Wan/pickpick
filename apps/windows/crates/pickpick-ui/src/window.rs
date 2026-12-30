@@ -799,11 +799,16 @@ fn raster_into(
     }
     for thumb in &list.thumbnails {
         if let Some(Ok(image)) = &thumb.value {
-            let scale_to_fit = (thumb.width / f64::from(image.width)).min(thumb.height / f64::from(image.height));
-            let w = f64::from(image.width) * scale_to_fit;
-            let h = f64::from(image.height) * scale_to_fit;
-            blit_rgba(pixels, width, height, scale, thumb.x + (thumb.width - w) / 2.0, thumb.y + (thumb.height - h) / 2.0,
-                w, h, image.width, image.height, &image.rgba);
+            let aspect = f64::from(image.width) / f64::from(image.height);
+            let sparse = thumb.sparse && pickpick_rules::normal_card_uses_sparse_fill(thumb.width, thumb.height, aspect);
+            blit_rgba_region(pixels, width, height, scale, thumb.x, thumb.y, thumb.width, thumb.height,
+                image.width, image.height, &image.rgba, true);
+            if sparse {
+                fill_rect(pixels, width, height, scale, thumb.x, thumb.y, thumb.width, thumb.height, Srgb::rgb(0x000000).with_alpha(115));
+                let factor = (thumb.width / f64::from(image.width)).min(thumb.height / f64::from(image.height));
+                let (w, h) = (f64::from(image.width) * factor, f64::from(image.height) * factor);
+                blit_rgba(pixels, width, height, scale, thumb.x + (thumb.width - w)/2.0, thumb.y + (thumb.height - h)/2.0, w, h, image.width, image.height, &image.rgba);
+            }
         }
     }
     for histogram in &list.histograms {
@@ -878,9 +883,17 @@ fn blit_thumb(pixels: &mut [u8], width: u32, height: u32, scale: f64, thumb: &cr
 
 fn blit_rgba(pixels: &mut [u8], width: u32, height: u32, scale: f64, x: f64, y: f64, w: f64, h: f64,
              source_width: u32, source_height: u32, rgba: &[u8]) {
+    blit_rgba_region(pixels, width, height, scale, x, y, w, h, source_width, source_height, rgba, false);
+}
+
+fn blit_rgba_region(pixels: &mut [u8], width: u32, height: u32, scale: f64, x: f64, y: f64, w: f64, h: f64,
+                    source_width: u32, source_height: u32, rgba: &[u8], crop: bool) {
     if w <= 0.0 || h <= 0.0 || rgba_len(source_width, source_height) != Some(rgba.len()) { return; }
     let source_w = source_width as usize;
     let source_h = source_height as usize;
+    let aspect = source_width as f64 / source_height as f64;
+    let target = w / h;
+    let (u_span, v_span) = if crop && aspect > target { (target / aspect, 1.0) } else if crop { (1.0, aspect / target) } else { (1.0, 1.0) };
     let x0 = (x * scale).floor() as i32;
     let y0 = (y * scale).floor() as i32;
     let x1 = ((x + w) * scale).ceil() as i32;
@@ -889,13 +902,13 @@ fn blit_rgba(pixels: &mut [u8], width: u32, height: u32, scale: f64, x: f64, y: 
         if py < 0 || py as u32 >= height {
             continue;
         }
-        let v = ((py - y0) as f64 / (y1 - y0).max(1) as f64) * source_h as f64;
+        let v = (0.5 + (((py - y0) as f64 + 0.5) / (y1 - y0).max(1) as f64 - 0.5) * v_span) * source_h as f64;
         let sy = (v as usize).min(source_h - 1);
         for px in x0..x1 {
             if px < 0 || px as u32 >= width {
                 continue;
             }
-            let u = ((px - x0) as f64 / (x1 - x0).max(1) as f64) * source_w as f64;
+            let u = (0.5 + (((px - x0) as f64 + 0.5) / (x1 - x0).max(1) as f64 - 0.5) * u_span) * source_w as f64;
             let sx = (u as usize).min(source_w - 1);
             let index = (sy * source_w + sx) * 4;
             if index + 3 >= rgba.len() {

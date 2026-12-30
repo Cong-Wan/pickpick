@@ -111,6 +111,7 @@ pub struct ThumbnailCmd {
     pub width: f64,
     pub height: f64,
     pub selected: bool,
+    pub sparse: bool,
     pub value: Option<Thumbnail>,
 }
 
@@ -451,13 +452,17 @@ impl Pen<'_> {
     }
 
     fn thumbnail(&mut self, photo_id: &str, x: f64, y: f64, width: f64, height: f64, selected: bool) {
+        self.thumbnail_with_fill(photo_id, x, y, width, height, selected, false);
+    }
+
+    fn thumbnail_with_fill(&mut self, photo_id: &str, x: f64, y: f64, width: f64, height: f64, selected: bool, sparse: bool) {
         let Some(key) = self.shell.thumbnail_key(photo_id) else { return; };
         let value = self.shell.thumbnail(&key).cloned();
         self.fill(x, y, width, height, if selected { ACCENT } else { CANVAS });
         if selected && !matches!(value, Some(Ok(_))) {
             self.fill(x + 2.0, y + 2.0, width - 4.0, height - 4.0, CANVAS);
         }
-        self.list.thumbnails.push(ThumbnailCmd { key: key.clone(), x: x + 2.0, y: y + 2.0, width: width - 4.0, height: height - 4.0, selected, value: value.clone() });
+        self.list.thumbnails.push(ThumbnailCmd { key: key.clone(), x: x + 2.0, y: y + 2.0, width: width - 4.0, height: height - 4.0, selected, sparse, value: value.clone() });
         match value {
             None => self.bounded_text(x + 4.0, y + 4.0, "载入…", 12.0, TEXT, Some(width - 8.0)),
             Some(Err(reason)) => {
@@ -617,133 +622,118 @@ impl Pen<'_> {
         self.chrome(false);
         let narrow = self.metrics.narrow();
         let sidebar = library_sidebar_width(narrow);
-        self.fill(0.0, self.metrics.header_height(), sidebar, self.metrics.height - self.metrics.header_height(), SURFACE);
+        let header = self.metrics.header_height();
+        self.fill(0.0, header, sidebar, self.metrics.height - header, SURFACE);
         let view = GroupViewport::new(self.metrics);
-        self.text(16.0, self.metrics.header_height() + 16.0, copy::DATES, 14.0, TEXT);
-        let mut y = self.metrics.header_height() + 48.0;
-        if let Some(snapshot) = &self.shell.snapshot {
-            if snapshot.days.is_empty() {
-                self.text(sidebar + 24.0, self.metrics.header_height() + 24.0, "图库中已没有照片。可在本次结果中放回原件。", 14.0, TEXT);
-                return;
+        let Some(snapshot) = &self.shell.snapshot else { return; };
+        self.text(16.0, header + 16.0, format!("拍摄日期 · {} 天", snapshot.days.len()), 14.0, TEXT);
+        let total = self.shell.reviews.counts(&self.shell.preview_order());
+        let foot = self.metrics.height - 118.0;
+        self.text(16.0, foot, "图库进度", 14.0, TEXT);
+        self.text(16.0, foot + 24.0, format!("已处理 {} / {} 张", total.processed(), total.total), 14.0, SECONDARY);
+        self.progress_bar(16.0, foot + 48.0, sidebar - 32.0, total.processed() as f64 / total.total.max(1) as f64);
+        self.bounded_text(16.0, foot + 66.0, if self.shell.is_sample() { "示例仅演示标记" } else { "标记不移动原片" }, 14.0, SECONDARY, Some(sidebar - 32.0));
+        let content_x = sidebar + 24.0;
+        let content_w = library_content_width(self.metrics.width);
+        if snapshot.days.is_empty() {
+            self.center_text(content_x, header + 100.0, content_w, "图库中已没有照片", 22.0, TEXT);
+            self.center_text(content_x, header + 142.0, content_w, "可在本次结果中放回原件。", 14.0, SECONDARY);
+            return;
+        }
+        let offset = self.shell.date_offset.min(snapshot.days.len().saturating_sub(view.date_rows));
+        let cover = pickpick_rules::library_cover_side(narrow);
+        let mut y = header + 44.0;
+        for day in snapshot.days.iter().skip(offset).take(view.date_rows) {
+            let selected = self.shell.selected_day.as_deref() == Some(day.day_key.as_str());
+            let counts = self.shell.reviews.counts(&day.ordered_ids);
+            self.fill(8.0, y, sidebar - 16.0, view.date_row_height - 4.0, if selected { SELECTED } else { SURFACE });
+            self.push_hit(HitCmd { x: 8.0, y, width: sidebar - 16.0, height: view.date_row_height - 4.0, id: ControlId::SelectDay(day.day_key.clone()) });
+            if let Some(id) = day.ordered_ids.first() { self.thumbnail(id, 12.0, y + 6.0, cover, cover, selected); }
+            let name_x = 20.0 + cover;
+            self.bounded_text(name_x, y + 5.0, if day.day_key.is_empty() { copy::UNKNOWN_DAY.to_string() } else { day.day_key.replace('-', ".") }, 14.0, if selected { ACCENT } else { TEXT }, Some(sidebar - name_x - 8.0));
+            self.bounded_text(name_x, y + 26.0, if counts.pending() == 0 { format!("{} 张 · 已完成", counts.total) } else { format!("{} 张 · 待选 {}", counts.total, counts.pending()) }, 14.0, SECONDARY, Some(sidebar - name_x - 8.0));
+            y += view.date_row_height;
+        }
+        let Some(day) = snapshot.days.iter().find(|day| Some(&day.day_key) == self.shell.selected_day.as_ref()) else { return; };
+        let counts = self.shell.reviews.counts(&day.ordered_ids);
+        let groups = day.groups();
+        self.text(content_x, header + 12.0, copy::day_heading(&day.day_key), 22.0, TEXT);
+        self.text(content_x, header + 44.0, format!("共 {} 张照片 · {} 个分组", counts.total, groups.len()), 14.0, SECONDARY);
+        self.text(content_x, header + 68.0, format!("保留 {}    喜欢 {}    待删除 {}", counts.kept, counts.liked, counts.deleted), 14.0, SECONDARY);
+        let note = grouping_note(snapshot.source == GroupingSource::Sample, snapshot.source == GroupingSource::DateOnly, &day.day_key);
+        self.bounded_text(content_x, header + 92.0, format!("当日分析 · {note}"), 14.0, TEXT, Some(content_w - 170.0));
+        if !day.failures.is_empty() {
+            let details = day.failures.iter().map(|failure| format!("{} · {}", self.shell.display_name(&failure.photo_id), failure.reason)).collect::<Vec<_>>().join("\n");
+            self.styled_button(content_x + content_w - 156.0, header + 82.0, 156.0, &format!("{} 张失败 · 详情", day.failures.len()), ControlId::TrashShowFull(details), ButtonStyle::Danger);
+        }
+        let residual = day.ordered_ids.iter().filter(|id| self.shell.is_residual(id)).count();
+        let trash_label = if self.shell.is_sample() { format!("待删除 {} · 示例", counts.deleted) } else if residual > 0 { format!("待删除 {} · 残留 {residual}", counts.deleted) } else { format!("待删除 {}", counts.deleted) };
+        let enabled = !self.shell.is_sample() && (counts.deleted > 0 || residual > 0);
+        self.styled_button(content_x + content_w - 210.0, header + 14.0, 210.0, &trash_label, ControlId::TrashOpen, if enabled { ButtonStyle::Standard } else { ButtonStyle::Disabled });
+        let normal = day.normal_group.is_some();
+        let total_rows = view.rows(groups.len(), normal);
+        let offset = self.shell.group_offset.min(view.last_offset(total_rows, normal));
+        let visible = view.visible_rows(offset, total_rows, normal);
+        let card_w = similar_card_width(content_w, day.similar_groups.len(), narrow);
+        if !normal || day.similar_groups.is_empty() {
+            let label = if !normal { "正常照片 · 无" } else { "相似照片 · 无" };
+            self.bounded_text(content_x + content_w - 160.0, view.card_top, label, 14.0, SECONDARY, Some(160.0));
+        }
+        for (index, group) in groups.iter().enumerate() {
+            let row = view.row_for(index, normal);
+            if row < offset || row >= offset + visible { continue; }
+            let row_y = view.row_y(row, offset, normal);
+            let first = (normal && index == 0) || (!normal && index == 0) || (normal && index == 1);
+            if first {
+                let title = if group.kind == GroupKind::Normal { format!("正常照片 · {} 张", group.member_ids.len()) } else { format!("相似照片 · {} 组", day.similar_groups.len()) };
+                self.text(content_x, row_y, title, 16.0, TEXT);
             }
-            let offset = self.shell.date_offset.min(snapshot.days.len().saturating_sub(view.date_rows));
-            self.text(16.0, y, format!("{}–{} / {} 天", offset + 1, (offset + view.date_rows).min(snapshot.days.len()), snapshot.days.len()), 14.0, SECONDARY);
-            y += 28.0;
-            for day in snapshot.days.iter().skip(offset).take(view.date_rows) {
-                let selected = self.shell.selected_day.as_deref() == Some(day.day_key.as_str());
-                self.fill(8.0, y, sidebar - 16.0, 44.0, if selected { SELECTED } else { SURFACE });
-                self.list.hits.push(HitCmd {
-                    x: 8.0,
-                    y,
-                    width: sidebar - 16.0,
-                    height: 44.0,
-                    id: ControlId::SelectDay(day.day_key.clone()),
-                });
-                if let Some(id) = day.ordered_ids.first() {
-                    self.thumbnail(id, 12.0, y + 4.0, 36.0, 36.0, selected);
+            let y = row_y + if row <= usize::from(normal) { 26.0 } else { 0.0 };
+            let (x, width, image_h, label) = if group.kind == GroupKind::Normal {
+                (content_x, content_w, normal_card_height(self.metrics.height), "正常照片".to_string())
+            } else {
+                let similar = index - usize::from(normal);
+                (content_x + (similar % view.columns) as f64 * (card_w + similar_grid_gap(narrow)), card_w, similar_collage_height(self.metrics.height), format!("相似组 {:02}", similar + 1))
+            };
+            let height = view.row_height(row, normal);
+            self.fill(x, y, width, height, if self.shell.group_focus == Some(index) { SELECTED } else { SURFACE });
+            self.push_hit(HitCmd { x, y, width, height, id: ControlId::OpenGroup(group.group_id.clone()) });
+            let image_x = x + 4.0;
+            let image_y = y + 4.0;
+            let image_w = width - 8.0;
+            let image_h = image_h - 4.0;
+            let cover = self.shell.reviews.group_review(&group.group_id).template_photo_id;
+            let mut ids = group.member_ids.clone();
+            if let Some(template) = cover.filter(|id| ids.contains(id)) { ids.retain(|id| id != &template); ids.insert(0, template); }
+            if group.kind == GroupKind::Normal {
+                let columns = normal_card_columns(image_w, ids.len());
+                let sampled = normal_card_sample_ids(&ids, columns);
+                let mut cell_x = image_x;
+                for (id, cell_w) in sampled.iter().zip(normal_card_cell_widths(image_w, columns, 1.0)) {
+                    self.thumbnail_with_fill(id, cell_x, image_y, cell_w, image_h, false, true);
+                    cell_x += cell_w + 2.0;
                 }
-                self.bounded_text(56.0, y + 12.0, copy::day_heading(&day.day_key), 14.0, TEXT, Some(sidebar - 68.0));
-                y += 48.0;
+            } else if ids.len() >= 3 {
+                let right_w = similar_three_right_column_width(image_w);
+                let left_w = image_w - right_w - 2.0;
+                self.thumbnail(&ids[0], image_x, image_y, left_w, image_h, false);
+                for (i, id) in ids.iter().skip(1).take(2).enumerate() {
+                    let cell_h = (image_h - 2.0) / 2.0;
+                    self.thumbnail(id, image_x + left_w + 2.0, image_y + i as f64 * (cell_h + 2.0), right_w, cell_h, false);
+                }
+            } else {
+                let count = ids.len().max(1);
+                let cell_w = (image_w - 2.0 * (count - 1) as f64) / count as f64;
+                for (i, id) in ids.iter().enumerate() { self.thumbnail(id, image_x + i as f64 * (cell_w + 2.0), image_y, cell_w, image_h, false); }
             }
-            let content_x = sidebar + 24.0;
-            let content_w = library_content_width(self.metrics.width);
-            if let Some(day) = snapshot.days.iter().find(|day| Some(&day.day_key) == self.shell.selected_day.as_ref()) {
-                let ids: Vec<String> = day.ordered_ids.clone();
-                let counts = self.shell.reviews.counts(&ids);
-                self.text(content_x, self.metrics.header_height() + 16.0, copy::day_heading(&day.day_key), 20.0, TEXT);
-                self.text(
-                    content_x,
-                    self.metrics.header_height() + 46.0,
-                    format!("保留 {}    喜欢 {}    待删除 {}", counts.kept, counts.liked, counts.deleted),
-                    14.0,
-                    SECONDARY,
-                );
-                let note = grouping_note(
-                    snapshot.source == GroupingSource::Sample,
-                    snapshot.source == GroupingSource::DateOnly,
-                    &day.day_key,
-                );
-                self.text(content_x, self.metrics.header_height() + 68.0, note, 14.0, TEXT);
-                if !day.failures.is_empty() {
-                    let shown = day
-                        .failures
-                        .iter()
-                        .take(3)
-                        .map(|item| format!("{} {}", item.photo_id, item.reason))
-                        .collect::<Vec<_>>()
-                        .join("；");
-                    self.bounded_text(
-                        content_x,
-                        self.metrics.header_height() + 92.0,
-                        format!("{} 张分析失败：{shown}", day.failures.len()),
-                        14.0,
-                        DELETE_TEXT,
-                        Some(content_w),
-                    );
-                }
-                let trash_label = if self.shell.is_sample() {
-                    format!("待删除 {} · 示例仅演示标记", counts.deleted)
-                } else {
-                    format!("待删除 {}", counts.deleted)
-                };
-                self.button(content_x + content_w - 220.0, self.metrics.header_height() + 16.0, 210.0, &trash_label, ControlId::TrashOpen, false);
-                if self.shell.is_sample() && day.failures.is_empty() {
-                    self.text(content_x, self.metrics.header_height() + 92.0, copy::SAMPLE_TRASH_DISABLED, 14.0, SECONDARY);
-                }
-                let card_top = self.metrics.header_height() + 120.0;
-                let normal = day.normal_group.is_some();
-                let groups = day.groups();
-                let offset = self.shell.group_offset.min(view.rows(groups.len(), normal).saturating_sub(view.card_rows));
-                let card_w = similar_card_width(content_w, day.similar_groups.len(), narrow);
-                let collage = similar_collage_height(self.metrics.height);
-                for (index, group) in groups.iter().enumerate() {
-                    let row = view.row_for(index, normal);
-                    if row < offset || row >= offset + view.card_rows { continue; }
-                    let y = card_top + (row - offset) as f64 * view.row_height;
-                    let (x, width, height, label) = if normal && index == 0 {
-                        (content_x, content_w, normal_card_height(self.metrics.height), format!("{} · {} 张 · {} 列", pages::group_kind_label(GroupKind::Normal), group.member_ids.len(), normal_card_columns(content_w, group.member_ids.len())))
-                    } else {
-                        let similar = index - usize::from(normal);
-                        let x = content_x + (similar % view.columns) as f64 * (card_w + similar_grid_gap(narrow));
-                        (x, card_w, collage, format!("{} {:02} · {} 张", copy::SIMILAR_PHOTOS, similar + 1, group.member_ids.len()))
-                    };
-                    self.fill(x, y + 24.0, width, height, if self.shell.group_focus == Some(index) { SELECTED } else { SURFACE });
-                    self.push_hit(HitCmd { x, y: y + 24.0, width, height, id: ControlId::OpenGroup(group.group_id.clone()) });
-                    self.bounded_text(x + 8.0, y + 32.0, label, 14.0, TEXT, Some(width - 16.0));
-                    let residual = group.member_ids.iter().filter(|id| self.shell.is_residual(id)).count();
-                    if residual > 0 {
-                        self.text(x + 8.0, y + 56.0, format!("{residual} 张配对残留 · 须复核原图"), 14.0, DELETE_TEXT);
-                    }
-                    let image_y = y + if residual > 0 { 80.0 } else { 54.0 };
-                    let image_h = y + 24.0 + height - image_y - 8.0;
-                    let image_w = width - 16.0;
-                    let image_x = x + 8.0;
-                    if group.kind == GroupKind::Normal {
-                        let columns = normal_card_columns(image_w, group.member_ids.len());
-                        let ids = normal_card_sample_ids(&group.member_ids, columns);
-                        let mut cell_x = image_x;
-                        for (id, cell_w) in ids.iter().zip(normal_card_cell_widths(image_w, columns, 1.0)) {
-                            self.thumbnail(id, cell_x, image_y, cell_w, image_h, false);
-                            cell_x += cell_w + 2.0;
-                        }
-                    } else if group.member_ids.len() >= 3 {
-                        let right_w = similar_three_right_column_width(image_w);
-                        let left_w = image_w - right_w - 2.0;
-                        self.thumbnail(&group.member_ids[0], image_x, image_y, left_w, image_h, false);
-                        for (index, id) in group.member_ids.iter().skip(1).take(2).enumerate() {
-                            let cell_h = (image_h - 2.0) / 2.0;
-                            self.thumbnail(id, image_x + left_w + 2.0, image_y + index as f64 * (cell_h + 2.0), right_w, cell_h, false);
-                        }
-                    } else {
-                        let count = group.member_ids.len().max(1);
-                        let cell_w = (image_w - 2.0 * (count - 1) as f64) / count as f64;
-                        for (index, id) in group.member_ids.iter().enumerate() {
-                            self.thumbnail(id, image_x + index as f64 * (cell_w + 2.0), image_y, cell_w, image_h, false);
-                        }
-                    }
-                }
-
-            }
+            let group_counts = self.shell.reviews.counts(&group.member_ids);
+            let state = if group_counts.pending() == 0 { "已完成" } else if group_counts.processed() > 0 { "继续挑选" } else if group.kind == GroupKind::Similar { "开始对比" } else { "开始挑选" };
+            self.text(x + 12.0, y + height - 54.0, format!("{label} · {} 张", group_counts.total), 14.0, TEXT);
+            self.bounded_text(x + width - 92.0, y + height - 54.0, state, 14.0, if group_counts.pending() == 0 { KEEP } else { ACCENT }, Some(84.0));
+            let group_residual = group.member_ids.iter().filter(|id| self.shell.is_residual(id)).count();
+            let detail = if group_residual > 0 { format!("{group_residual} 张残留须复核") } else { group_time_range(self.shell, &group.member_ids) };
+            self.bounded_text(x + 12.0, y + height - 31.0, detail, 14.0, if group_residual > 0 { DELETE_TEXT } else { SECONDARY }, Some(width - 24.0));
+            self.progress_bar(x + 4.0, y + height - 6.0, width - 8.0, group_counts.processed() as f64 / group_counts.total.max(1) as f64);
         }
     }
 
@@ -1202,6 +1192,15 @@ impl Pen<'_> {
             DisplaySource::Raw => "RAW 显影",
         };
         format!("{mark} · {state}{residual} · {name}")
+    }
+}
+
+fn group_time_range(shell: &Shell, ids: &[String]) -> String {
+    let time = |id: &String| shell.photo(id).filter(|photo| photo.captured.year > 0).map(|photo| format!("{:02}:{:02}", photo.captured.hour, photo.captured.minute));
+    match (ids.first().and_then(time), ids.last().and_then(time)) {
+        (Some(first), Some(last)) if first != last => format!("{first} – {last}"),
+        (Some(first), _) => first,
+        _ => "拍摄时间未知".to_string(),
     }
 }
 

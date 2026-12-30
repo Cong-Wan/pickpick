@@ -119,7 +119,7 @@ pub fn day_heading(day_key: &str) -> String {
     if month.len() != 2 || day.len() != 2 || year.len() != 4 {
         return day_key.to_string();
     }
-    format!("{month} 月 {day} 日")
+    format!("{year} 年 {month} 月 {day} 日")
 }
 
 pub fn grouping_note(sample: bool, date_only: bool, day_key: &str) -> &'static str {

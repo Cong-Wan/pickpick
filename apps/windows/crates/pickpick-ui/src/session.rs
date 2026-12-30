@@ -215,18 +215,27 @@ struct ArmedPointer {
 pub struct GroupViewport {
     pub columns: usize,
     pub date_rows: usize,
-    pub card_rows: usize,
-    pub row_height: f64,
+    pub date_row_height: f64,
+    pub card_top: f64,
+    pub available: f64,
+    normal_height: f64,
+    similar_height: f64,
+    gap: f64,
 }
 
 impl GroupViewport {
     pub fn new(metrics: Metrics) -> Self {
-        let row_height = similar_collage_height(metrics.height) + 48.0;
+        let date_row_height = pickpick_rules::library_cover_side(metrics.narrow()) + 18.0;
+        let card_top = metrics.header_height() + 128.0;
         Self {
             columns: similar_grid_columns(library_content_width(metrics.width), metrics.narrow()),
-            date_rows: (((metrics.height - metrics.header_height() - 76.0) / 48.0).floor() as usize).max(1),
-            card_rows: (((metrics.height - metrics.header_height() - 120.0) / row_height).floor() as usize).max(1),
-            row_height,
+            date_rows: (((metrics.height - metrics.header_height() - 164.0) / date_row_height).floor() as usize).max(1),
+            date_row_height,
+            card_top,
+            available: metrics.height - card_top - 14.0,
+            normal_height: pickpick_rules::normal_card_height(metrics.height) + 60.0,
+            similar_height: similar_collage_height(metrics.height) + 60.0,
+            gap: pickpick_rules::similar_grid_gap(metrics.narrow()),
         }
     }
 
@@ -238,6 +247,35 @@ impl GroupViewport {
 
     pub fn rows(self, count: usize, normal: bool) -> usize {
         if count == 0 { 0 } else { self.row_for(count - 1, normal) + 1 }
+    }
+
+    pub fn row_height(self, row: usize, normal: bool) -> f64 {
+        if normal && row == 0 { self.normal_height } else { self.similar_height }
+    }
+
+    pub fn row_span(self, row: usize, normal: bool) -> f64 {
+        self.row_height(row, normal) + self.gap + if row <= usize::from(normal) { 26.0 } else { 0.0 }
+    }
+
+    pub fn visible_rows(self, offset: usize, total: usize, normal: bool) -> usize {
+        let mut height = 0.0;
+        let mut visible = 0;
+        for row in offset..total {
+            height += self.row_span(row, normal);
+            if height > self.available + self.gap && visible > 0 { break; }
+            visible += 1;
+        }
+        visible
+    }
+
+    pub fn last_offset(self, total: usize, normal: bool) -> usize {
+        let mut offset = total.saturating_sub(1);
+        while offset > 0 && self.visible_rows(offset - 1, total, normal) == total - offset + 1 { offset -= 1; }
+        offset
+    }
+
+    pub fn row_y(self, row: usize, offset: usize, normal: bool) -> f64 {
+        self.card_top + (offset..row).map(|item| self.row_span(item, normal)).sum::<f64>()
     }
 }
 
@@ -545,7 +583,7 @@ impl Shell {
                 .min(snapshot.days.len().saturating_sub(view.date_rows));
         } else if let Some(day) = snapshot.days.iter().find(|day| Some(&day.day_key) == self.selected_day.as_ref()) {
             self.group_offset = self.group_offset.saturating_add_signed(delta as isize)
-                .min(view.rows(day.groups().len(), day.normal_group.is_some()).saturating_sub(view.card_rows));
+                .min(view.last_offset(view.rows(day.groups().len(), day.normal_group.is_some()), day.normal_group.is_some()));
         }
         self.cancel_pointer();
     }
@@ -572,10 +610,14 @@ impl Shell {
             if let Some(focus) = self.group_focus.filter(|_| count > 0) {
                 let focus = focus.min(count - 1);
                 self.group_focus = Some(focus);
-                self.group_offset = reveal_row(self.group_offset, view.row_for(focus, day.normal_group.is_some()), view.card_rows, view.rows(count, day.normal_group.is_some()));
+                let normal = day.normal_group.is_some();
+                let total = view.rows(count, normal);
+                let row = view.row_for(focus, normal);
+                self.group_offset = self.group_offset.min(row).min(view.last_offset(total, normal));
+                while row >= self.group_offset + view.visible_rows(self.group_offset, total, normal) { self.group_offset += 1; }
             } else {
                 self.group_focus = None;
-                self.group_offset = self.group_offset.min(view.rows(count, day.normal_group.is_some()).saturating_sub(view.card_rows));
+                self.group_offset = self.group_offset.min(view.last_offset(view.rows(count, day.normal_group.is_some()), day.normal_group.is_some()));
             }
         }
     }
@@ -847,11 +889,11 @@ impl Shell {
     }
 
     fn control_reaches(&self, id: &ControlId) -> bool {
-        if self.library_stale.is_some() && self.dialog.is_none() && !matches!(id, ControlId::Reimport | ControlId::OpenFolder | ControlId::ReconcileLibrary | ControlId::Help | ControlId::Sample(_) | ControlId::TrashShowFull(_)) {
-            return false;
-        }
         if self.sheet_open() {
             return matches!(id, ControlId::CancelDialog | ControlId::TrashScroll(_));
+        }
+        if self.library_stale.is_some() && self.dialog.is_none() && !matches!(id, ControlId::Reimport | ControlId::OpenFolder | ControlId::ReconcileLibrary | ControlId::Help | ControlId::Sample(_) | ControlId::TrashShowFull(_)) {
+            return false;
         }
         match &self.dialog {
             None => true,
