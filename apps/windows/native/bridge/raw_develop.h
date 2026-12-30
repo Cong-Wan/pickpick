@@ -1,12 +1,13 @@
-// version: 1.0
+// version: 1.1
 // author: wilbur
-// decription: pickpick-raw-cuda-v1 的 Bayer 显影公式，CPU 与 CUDA 共用
+// decription: pickpick-raw-cuda-v1 的 Bayer 显影公式与相机白平衡校验，CPU 与 CUDA 共用
 
 #pragma once
 
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -24,6 +25,12 @@ inline constexpr const char* rawPipelineVersion = "pickpick-raw-cuda-v1";
 enum class rawDevelopPath { cpu, cuda };
 
 enum class rawDeviceStatus { ok, unavailable, failed };
+
+// PICKPICK_RAW 不合法。错误文本为 UTF-8，限制在 511 字节内，包含变量名、合法值与截断后的实际值。
+class rawConfigFailure : public std::invalid_argument {
+public:
+    explicit rawConfigFailure(const std::string& message) : std::invalid_argument(message) {}
+};
 
 // LibRaw 拆包后的裁切 Bayer。samples 行距是 stride 个 uint16；0 表示等于 width。
 // flip 使用 LibRaw 的 0–7 位域（5–8 对应的方向会交换宽高）。blackPattern 按行优先，可为空。
@@ -167,11 +174,35 @@ PICKPICK_HD inline void targetSize(int srcWidth, int srcHeight, int maxLongEdge,
     }
 }
 
+// 三色 Bayer 的第二个绿色增益允许为零，此时沿用第一个绿色增益。
+inline bool rawCameraWhiteBalanceValid(const float camMul[4]) {
+    for (int channel = 0; channel < 3; ++channel) {
+        if (!std::isfinite(camMul[channel]) || !(camMul[channel] > 0.f)) {
+            return false;
+        }
+    }
+    if (camMul[3] != 0.f && (!std::isfinite(camMul[3]) || !(camMul[3] > 0.f))) {
+        return false;
+    }
+    const float green = camMul[1];
+    for (int channel = 0; channel < 4; ++channel) {
+        const float gain = (channel == 3 && camMul[3] == 0.f) ? green : camMul[channel];
+        const float normalized = gain / green;
+        if (!std::isfinite(normalized) || !(normalized > 0.f)) {
+            return false;
+        }
+    }
+    return true;
+}
+
 inline bool prepareStage(const bayerFrame& frame, rawStage& stage) {
     if (frame.samples == nullptr || frame.width < 3 || frame.height < 3 || frame.filters <= 1000) {
         return false;
     }
     if (!(frame.white > frame.black)) {
+        return false;
+    }
+    if (!rawCameraWhiteBalanceValid(frame.camMul)) {
         return false;
     }
     stage.width = frame.width;
@@ -190,14 +221,11 @@ inline bool prepareStage(const bayerFrame& frame, rawStage& stage) {
         stage.blackPattern = nullptr;
     }
     stage.whiteScale = 1.f / (frame.white - frame.black);
-    float green = frame.camMul[1];
-    if (!(green > 0.f)) {
-        green = frame.camMul[3] > 0.f ? frame.camMul[3] : 1.f;
-    }
+    const float green = frame.camMul[1];
     for (int channel = 0; channel < 4; ++channel) {
         float gain = frame.camMul[channel];
-        if (!(gain > 0.f)) {
-            gain = (channel == 1 || channel == 3) ? green : 1.f;
+        if (channel == 3 && gain == 0.f) {
+            gain = green;
         }
         stage.mul[channel] = gain / green;
     }

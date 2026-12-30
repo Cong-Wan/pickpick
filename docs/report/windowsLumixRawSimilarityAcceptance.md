@@ -1,7 +1,7 @@
 <!--
-version: 1.0
+version: 1.1
 author: wilbur
-decription: Windows RAW 显影修复与相似度性能优化实施验收记录
+decription: Windows RAW 显影修复、相似度性能优化实施验收及历史配方归属
 -->
 # Windows RAW 显影修复与相似度性能优化实施验收记录
 
@@ -19,13 +19,13 @@ decription: Windows RAW 显影修复与相似度性能优化实施验收记录
 
 | 检查 | 命令 | 结果 | 日志 |
 | --- | --- | --- | --- |
-| 依赖复跑校验 | `scripts/windows/bootstrap.ps1 -Offline` | exit 0；`Dependencies verified ...6A505A35B5987B089A3A` | `.tmp/lumixCheck/accept/bootstrapVerify.log` |
+| 依赖复跑校验 | `scripts/windows/bootstrap.ps1 -Offline` | 退出码 0，历史配方 `6A505A35B5987B089A3A`，见第 10 节 | `.tmp/lumixCheck/accept/bootstrapVerify.log` |
 | Release 构建 | `scripts/windows/build.ps1 -Configuration Release` | exit 0 | `buildRelease2.log` |
 | Release 验证 | `scripts/windows/verify.ps1 -Configuration Release` | exit 0；clustering/rawDevelop/abi/folder 全通过 | `verifyRelease2.log` |
 | Debug 构建 | `scripts/windows/build.ps1 -Configuration Debug` | exit 0 | `buildDebug.log` |
 | Debug 验证 | `scripts/windows/verify.ps1 -Configuration Debug` | exit 0；clustering/rawDevelop/abi/folder 全通过 | `verifyDebug.log` |
 
-- 新依赖目录：`.build/windows/x64/deps/14.44.35207-6A505A35B5987B089A3A`；`recipe.txt`：`6A505A35B5987B089A3A`、`JPEG 3.1.2 NASM SIMD MSVC TLS`、`NASM version 3.01 compiled on Oct 17 2026`。旧依赖目录 `14.44.35207-55AD29CD2EBE7FC99FEC` 保留。
+- 第 2 至 9 节的历史验收使用 `.build/windows/x64/deps/14.44.35207-6A505A35B5987B089A3A`。`recipe.txt` 记录 `6A505A35B5987B089A3A`、`JPEG 3.1.2 NASM SIMD MSVC TLS`、`NASM version 3.01 compiled on Oct 17 2026`。旧目录 `14.44.35207-55AD29CD2EBE7FC99FEC` 保留。提交 `567d2d1` 和修复工作树的实算配方见第 10 节。
 - `LibRaw-0.22.3.tar.gz`：612,705 字节，SHA-256 `7edf96c5b70cff88980a02ab0fc8af125cb6a4a377985573c654439d9d02355c`；与 `.tmp/lumixCheck/LibRaw-0.22.3-gh.tar.gz` 一致，包根 `LibRaw-0.22.3/`；无 `gh` 的 97,893 字节截断件未使用。
 - 生成头：`jconfig.h` 含 `LIBJPEG_TURBO_VERSION_NUMBER 3001002`、`WITH_SIMD 1`；`jconfigint.h` 含 `THREAD_LOCAL __declspec(thread)`。`libjpeg-turbo.lib` 成员包含 `simd.dir/x86_64/jsimd.c.obj`、`jsimdcpu.asm.obj`、SSE2/AVX2 汇编目标。桥接 DLL 与 Rust 静态消费者均通过新配方构建；Cargo Release/Debug 目录中的 `pickpick_bridge.dll` 与原生目录摘要一致（当前 Release `ec5b95d55b4e5fe3f618558ee05f211153f139fd3c87dc56ece440d63d756ffb`）。
 - `rawDevelopCheck` 输出：`LibRaw 0.22.3-Release runtime 5635 headers 5635`，`CUDA 最大绝对误差 0`，全部通过。
@@ -98,11 +98,13 @@ decription: Windows RAW 显影修复与相似度性能优化实施验收记录
 
 ## 9. 主会话独立验收
 
+本节的整库性能、RAW 和暂存包记录使用历史配方 `6A505A35B5987B089A3A`。后续复验见[Windows 缺陷验收报告](windowsIssueAcceptance.md)。
+
 独立验收由主会话在修复交付后重新执行，脚本和原始日志在验收时位于 `.tmp/acceptanceLumix/`，验收后已按用户确认清理。
 
 | 项目 | 结果 |
 | --- | --- |
-| 依赖与构建 | `bootstrap.ps1 -Offline` exit 0，安装目录 `14.44.35207-6A505A35B5987B089A3A`；Release、Debug 各自 `build.ps1` 与 `verify.ps1` 均 exit 0；`clusteringCheck`、`rawDevelopCheck`、`abiCheck`、`folderCheck` 全部通过，CUDA 对照为实际 RTX 4060 Ti。Release DLL `ec5b95d5…456ffb`，Debug `44fee82d…dd343f`。 |
+| 依赖与构建 | `bootstrap.ps1 -Offline` exit 0，旧验收产物安装目录 `14.44.35207-6A505A35B5987B089A3A`（归属见第 10 节）；Release、Debug 各自 `build.ps1` 与 `verify.ps1` 均 exit 0；`clusteringCheck`、`rawDevelopCheck`、`abiCheck`、`folderCheck` 全部通过，CUDA 对照为实际 RTX 4060 Ti。Release DLL `ec5b95d5…456ffb`，Debug `44fee82d…dd343f`。 |
 | 固定 RAW 横竖样张 | 独立调用当前 Release DLL，长边 0、2048、1280、320、768：`P1001264.RW2` 源尺寸 6000×4000，`P1001253.RW2` 源尺寸 4000×6000；方向与配对 JPG 一致；CPU/CUDA 实际后端与请求一致，最大 RGBA 差 0–1；与配对 JPG 灰度相关约 0.968–0.975。已目视核对横拍餐盘和竖拍人像。 |
 | 全库 RAW | 484 张 RW2 均以 `PICKPICK_RAW=cuda` 走实际 CUDA，成功 484、失败 0；与配对 JPG 灰度相关最小/中位/最大为 0.95308 / 0.98959 / 0.99775。 |
 | CUDA 与阈值检查 | 当前源码重新编译的 `cudaCheck` 与 `ratioCheck` 在真实 GPU 上 exit 0；边界、第 9 名、并列、非有限值、取消阶段、并发、扩缩复用、可控制额度失败均通过；`cudaCheck` 前后显存均可读回 7,304,384,512 字节；比值 0.70–0.80 边界及 NaN 回退对照一致。 |
@@ -130,5 +132,20 @@ decription: Windows RAW 显影修复与相似度性能优化实施验收记录
 ### 独立暂存包与剩余边界
 
 - 使用新构建根 `.build/lumixStageRoot`、显式复用新依赖执行 Release `build.ps1 -Stage`，新暂存包位于 `.build/lumixStageRoot/windows/x64/stage/1.0.0/`；`verify.ps1` exit 0，`MANIFEST.sha256` 8 项摘要全部匹配，暂存桥接 DLL `2435110c…3d1d46` 与独立构建根一致。旧 `.build/windows/x64/stage/1.0.0/` 已按用户确认清理。暂存 DLL 的完整 auto 实测 60.249 秒，业务结果与源码构建一致。
-- 实际 CR2 相机原片仍缺样本；桌面窗口逐状态截图、真实 GPU 硬件故障与真实回收/移动未复测。验收未执行 `-ShellCopies`，未改动真实图库、保护目录或恢复索引。
+- 本次历史验收缺少实际 CR2 相机原片。后续已对三份真实 Canon 样本复验，见[问题 #9 的记录](windowsIssueAcceptance.md)。桌面窗口逐状态截图、真实 GPU 硬件故障与真实回收或移动未复测。原片、保护目录和恢复索引保持不变。
 - 独立验收阶段曾生成以下临时脚本与结果（已按用户确认清理，本报告保留实测汇总）：`.tmp/acceptanceLumix/{compareResults.py,traceCheck.py,runRustProbe.ps1,runUiProbe.ps1,runPerf2.ps1}`、`rustProbe.tsv`、`rawSample.log`、`allRaw.log`、`uiProbe.out.log`、`cudaCheck.out.log`、`ratioCheck.out.log`、`stageVerify.out.log` 及 `perf-*.log`。
+
+## 10. 依赖配方归属与复验
+
+`environment.ps1` 取 `third_party/windows/sources.sha256` 的 SHA-256 前 12 位与 `scripts/windows/bootstrap.ps1` 的 SHA-256 前 8 位拼接为配方。四次计算的前 12 位均为 `6A505A35B598`。下表将已有产物和两次独立冷构建分开记录。
+
+| 版本 | 配方 | 复验结果 |
+| --- | --- | --- |
+| 本报告第 2 至 9 节的历史安装 | `6A505A35B5987B089A3A` | 留存于 `.build/windows/x64/deps/`，新脚本拒绝复用 |
+| 问题提交 `567d2d1` | `6A505A35B5985EF77CAB` | 使用该提交的脚本在 `.build/issueBase` 完成离线构建和 Release 验证，新脚本拒绝复用 |
+| 路径修复中间版本 | `6A505A35B5983F5BC517` | 未通过含方括号的 OpenCV 构建，新脚本拒绝复用 |
+| 13 项修复合并后的工作树 | `6A505A35B59815E7E2B3` | 默认安装根为 `.build/issueVerified/windows/x64/deps/14.44.35207-6A505A35B59815E7E2B3`，另在 `.build/irCold/case [1]` 独立冷构建，每个根核对 342 项摘要 |
+
+路径修复保留严格的配方核验。OpenCV 的源码发现与安装后加载配置均涉及 `GLOB`。当依赖路径含方括号时，源码和编译目录位于普通构建根的 `deps-staging/` 下，安装目录保留指定路径。安装后校验模板，精确加载 `OpenCVModules-release.cmake`，再生成安装清单。
+
+合并版的 Release 暂存、Debug 构建及两套 `verify.ps1` 均通过。完整命令、产物摘要、478 对照片的回归结果与三份真实 CR2 的复验见[独立验收报告](windowsIssueAcceptance.md)。

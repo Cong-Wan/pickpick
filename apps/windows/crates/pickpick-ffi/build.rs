@@ -1,6 +1,6 @@
-// version: 1.1
+// version: 1.3
 // author: wilbur
-// decription: Link the required JPEG and analysis bridges and validate SIMD configuration for MSVC.
+// decription: Link the required JPEG and analysis bridges, track the shared JPEG warning and budget headers and validate SIMD configuration for MSVC.
 #![allow(non_snake_case)]
 
 use std::env;
@@ -28,7 +28,13 @@ fn main() {
     let include = requiredPath("PICKPICK_LIBJPEG_INCLUDE");
     let src = requiredPath("PICKPICK_LIBJPEG_SRC");
     assert!(lib.is_file() && lib.ends_with("libjpeg-turbo.lib"), "expected libjpeg-turbo.lib: {}", lib.display());
-    for header in [include.join("jconfig.h"), include.join("jconfigint.h"), src.join("jpeglib.h"), src.join("jmorecfg.h")] {
+    for header in [
+        include.join("jconfig.h"),
+        include.join("jconfigint.h"),
+        src.join("jpeglib.h"),
+        src.join("jmorecfg.h"),
+        src.join("jerror.h"),
+    ] {
         assert!(header.is_file(), "missing JPEG header {}", header.display());
     }
     let config = std::fs::read_to_string(include.join("jconfig.h")).expect("read JPEG jconfig.h");
@@ -49,15 +55,18 @@ fn main() {
     }
     let runtime = requiredPath("PICKPICK_CUDART");
     assert!(runtime.is_file() && runtime.ends_with("cudart64_13.dll"), "expected cudart64_13.dll: {}", runtime.display());
-    let orientation = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").unwrap()).join("../../native/bridge/jpeg_orientation.h");
-    assert!(orientation.is_file(), "missing {}", orientation.display());
-    println!("cargo:rerun-if-changed={}", orientation.display());
+    let bridgeHeaders = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").unwrap()).join("../../native/bridge");
+    for name in ["jpeg_orientation.h", "jpeg_warning.h", "jpeg_decode_budget.h"] {
+        let header = bridgeHeaders.join(name);
+        assert!(header.is_file(), "missing {}", header.display());
+        println!("cargo:rerun-if-changed={}", header.display());
+    }
     let mut bridge = cc::Build::new();
     bridge
         .file("native/jpeg_decode.c")
         .include(&include)
         .include(&src)
-        .include(orientation.parent().unwrap())
+        .include(bridgeHeaders)
         .flag("/utf-8")
         .flag("/MD")
         .debug(false)

@@ -1,10 +1,13 @@
-// version: 1.1
+// version: 1.3
 // author: wilbur
-// decription: Windows JPEG 解码与方向缩放、RAW 内嵌预览与 pickpick-raw-cuda-v1
+// decription: Windows JPEG 解码与方向缩放、RAW 内嵌预览与 pickpick-raw-cuda-v1，校验损坏扫描警告、CR2 预览帧与读头后峰值预算
 
 #include "win_image_source.h"
 
+#include "decode_permit.h"
+#include "jpeg_decode_budget.h"
 #include "jpeg_orientation.h"
+#include "jpeg_warning.h"
 #include "raw_develop.h"
 
 #include <stdio.h>
@@ -34,40 +37,27 @@ extern "C" void pickpick_wic_free(std::uint8_t* rgb);
 namespace pickpick::win {
 namespace {
 
-constexpr std::uint64_t decodeLimit = 1280ull << 20;
-constexpr std::uint64_t decodeSlots = 2;
-std::mutex decodeMutex;
-std::condition_variable decodeReady;
-std::uint64_t availableBytes = decodeLimit;
-
-class decodePermit {
-public:
-    explicit decodePermit(std::uint64_t bytes) : bytes_(bytes) {
-        if (bytes > decodeLimit) throw similarity::sourceError("解码超过 1280 MiB 在途额度");
-        std::unique_lock lock(decodeMutex);
-        decodeReady.wait(lock, [&] { return availableBytes >= bytes_; });
-        availableBytes -= bytes_;
-    }
-    decodePermit(const decodePermit&) = delete;
-    decodePermit& operator=(const decodePermit&) = delete;
-    ~decodePermit() {
-        {
-            std::lock_guard lock(decodeMutex);
-            availableBytes += bytes_;
-        }
-        decodeReady.notify_all();
-    }
-private:
-    std::uint64_t bytes_;
-};
-
 struct jpegFailure : jpeg_error_mgr {
     jmp_buf jump;
+    void (*previousEmit)(j_common_ptr, int);
+    int damaged;
 };
 
 void jpegExit(j_common_ptr info) {
     auto* failure = reinterpret_cast<jpegFailure*>(info->err);
     longjmp(failure->jump, 1);
+}
+
+void jpegMessage(j_common_ptr info, int msgLevel) {
+    auto* failure = reinterpret_cast<jpegFailure*>(info->err);
+    const auto* decompress = reinterpret_cast<j_decompress_ptr>(info);
+    if (msgLevel < 0 &&
+        jpegWarningDamagesPixels(info->err->msg_code, decompress->input_scan_number > 0 ? 1 : 0)) {
+        failure->damaged = 1;
+    }
+    if (failure->previousEmit != nullptr) {
+        failure->previousEmit(info, msgLevel);
+    }
 }
 
 std::unique_ptr<FILE, int (*)(FILE*)> openSource(const std::string& path) {
@@ -230,9 +220,91 @@ std::optional<previewSegment> locateRw2(const sourceReader& file, std::uint64_t 
     return found;
 }
 
-std::optional<previewSegment> locateCr2(const sourceReader& file, std::uint64_t directory, bool little) {
+struct jpegFrameInfo {
+    int frameType = 0;
+    int precision = 0;
+    int width = 0;
+    int height = 0;
+    int components = 0;
+};
+
+bool standardJpegFrame(int marker) {
+    return marker == 0xC0 || marker == 0xC1 || marker == 0xC2 || marker == 0xC9 || marker == 0xCA;
+}
+
+std::optional<jpegFrameInfo> inspectJpegFrame(const sourceReader& file, std::uint64_t offset, std::uint64_t length) {
+    if (!inside(offset, length, file.size) || length < 4) {
+        return std::nullopt;
+    }
+    // 单次读取有界 JPEG 头，避免损坏候选逐字节 fseek/read。
+    const std::uint64_t jpegHeaderWindow = 1024ull * 1024;
+    const std::uint64_t window = std::min<std::uint64_t>(length, jpegHeaderWindow);
+    const auto bytes = file.read(offset, static_cast<std::size_t>(window));
+    if (bytes[0] != 0xFF || bytes[1] != 0xD8) {
+        return std::nullopt;
+    }
+    std::size_t cursor = 2;
+    for (int step = 0; step < 4096 && cursor < bytes.size(); ++step) {
+        if (bytes[cursor] != 0xFF) {
+            return std::nullopt;
+        }
+        ++cursor;
+        std::uint8_t marker = 0;
+        while (true) {
+            if (cursor >= bytes.size()) {
+                return std::nullopt;
+            }
+            marker = bytes[cursor++];
+            if (marker != 0xFF) {
+                break;
+            }
+        }
+        if (marker == 0xD8) {
+            continue;
+        }
+        if (marker == 0xD9 || marker == 0xDA) {
+            return std::nullopt;
+        }
+        if (marker == 0x01 || (marker >= 0xD0 && marker <= 0xD7)) {
+            continue;
+        }
+        if (cursor + 2 > bytes.size()) {
+            return std::nullopt;
+        }
+        const std::size_t segment = (static_cast<std::size_t>(bytes[cursor]) << 8) | bytes[cursor + 1];
+        if (segment < 2 || cursor + segment > bytes.size()) {
+            return std::nullopt;
+        }
+        if (marker == 0xC0 || marker == 0xC1 || marker == 0xC2 || marker == 0xC3 || marker == 0xC5 || marker == 0xC6 ||
+            marker == 0xC7 || marker == 0xC9 || marker == 0xCA || marker == 0xCB || marker == 0xCD || marker == 0xCE ||
+            marker == 0xCF) {
+            if (!standardJpegFrame(marker) || segment < 8) {
+                return std::nullopt;
+            }
+            const int precision = bytes[cursor + 2];
+            const int height = (static_cast<int>(bytes[cursor + 3]) << 8) | bytes[cursor + 4];
+            const int width = (static_cast<int>(bytes[cursor + 5]) << 8) | bytes[cursor + 6];
+            const int components = bytes[cursor + 7];
+            if (precision != 8 || width <= 0 || height <= 0 || components <= 0 ||
+                segment < static_cast<std::size_t>(8) + static_cast<std::size_t>(components) * 3) {
+                return std::nullopt;
+            }
+            return jpegFrameInfo{marker, precision, width, height, components};
+        }
+        cursor += segment;
+    }
+    return std::nullopt;
+}
+
+struct locatedPreview {
+    previewSegment segment;
+    std::uint64_t pixels = 0;
+    int longEdge = 0;
+};
+
+std::vector<previewSegment> locateCr2(const sourceReader& file, std::uint64_t directory, bool little, std::uint64_t rawIfd) {
     const auto size = file.size;
-    std::optional<previewSegment> best;
+    std::vector<locatedPreview> candidates;
     std::uint64_t cursor = directory;
     std::uint64_t previous = 0;
     for (int depth = 0; depth < 8 && cursor >= 8 && cursor != previous; ++depth) {
@@ -241,62 +313,100 @@ std::optional<previewSegment> locateCr2(const sourceReader& file, std::uint64_t 
         if (!entries || entries->empty()) {
             break;
         }
-        int compression = 0;
-        int orientation = 1;
-        std::optional<std::uint64_t> interchangeOffset;
-        std::optional<std::uint64_t> interchangeLength;
-        std::optional<std::uint64_t> stripOffset;
-        std::optional<std::uint64_t> stripLength;
-        for (const directoryEntry& entry : *entries) {
-            if (entry.tag == 0 && entry.hasNext) {
-                continue;
+        const bool rawDirectory = rawIfd != 0 && cursor == rawIfd;
+        if (!rawDirectory) {
+            int compression = 0;
+            int orientation = 1;
+            std::optional<std::uint64_t> interchangeOffset;
+            std::optional<std::uint64_t> interchangeLength;
+            std::optional<std::uint64_t> stripOffset;
+            std::optional<std::uint64_t> stripLength;
+            for (const directoryEntry& entry : *entries) {
+                if (entry.tag == 0 && entry.hasNext) {
+                    continue;
+                }
+                if (entry.tag == 0x0103 && entry.type == 3 && entry.count == 1) {
+                    compression = static_cast<int>(entry.value);
+                } else if (entry.tag == 0x0111 && entry.count == 1 && (entry.type == 3 || entry.type == 4)) {
+                    stripOffset = entry.value;
+                } else if (entry.tag == 0x0117 && entry.count == 1 && (entry.type == 3 || entry.type == 4)) {
+                    stripLength = entry.value;
+                } else if (entry.tag == 0x0112 && entry.type == 3 && entry.count == 1 && entry.value >= 1 && entry.value <= 8) {
+                    orientation = static_cast<int>(entry.value);
+                } else if (entry.tag == 0x0201 && entry.type == 4 && entry.count == 1) {
+                    interchangeOffset = entry.value;
+                } else if (entry.tag == 0x0202 && entry.type == 4 && entry.count == 1) {
+                    interchangeLength = entry.value;
+                }
             }
-            if (entry.tag == 0x0103 && entry.type == 3 && entry.count == 1) {
-                compression = static_cast<int>(entry.value);
-            } else if (entry.tag == 0x0111 && entry.count == 1 && (entry.type == 3 || entry.type == 4)) {
-                stripOffset = entry.value;
-            } else if (entry.tag == 0x0117 && entry.count == 1 && (entry.type == 3 || entry.type == 4)) {
-                stripLength = entry.value;
-            } else if (entry.tag == 0x0112 && entry.type == 3 && entry.count == 1 && entry.value >= 1 && entry.value <= 8) {
-                orientation = static_cast<int>(entry.value);
-            } else if (entry.tag == 0x0201 && entry.type == 4 && entry.count == 1) {
-                interchangeOffset = entry.value;
-            } else if (entry.tag == 0x0202 && entry.type == 4 && entry.count == 1) {
-                interchangeLength = entry.value;
+            const auto addCandidate = [&](std::uint64_t offset, std::uint64_t length) {
+                if (!inside(offset, length, size)) {
+                    return;
+                }
+                const auto frame = inspectJpegFrame(file, offset, length);
+                if (!frame) {
+                    return;
+                }
+                for (const locatedPreview& existing : candidates) {
+                    if (existing.segment.offset == offset && existing.segment.length == length) {
+                        return;
+                    }
+                }
+                const std::uint64_t pixels =
+                    static_cast<std::uint64_t>(frame->width) * static_cast<std::uint64_t>(frame->height);
+                candidates.push_back(locatedPreview{previewSegment{offset, length, orientation}, pixels,
+                                                     std::max(frame->width, frame->height)});
+            };
+            if (interchangeOffset && interchangeLength) {
+                addCandidate(*interchangeOffset, *interchangeLength);
+            }
+            if ((compression == 6 || compression == 7) && stripOffset && stripLength) {
+                addCandidate(*stripOffset, *stripLength);
             }
         }
-        if (interchangeOffset && interchangeLength && inside(*interchangeOffset, *interchangeLength, size) &&
-            (!best || *interchangeLength > best->length)) {
-            best = previewSegment{*interchangeOffset, *interchangeLength, orientation};
-        }
-        if ((compression == 6 || compression == 7) && stripOffset && stripLength && inside(*stripOffset, *stripLength, size) &&
-            (!best || *stripLength > best->length)) {
-            best = previewSegment{*stripOffset, *stripLength, orientation};
-        }
-        cursor = !entries->empty() && entries->front().hasNext ? entries->front().next : 0;
+        cursor = entries->front().hasNext ? entries->front().next : 0;
     }
-    return best;
+    std::stable_sort(candidates.begin(), candidates.end(), [](const locatedPreview& left, const locatedPreview& right) {
+        if (left.longEdge != right.longEdge) {
+            return left.longEdge > right.longEdge;
+        }
+        if (left.pixels != right.pixels) {
+            return left.pixels > right.pixels;
+        }
+        return left.segment.length > right.segment.length;
+    });
+    std::vector<previewSegment> result;
+    result.reserve(candidates.size());
+    for (const locatedPreview& candidate : candidates) {
+        result.push_back(candidate.segment);
+    }
+    return result;
 }
 
-std::optional<previewSegment> locateRawPreview(const sourceReader& file) {
+std::vector<previewSegment> locateRawPreviews(const sourceReader& file) {
     if (file.size < 16) {
-        return std::nullopt;
+        return {};
     }
     const auto bytes = file.read(0, 16);
     const bool little = bytes[0] == 0x49 && bytes[1] == 0x49;
     const bool big = bytes[0] == 0x4D && bytes[1] == 0x4D;
     if (!little && !big) {
-        return std::nullopt;
+        return {};
     }
     const std::uint16_t magic = read16(bytes.data() + 2, little);
     const std::uint64_t directory = read32(bytes.data() + 4, little);
     if (magic == 0x0055) {
-        return locateRw2(file, directory, little);
+        const auto rw2 = locateRw2(file, directory, little);
+        if (!rw2) {
+            return {};
+        }
+        return std::vector<previewSegment>{*rw2};
     }
     if (magic == 42 && bytes[8] == 0x43 && bytes[9] == 0x52 && bytes[10] == 0x02) {
-        return locateCr2(file, directory, little);
+        const std::uint64_t rawIfd = read32(bytes.data() + 12, little);
+        return locateCr2(file, directory, little, rawIfd);
     }
-    return std::nullopt;
+    return {};
 }
 
 std::optional<int> jpegOrientation(const std::uint8_t* data, std::size_t size) {
@@ -380,45 +490,113 @@ std::vector<std::uint8_t> orientRgb(std::vector<std::uint8_t> rgb, int& width, i
     return rgb;
 }
 
+struct imageSize {
+    int width = 0;
+    int height = 0;
+};
+
+// 与 deliverRgb 共用同一目标尺寸公式，预算与真实分配保持一致。
+imageSize deliverySize(int width, int height, int maxLongEdge) {
+    if (maxLongEdge > 0 && std::max(width, height) > maxLongEdge) {
+        const double scale = static_cast<double>(maxLongEdge) / static_cast<double>(std::max(width, height));
+        return {std::max(1, static_cast<int>(std::lround(width * scale))),
+                std::max(1, static_cast<int>(std::lround(height * scale)))};
+    }
+    return {width, height};
+}
+
+struct jpegDecodeState {
+    jpeg_decompress_struct info{};
+    jpegFailure failure{};
+    std::vector<std::uint8_t> rgb;
+    int width = 0;
+    int height = 0;
+
+    jpegDecodeState() = default;
+    jpegDecodeState(const jpegDecodeState&) = delete;
+    jpegDecodeState& operator=(const jpegDecodeState&) = delete;
+    ~jpegDecodeState() { jpeg_destroy_decompress(&info); }
+};
+
+int decodeJpegCore(jpegDecodeState* state, const std::uint8_t* data, std::size_t size, std::uint64_t reserved,
+                   int maxLongEdge, int effectiveOrientation) {
+    if (setjmp(state->failure.jump) != 0) {
+        return 1;
+    }
+    jpeg_decompress_struct* info = &state->info;
+    jpeg_create_decompress(info);
+    jpeg_mem_src(info, const_cast<unsigned char*>(data), static_cast<unsigned long>(size));
+    jpeg_read_header(info, TRUE);
+    if (state->failure.damaged != 0 || info->image_width == 0 || info->image_height == 0) {
+        return 1;
+    }
+    const int imageWidth = static_cast<int>(info->image_width);
+    const int imageHeight = static_cast<int>(info->image_height);
+    int orientedWidth = imageWidth;
+    int orientedHeight = imageHeight;
+    if (jpegOrientationTransposes(effectiveOrientation)) {
+        std::swap(orientedWidth, orientedHeight);
+    }
+    const imageSize target = deliverySize(orientedWidth, orientedHeight, maxLongEdge);
+    const auto deliveredBytes = pickpickJpegBudgetMultiply(
+        pickpickJpegBudgetMultiply(static_cast<std::uint64_t>(target.width), static_cast<std::uint64_t>(target.height)), 3);
+    const auto required = pickpickJpegDecodePeakBytes(info, size, info->image_width, info->image_height, deliveredBytes,
+                                                       effectiveOrientation, 0);
+    if (required > reserved) {
+        return required > decodeLimit ? 3 : 2;
+    }
+    info->out_color_space = JCS_RGB;
+    jpeg_start_decompress(info);
+    if (state->failure.damaged != 0) {
+        return 1;
+    }
+    const int width = static_cast<int>(info->output_width);
+    const int height = static_cast<int>(info->output_height);
+    if (width <= 0 || height <= 0 || info->output_components != 3) {
+        return 1;
+    }
+    state->rgb.resize(static_cast<std::size_t>(width) * static_cast<std::size_t>(height) * 3);
+    state->width = width;
+    state->height = height;
+    while (info->output_scanline < info->output_height) {
+        std::uint8_t* row = state->rgb.data() + static_cast<std::size_t>(info->output_scanline) * static_cast<std::size_t>(width) * 3;
+        if (jpeg_read_scanlines(info, &row, 1) == 0 || state->failure.damaged != 0) {
+            return 1;
+        }
+    }
+    jpeg_finish_decompress(info);
+    if (state->failure.damaged != 0) {
+        return 1;
+    }
+    return 0;
+}
+
 std::vector<std::uint8_t> decodeJpeg(const std::uint8_t* data, std::size_t size, int& width, int& height,
-                                     std::optional<int>& orientation, std::uint64_t reserved) {
+                                     std::optional<int>& orientation, std::uint64_t reserved, int maxLongEdge,
+                                     int fallbackOrientation) {
     if (size < 4 || data[0] != 0xFF || data[1] != 0xD8) {
         throw similarity::sourceError("无法解码 JPEG");
     }
-    jpeg_decompress_struct info{};
-    jpegFailure failure{};
-    info.err = jpeg_std_error(&failure);
-    failure.error_exit = jpegExit;
-    if (setjmp(failure.jump) != 0) {
-        jpeg_destroy_decompress(&info);
-        throw similarity::sourceError("无法解码 JPEG");
-    }
-    jpeg_create_decompress(&info);
-    jpeg_mem_src(&info, const_cast<unsigned char*>(data), static_cast<unsigned long>(size));
-    jpeg_read_header(&info, TRUE);
-    const auto required = static_cast<std::uint64_t>(info.image_width) * info.image_height * 8 + size;
-    if (required > reserved) {
-        jpeg_destroy_decompress(&info);
-        if (required > decodeLimit) throw similarity::sourceError("JPEG 解码超过 1280 MiB 在途额度");
+    orientation = jpegOrientation(data, size);
+    jpegDecodeState state;
+    state.info.err = jpeg_std_error(&state.failure);
+    state.failure.error_exit = jpegExit;
+    state.failure.previousEmit = state.failure.emit_message;
+    state.failure.emit_message = jpegMessage;
+    const int status = decodeJpegCore(&state, data, size, reserved, maxLongEdge,
+                                      orientation.value_or(fallbackOrientation));
+    if (status == 2) {
         return {};
     }
-    info.out_color_space = JCS_RGB;
-    jpeg_start_decompress(&info);
-    width = static_cast<int>(info.output_width);
-    height = static_cast<int>(info.output_height);
-    if (width <= 0 || height <= 0 || info.output_components != 3) {
-        jpeg_destroy_decompress(&info);
+    if (status == 3) {
+        throw similarity::sourceError("JPEG 解码超过 1280 MiB 在途额度");
+    }
+    if (status != 0) {
         throw similarity::sourceError("无法解码 JPEG");
     }
-    std::vector<std::uint8_t> rgb(static_cast<std::size_t>(width) * static_cast<std::size_t>(height) * 3);
-    while (info.output_scanline < info.output_height) {
-        std::uint8_t* row = rgb.data() + static_cast<std::size_t>(info.output_scanline) * static_cast<std::size_t>(width) * 3;
-        jpeg_read_scanlines(&info, &row, 1);
-    }
-    jpeg_finish_decompress(&info);
-    jpeg_destroy_decompress(&info);
-    orientation = jpegOrientation(data, size);
-    return rgb;
+    width = state.width;
+    height = state.height;
+    return std::move(state.rgb);
 }
 
 similarity::pixelBuffer deliverRgb(std::vector<std::uint8_t> rgb, int fullWidth, int fullHeight, int maxLongEdge, int& sourceWidth,
@@ -428,9 +606,9 @@ similarity::pixelBuffer deliverRgb(std::vector<std::uint8_t> rgb, int fullWidth,
     int width = fullWidth;
     int height = fullHeight;
     if (maxLongEdge > 0 && std::max(width, height) > maxLongEdge) {
-        const double scale = static_cast<double>(maxLongEdge) / static_cast<double>(std::max(width, height));
-        const int nextWidth = std::max(1, static_cast<int>(std::lround(width * scale)));
-        const int nextHeight = std::max(1, static_cast<int>(std::lround(height * scale)));
+        const imageSize target = deliverySize(width, height, maxLongEdge);
+        const int nextWidth = target.width;
+        const int nextHeight = target.height;
         cv::Mat source(height, width, CV_8UC3, rgb.data());
         std::vector<std::uint8_t> resized(static_cast<std::size_t>(nextWidth) * nextHeight * 3);
         cv::Mat scaled(nextHeight, nextWidth, CV_8UC3, resized.data());
@@ -460,7 +638,7 @@ similarity::pixelBuffer fetchJpeg(const sourceReader& input, previewSegment segm
         int width = 0;
         int height = 0;
         std::optional<int> orientation;
-        auto rgb = decodeJpeg(bytes.data(), bytes.size(), width, height, orientation, reserved);
+        auto rgb = decodeJpeg(bytes.data(), bytes.size(), width, height, orientation, reserved, maxLongEdge, segment.orientation);
         if (rgb.empty()) continue;
         rgb = orientRgb(std::move(rgb), width, height, orientation.value_or(segment.orientation));
         return deliverRgb(std::move(rgb), width, height, maxLongEdge, sourceWidth, sourceHeight);
@@ -583,6 +761,18 @@ std::vector<std::uint8_t> encodeRgbJpeg(const std::uint8_t* rgb, int width, int 
     return bytes;
 }
 
+std::string winImageSource::configError() const {
+    std::lock_guard<std::mutex> lock(configMutex);
+    return configErrorText;
+}
+
+void winImageSource::recordConfigError(const std::string& message) {
+    std::lock_guard<std::mutex> lock(configMutex);
+    if (configErrorText.empty()) {
+        configErrorText = message;
+    }
+}
+
 bool winImageSource::supports(const similarity::photoAsset& asset, similarity::sourceKind kind) const {
     if (kind == similarity::sourceKind::jpeg) {
         return jpegFile(asset) != nullptr || stillFile(asset) != nullptr;
@@ -593,7 +783,7 @@ bool winImageSource::supports(const similarity::photoAsset& asset, similarity::s
             return false;
         }
         try {
-            return locateRawPreview(sourceReader(file->path)).has_value();
+            return !locateRawPreviews(sourceReader(file->path)).empty();
         } catch (const similarity::sourceError&) {
             return false;
         }
@@ -613,12 +803,6 @@ similarity::pixelBuffer winImageSource::fetch(const similarity::photoAsset& asse
         if (still) file = stillFile(asset);
         if (!file) throw similarity::sourceError("来源不存在");
         const sourceReader input(file->path);
-        previewSegment segment{0, input.size, 1};
-        if (preview) {
-            const auto embedded = locateRawPreview(input);
-            if (!embedded) throw similarity::sourceError("无法定位 RAW 内嵌预览");
-            segment = *embedded;
-        }
         int width = 0;
         int height = 0;
         if (still) {
@@ -627,29 +811,51 @@ similarity::pixelBuffer winImageSource::fetch(const similarity::photoAsset& asse
             auto rgb = decodeStill(bytes.data(), bytes.size(), width, height);
             return deliverRgb(std::move(rgb), width, height, maxLongEdge, sourceWidth, sourceHeight);
         }
-        return fetchJpeg(input, segment, maxLongEdge, sourceWidth, sourceHeight);
+        if (preview) {
+            const auto embedded = locateRawPreviews(input);
+            if (embedded.empty()) {
+                throw similarity::sourceError("无法定位 RAW 内嵌预览");
+            }
+            std::string firstReason;
+            for (const previewSegment& candidate : embedded) {
+                try {
+                    return fetchJpeg(input, candidate, maxLongEdge, sourceWidth, sourceHeight);
+                } catch (const similarity::sourceError& error) {
+                    if (firstReason.empty()) {
+                        firstReason = error.what();
+                    }
+                }
+            }
+            throw similarity::sourceError(firstReason.empty() ? "无法解码 JPEG" : firstReason);
+        }
+        return fetchJpeg(input, previewSegment{0, input.size, 1}, maxLongEdge, sourceWidth, sourceHeight);
     }
     if (kind == similarity::sourceKind::rawDecode) {
-        const decodePermit permit(decodeLimit);
         const similarity::sourceFile* file = rawFile(asset);
         if (file == nullptr) {
             throw similarity::sourceError("来源不存在");
         }
-        developedImage developed = developRawFile(file->path, maxLongEdge);
-        if (developed.rgba.empty() || developed.width <= 0 || developed.height <= 0) {
-            throw similarity::sourceError("无法显影此 RAW 原图");
+        try {
+            const decodePermit permit(decodeLimit);
+            developedImage developed = developRawFile(file->path, maxLongEdge);
+            if (developed.rgba.empty() || developed.width <= 0 || developed.height <= 0) {
+                throw similarity::sourceError("无法显影此 RAW 原图");
+            }
+            sourceWidth = developed.sourceWidth;
+            sourceHeight = developed.sourceHeight;
+            auto storage = std::make_shared<std::vector<std::uint8_t>>(std::move(developed.rgba));
+            similarity::pixelBuffer buffer;
+            buffer.storage = std::shared_ptr<const void>(storage, storage->data());
+            buffer.data = storage->data();
+            buffer.width = developed.width;
+            buffer.height = developed.height;
+            buffer.rowBytes = developed.width * 4;
+            buffer.format = similarity::pixelFormat::rgbx8;
+            return buffer;
+        } catch (const rawConfigFailure& error) {
+            recordConfigError(error.what());
+            throw;
         }
-        sourceWidth = developed.sourceWidth;
-        sourceHeight = developed.sourceHeight;
-        auto storage = std::make_shared<std::vector<std::uint8_t>>(std::move(developed.rgba));
-        similarity::pixelBuffer buffer;
-        buffer.storage = std::shared_ptr<const void>(storage, storage->data());
-        buffer.data = storage->data();
-        buffer.width = developed.width;
-        buffer.height = developed.height;
-        buffer.rowBytes = developed.width * 4;
-        buffer.format = similarity::pixelFormat::rgbx8;
-        return buffer;
     }
     throw similarity::sourceError("来源不存在");
 }

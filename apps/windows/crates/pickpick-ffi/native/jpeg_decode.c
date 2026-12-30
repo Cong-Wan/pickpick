@@ -1,6 +1,6 @@
-// version: 1.0
+// version: 1.2
 // author: wilbur
-// decription: 用 libjpeg-turbo 把 JPG 解成方向已校正的 RGB
+// decription: 用 libjpeg-turbo 把 JPG 解成方向已校正的 RGB，拒绝损坏扫描警告并按读头后的峰值预算拒绝超额
 
 /*
  * 与 win_image_source.cpp 的 orientRgb 共用 jpeg_orientation.h。
@@ -16,16 +16,31 @@
 
 #include <jpeglib.h>
 
+#include "jpeg_decode_budget.h"
 #include "jpeg_orientation.h"
+#include "jpeg_warning.h"
 
 struct pickpick_jpeg_error {
     struct jpeg_error_mgr base;
     jmp_buf jump;
+    void (*previousEmit)(j_common_ptr, int);
+    int damaged;
 };
 
 static void pickpick_jpeg_exit(j_common_ptr info) {
     struct pickpick_jpeg_error* error = (struct pickpick_jpeg_error*)info->err;
     longjmp(error->jump, 1);
+}
+
+static void jpegMessage(j_common_ptr info, int messageLevel) {
+    struct pickpick_jpeg_error* error = (struct pickpick_jpeg_error*)info->err;
+    struct jpeg_decompress_struct* decompress = (struct jpeg_decompress_struct*)info;
+    if (messageLevel < 0 && jpegWarningDamagesPixels(info->err->msg_code, decompress->input_scan_number > 0)) {
+        error->damaged = 1;
+    }
+    if (error->previousEmit != NULL) {
+        error->previousEmit(info, messageLevel);
+    }
 }
 
 static int read16(const uint8_t* data, int little) {
@@ -176,7 +191,7 @@ static uint8_t* orient_rgb(uint8_t* rgb, int* width, int* height, int orientatio
 int pickpick_jpeg_decode_scaled(const uint8_t* data, size_t size, int max_long_edge, uint8_t** out_rgb, int* out_width, int* out_height) {
     struct jpeg_decompress_struct info;
     struct pickpick_jpeg_error error;
-    uint8_t* rgb = NULL;
+    uint8_t* volatile rgb = NULL;
     int width;
     int height;
     int orientation;
@@ -189,8 +204,12 @@ int pickpick_jpeg_decode_scaled(const uint8_t* data, size_t size, int max_long_e
     if (data == NULL || size < 4 || data[0] != 0xFF || data[1] != 0xD8 || size > 0xFFFFFFFFUL) {
         return 1;
     }
+    memset(&info, 0, sizeof(info));
+    memset(&error, 0, sizeof(error));
     info.err = jpeg_std_error(&error.base);
     error.base.error_exit = pickpick_jpeg_exit;
+    error.previousEmit = error.base.emit_message;
+    error.base.emit_message = jpegMessage;
     if (setjmp(error.jump) != 0) {
         jpeg_destroy_decompress(&info);
         free(rgb);
@@ -199,9 +218,9 @@ int pickpick_jpeg_decode_scaled(const uint8_t* data, size_t size, int max_long_e
     jpeg_create_decompress(&info);
     jpeg_mem_src(&info, (unsigned char*)data, (unsigned long)size);
     jpeg_read_header(&info, TRUE);
-    if ((uint64_t)info.image_width * info.image_height * 8 + size > (1280ull << 20)) {
+    if (error.damaged != 0) {
         jpeg_destroy_decompress(&info);
-        return 2;
+        return 1;
     }
     info.out_color_space = JCS_RGB;
     if (max_long_edge > 0) {
@@ -212,7 +231,24 @@ int pickpick_jpeg_decode_scaled(const uint8_t* data, size_t size, int max_long_e
             info.scale_denom *= 2;
         }
     }
+    jpeg_calc_output_dimensions(&info);
+    orientation = jpeg_orientation(data, size);
+    {
+        const uint64_t outputWidth = (uint64_t)info.output_width;
+        const uint64_t outputHeight = (uint64_t)info.output_height;
+        const uint64_t deliveredBytes = pickpickJpegBudgetMultiply(pickpickJpegBudgetMultiply(outputWidth, outputHeight), 3);
+        const uint64_t peak = pickpickJpegDecodePeakBytes(&info, (uint64_t)size, outputWidth, outputHeight,
+                                                         deliveredBytes, orientation, 1);
+        if (peak > (1280ull << 20)) {
+            jpeg_destroy_decompress(&info);
+            return 2;
+        }
+    }
     jpeg_start_decompress(&info);
+    if (error.damaged != 0) {
+        jpeg_destroy_decompress(&info);
+        return 1;
+    }
     width = (int)info.output_width;
     height = (int)info.output_height;
     if (width <= 0 || height <= 0 || info.output_components != 3) {
@@ -226,11 +262,19 @@ int pickpick_jpeg_decode_scaled(const uint8_t* data, size_t size, int max_long_e
     }
     while (info.output_scanline < info.output_height) {
         uint8_t* row = rgb + (size_t)info.output_scanline * (size_t)width * 3;
-        jpeg_read_scanlines(&info, &row, 1);
+        if (jpeg_read_scanlines(&info, &row, 1) == 0 || error.damaged != 0) {
+            jpeg_destroy_decompress(&info);
+            free(rgb);
+            return 1;
+        }
     }
     jpeg_finish_decompress(&info);
+    if (error.damaged != 0) {
+        jpeg_destroy_decompress(&info);
+        free(rgb);
+        return 1;
+    }
     jpeg_destroy_decompress(&info);
-    orientation = jpeg_orientation(data, size);
     rgb = orient_rgb(rgb, &width, &height, orientation);
     if (rgb == NULL) {
         return 1;

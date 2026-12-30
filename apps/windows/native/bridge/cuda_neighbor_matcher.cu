@@ -1,8 +1,9 @@
-// version: 1.2
+// version: 1.3
 // author: wilbur
-// decription: neighborMatcher 的 CUDA 距离矩阵、双向 top9、显存工作区复用与取消处理
+// decription: neighborMatcher 的 CUDA 距离矩阵、双向 top9、显存工作区复用、取消处理与稳定 UTF-8 诊断
 
 #include "cuda_neighbor_matcher.h"
+#include "utf8Prefix.h"
 
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -31,7 +32,8 @@
 
 #include "similarityCore/similarityAnalyzer.h"
 
-// nvcc 13.5 按系统代码页读源文件，中文文案用通用字符名，避免引号被吃掉。
+// nvcc 13.5 按系统代码页解释普通窄字面量与 u8 通用字符名；实测 u8 通用字符名会
+// 二次编码，中文字符串继续使用显式 UTF-8 字节并附原文注释，确保字节稳定且可维护。
 
 namespace {
 
@@ -45,6 +47,56 @@ constexpr int kTileRows = 8;
 constexpr int kTileColumns = 32;
 constexpr int kSelectionThreads = 128;
 constexpr int kWarpSize = 32;
+
+// 每条常量末尾/分段注释给出原文，便于核对显式 UTF-8 字节。
+constexpr char kUtf8NoNvidiaDriver[] = "\xe6\xb2\xa1\xe6\x9c\x89 NVIDIA \xe9\xa9\xb1\xe5\x8a\xa8";  // 没有 NVIDIA 驱动
+constexpr char kUtf8DeviceSelectFailed[] = "CUDA \xe8\xae\xbe\xe5\xa4\x87\xe6\x97\xa0\xe6\xb3\x95\xe9\x80\x89\xe4\xb8\xad";  // CUDA 设备无法选中
+constexpr char kUtf8StreamCreateFailed[] = "CUDA \xe6\xb5\x81\xe5\x88\x9b\xe5\xbb\xba\xe5\xa4\xb1\xe8\xb4\xa5";  // CUDA 流创建失败
+constexpr char kUtf8MinimalKernelFailed[] = "CUDA \xe6\x9c\x80\xe5\xb0\x8f\xe5\x86\x85\xe6\xa0\xb8\xe5\xa4\xb1\xe8\xb4\xa5";  // CUDA 最小内核失败
+constexpr char kUtf8MinimalKernelFailedDetail[] = "CUDA \xe6\x9c\x80\xe5\xb0\x8f\xe5\x86\x85\xe6\xa0\xb8\xe5\xa4\xb1\xe8\xb4\xa5: ";  // CUDA 最小内核失败:（含冒号空格）
+constexpr char kUtf8NoUsableDevice[] =
+    "\xe6\xb2\xa1\xe6\x9c\x89"  // 没有
+    "\xe5\x8f\xaf\xe7\x94\xa8\xe7\x9a\x84 NVIDIA "  // 可用的 NVIDIA（末尾空格）
+    "\xe8\xae\xbe\xe5\xa4\x87";  // 设备
+constexpr char kUtf8DeviceEnumerationFailed[] = "CUDA \xe8\xae\xbe\xe5\xa4\x87\xe6\x9e\x9a\xe4\xb8\xbe\xe5\xa4\xb1\xe8\xb4\xa5: ";  // CUDA 设备枚举失败:（含冒号空格）
+constexpr char kUtf8NoCapableDevice[] =
+    "\xe6\xb2\xa1\xe6\x9c\x89"  // 没有
+    "\xe8\xae\xa1\xe7\xae\x97\xe8\x83\xbd\xe5\x8a\x9b"  // 计算能力
+    "\xe4\xb8\x8d\xe4\xbd\x8e\xe4\xba\x8e 6.1 "  // 不低于 6.1（末尾空格）
+    "\xe7\x9a\x84 NVIDIA "  // 的 NVIDIA（末尾空格）
+    "\xe8\xae\xbe\xe5\xa4\x87";  // 设备
+constexpr char kUtf8NeighborPrefix[] = "CUDA \xe8\xbf\x91\xe9\x82\xbb";  // CUDA 近邻
+constexpr char kUtf8FailureSuffix[] = "\xe5\xa4\xb1\xe8\xb4\xa5: ";  // 失败:（含冒号空格）
+constexpr char kUtf8InvalidDescriptor[] =
+    "CUDA "
+    "\xe8\xbf\x91\xe9\x82\xbb"  // 近邻
+    "\xe8\xbe\x93\xe5\x85\xa5"  // 输入
+    "\xe6\x8f\x8f\xe8\xbf\xb0\xe5\xad\x90"  // 描述子
+    "\xe6\x97\xa0\xe6\x95\x88";  // 无效
+constexpr char kUtf8InvalidOrOverLimit[] =
+    "CUDA "
+    "\xe8\xbf\x91\xe9\x82\xbb"  // 近邻
+    "\xe8\xbe\x93\xe5\x85\xa5"  // 输入
+    "\xe6\x97\xa0\xe6\x95\x88"  // 无效
+    "\xe6\x88\x96"  // 或
+    "\xe8\xb6\x85\xe8\xbf\x87"  // 超过
+    "\xe6\x98\xbe\xe5\xad\x98"  // 显存
+    "\xe9\xa2\x9d\xe5\xba\xa6";  // 额度
+constexpr char kUtf8InvalidDescriptorOrStride[] =
+    "CUDA "
+    "\xe8\xbf\x91\xe9\x82\xbb"  // 近邻
+    "\xe8\xbe\x93\xe5\x85\xa5"  // 输入
+    "\xe6\x8f\x8f\xe8\xbf\xb0\xe5\xad\x90"  // 描述子
+    "\xe6\x88\x96"  // 或
+    "\xe8\xa1\x8c\xe6\xad\xa5\xe9\x95\xbf"  // 行步长
+    "\xe6\x97\xa0\xe6\x95\x88";  // 无效
+constexpr char kUtf8NeighborClosed[] = "CUDA \xe8\xbf\x91\xe9\x82\xbb\xe5\xb7\xb2\xe5\x85\xb3\xe9\x97\xad";  // CUDA 近邻已关闭
+constexpr char kUtf8StageAllocate[] = "\xe5\x88\x86\xe9\x85\x8d";  // 分配
+constexpr char kUtf8StageUpload[] = "\xe4\xb8\x8a\xe4\xbc\xa0";  // 上传
+constexpr char kUtf8StageExecute[] = "\xe6\x89\xa7\xe8\xa1\x8c";  // 执行
+constexpr char kUtf8StageReadback[] = "\xe5\x9b\x9e\xe8\xaf\xbb";  // 回读
+constexpr char kUtf8ProbeFailed[] = "CUDA \xe8\xbf\x91\xe9\x82\xbb\xe6\x8e\xa2\xe6\xb5\x8b\xe5\xa4\xb1\xe8\xb4\xa5";  // CUDA 近邻探测失败
+constexpr char kUtf8InitFailed[] = "CUDA \xe8\xbf\x91\xe9\x82\xbb\xe5\x88\x9d\xe5\xa7\x8b\xe5\x8c\x96\xe5\xa4\xb1\xe8\xb4\xa5";  // CUDA 近邻初始化失败
 
 struct rankedCandidate {
     int index;
@@ -155,11 +207,16 @@ __global__ void selectTop9(const float* matrix, int firstRows, int secondRows, r
 
 __global__ void probeKernel() {}
 
+// 容量包含结尾 NUL；截断时回退到 UTF-8 字符起始边界，避免输出半个多字节字符。
 void copyPodText(char* destination, int capacity, const std::string& text) {
     if (destination == nullptr || capacity <= 0) {
         return;
     }
-    std::snprintf(destination, static_cast<std::size_t>(capacity), "%s", text.c_str());
+    const auto length = pickpick::win::utf8PrefixLength(text, static_cast<std::size_t>(capacity - 1));
+    if (length > 0) {
+        std::memcpy(destination, text.data(), length);
+    }
+    destination[length] = '\0';
 }
 
 struct deviceChoice {
@@ -168,17 +225,17 @@ struct deviceChoice {
     int major = 0;
     int minor = 0;
     char name[128] = {};
-    std::string failure = "\u6ca1\u6709 NVIDIA \u9a71\u52a8";
+    std::string failure = kUtf8NoNvidiaDriver;
 };
 
 bool launchProbe(int ordinal, std::string& failure) {
     if (cudaSetDevice(ordinal) != cudaSuccess) {
-        failure = "CUDA \u8bbe\u5907\u65e0\u6cd5\u9009\u4e2d";
+        failure = kUtf8DeviceSelectFailed;
         return false;
     }
     cudaStream_t stream = nullptr;
     if (cudaStreamCreate(&stream) != cudaSuccess) {
-        failure = "CUDA \u6d41\u521b\u5efa\u5931\u8d25";
+        failure = kUtf8StreamCreateFailed;
         return false;
     }
     probeKernel<<<1, 1, 0, stream>>>();
@@ -186,7 +243,7 @@ bool launchProbe(int ordinal, std::string& failure) {
     const cudaError_t synced = launched == cudaSuccess ? cudaStreamSynchronize(stream) : launched;
     cudaStreamDestroy(stream);
     if (synced != cudaSuccess) {
-        failure = std::string("CUDA \u6700\u5c0f\u5185\u6838\u5931\u8d25: ") + cudaGetErrorString(synced);
+        failure = std::string(kUtf8MinimalKernelFailedDetail) + cudaGetErrorString(synced);
         return false;
     }
     return true;
@@ -196,13 +253,14 @@ deviceChoice chooseDevice() {
     deviceChoice choice;
     HMODULE driver = LoadLibraryA("nvcuda.dll");
     if (driver == nullptr) {
-        choice.failure = "\u6ca1\u6709 NVIDIA \u9a71\u52a8";
+        choice.failure = kUtf8NoNvidiaDriver;
         return choice;
     }
     int count = 0;
     const cudaError_t counted = cudaGetDeviceCount(&count);
     if (counted != cudaSuccess || count <= 0) {
-        choice.failure = counted == cudaSuccess ? "\u6ca1\u6709\u53ef\u7528\u7684 NVIDIA \u8bbe\u5907" : std::string("CUDA \u8bbe\u5907\u679a\u4e3e\u5931\u8d25: ") + cudaGetErrorString(counted);
+        choice.failure = counted == cudaSuccess ? std::string(kUtf8NoUsableDevice) :
+                                                   std::string(kUtf8DeviceEnumerationFailed) + cudaGetErrorString(counted);
         return choice;
     }
     struct candidate {
@@ -244,7 +302,7 @@ deviceChoice chooseDevice() {
         return left.ordinal < right.ordinal;
     });
     if (candidates.empty()) {
-        choice.failure = "\u6ca1\u6709\u8ba1\u7b97\u80fd\u529b\u4e0d\u4f4e\u4e8e 6.1 \u7684 NVIDIA \u8bbe\u5907";
+        choice.failure = kUtf8NoCapableDevice;
         return choice;
     }
     std::string probeFailure;
@@ -260,7 +318,7 @@ deviceChoice chooseDevice() {
         choice.failure.clear();
         return choice;
     }
-    choice.failure = probeFailure.empty() ? "CUDA \u6700\u5c0f\u5185\u6838\u5931\u8d25" : probeFailure;
+    choice.failure = probeFailure.empty() ? std::string(kUtf8MinimalKernelFailed) : probeFailure;
     return choice;
 }
 
@@ -283,7 +341,7 @@ bool cudaFailed(cudaError_t status, const char* step, std::string& error) {
     if (status == cudaSuccess) {
         return false;
     }
-    error = std::string("CUDA \u8fd1\u90bb") + step + "\u5931\u8d25: " + cudaGetErrorString(status);
+    error = std::string(kUtf8NeighborPrefix) + step + kUtf8FailureSuffix + cudaGetErrorString(status);
     return true;
 }
 
@@ -467,7 +525,16 @@ public:
             }
         }
         if (first.rows < 0 || second.rows < 0) {
-            result.error = "CUDA \u8fd1\u90bb\u8f93\u5165\u63cf\u8ff0\u5b50\u65e0\u6548";
+            result.error = kUtf8InvalidDescriptor;
+            return false;
+        }
+        workspaceLayout layout;
+        if (!makeLayout(first.rows, second.rows, layout)) {
+            result.error = kUtf8InvalidOrOverLimit;
+            return false;
+        }
+        if (!validView(first) || !validView(second)) {
+            result.error = kUtf8InvalidDescriptorOrStride;
             return false;
         }
         if (first.rows < 2 || second.rows < 2) {
@@ -485,15 +552,6 @@ public:
             }
             result.succeeded = true;
             return true;
-        }
-        workspaceLayout layout;
-        if (!makeLayout(first.rows, second.rows, layout)) {
-            result.error = "CUDA \u8fd1\u90bb\u8f93\u5165\u65e0\u6548\u6216\u8d85\u8fc7\u663e\u5b58\u989d\u5ea6";
-            return false;
-        }
-        if (!validView(first) || !validView(second)) {
-            result.error = "CUDA \u8fd1\u90bb\u8f93\u5165\u63cf\u8ff0\u5b50\u6216\u884c\u6b65\u957f\u65e0\u6548";
-            return false;
         }
 
         std::shared_ptr<pairJob> job;
@@ -566,10 +624,19 @@ private:
     }
 
     static bool validView(const descriptorView& view) {
+        if (view.rows < 0) {
+            return false;
+        }
+        if (view.rows == 0) {
+            return true;
+        }
         if (view.data == nullptr || view.columns != kColumns || view.rowStride < kColumns) {
             return false;
         }
         const auto maxFloats = static_cast<std::size_t>(std::numeric_limits<std::ptrdiff_t>::max()) / sizeof(float);
+        if (view.rows == 1) {
+            return view.rowStride <= maxFloats;
+        }
         return view.rowStride <= (maxFloats - kColumns) / static_cast<std::size_t>(view.rows - 1);
     }
 
@@ -581,7 +648,7 @@ private:
             return true;
         }
         if (stopping_) {
-            result.error = "CUDA \u8fd1\u90bb\u5df2\u5173\u95ed";
+            result.error = kUtf8NeighborClosed;
             return true;
         }
         return false;
@@ -618,7 +685,7 @@ private:
                 return;
             }
             if (cudaSetDevice(choice.ordinal) != cudaSuccess || cudaStreamCreate(&stream_) != cudaSuccess) {
-                publishInit(false, "CUDA \u6d41\u521b\u5efa\u5931\u8d25");
+                publishInit(false, kUtf8StreamCreateFailed);
                 return;
             }
             std::memcpy(deviceName_, choice.name, sizeof(deviceName_));
@@ -728,7 +795,7 @@ private:
         }
         const workspaceLayout& layout = job.layout;
         const cudaError_t reserved = workspace.reserve(layout.bytes());
-        if (cudaFailed(reserved, "\u5206\u914d", result.error)) {
+        if (cudaFailed(reserved, kUtf8StageAllocate, result.error)) {
             markBroken(result.error.c_str());
             return;
         }
@@ -747,7 +814,7 @@ private:
         if (submitted == cudaSuccess && !isCancelled(job.cancel)) {
             submitted = cudaMemcpyAsync(second, job.second.data(), layout.secondFloats * sizeof(float), cudaMemcpyHostToDevice, stream_);
         }
-        if (!finishPhase(submitted, "\u4e0a\u4f20", result)) {
+        if (!finishPhase(submitted, kUtf8StageUpload, result)) {
             return;
         }
 #ifdef PICKPICK_CUDA_NEIGHBOR_CHECK
@@ -776,7 +843,7 @@ private:
 #ifdef PICKPICK_CUDA_NEIGHBOR_CHECK
         if (checkStageHook) checkStageHook(static_cast<int>(checkStage::kernelsSubmitted), job.cancel);
 #endif
-        if (!finishPhase(submitted, "\u6267\u884c", result)) {
+        if (!finishPhase(submitted, kUtf8StageExecute, result)) {
             return;
         }
         if (isCancelled(job.cancel)) {
@@ -788,7 +855,7 @@ private:
 #ifdef PICKPICK_CUDA_NEIGHBOR_CHECK
         if (checkStageHook) checkStageHook(static_cast<int>(checkStage::readbackSubmitted), job.cancel);
 #endif
-        if (!finishPhase(submitted, "\u56de\u8bfb", result)) {
+        if (!finishPhase(submitted, kUtf8StageReadback, result)) {
             return;
         }
         if (isCancelled(job.cancel)) {
@@ -843,7 +910,7 @@ extern "C" int pickpick_cuda_device_usable(pickpick_cuda_probe_pod* out) {
     } catch (...) {
         if (out != nullptr) {
             *out = {};
-            copyPodText(out->failure_reason, static_cast<int>(sizeof(out->failure_reason)), "CUDA \u8fd1\u90bb\u63a2\u6d4b\u5931\u8d25");
+            copyPodText(out->failure_reason, static_cast<int>(sizeof(out->failure_reason)), kUtf8ProbeFailed);
         }
         return 0;
     }
@@ -863,7 +930,7 @@ extern "C" void* pickpick_cuda_create_matcher(char* failure, int failure_capacit
         copyPodText(failure, failure_capacity, error.what());
         return nullptr;
     } catch (...) {
-        copyPodText(failure, failure_capacity, "CUDA \u8fd1\u90bb\u521d\u59cb\u5316\u5931\u8d25");
+        copyPodText(failure, failure_capacity, kUtf8InitFailed);
         return nullptr;
     }
 }

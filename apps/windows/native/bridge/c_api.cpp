@@ -1,11 +1,14 @@
-// version: 1.1
+// version: 1.2
 // author: wilbur
-// decription: 把照片清单交给 similarityCore 并按错误码 1 到 6 返回，RAW 显影失败时清空输出元数据
+// decription: 把照片清单交给 similarityCore 并按错误码 1 到 6 返回，RAW 显影失败时清空输出元数据，显示与解码共用进程许可
 
 #include "c_api.h"
 
 #include "cuda_neighbor_matcher.h"
+#include "decode_permit.h"
+#include "environmentUtf8.h"
 #include "raw_develop.h"
+#include "utf8Prefix.h"
 #include "win_image_source.h"
 
 #include "similarityCore/similarityAnalyzer.h"
@@ -19,7 +22,6 @@
 #include <windows.h>
 
 #include <algorithm>
-#include <cctype>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -280,7 +282,8 @@ void runAnalysis(pickpick_analyze_handle* handle, std::vector<std::uint8_t> list
                 " MiB，超过 1536 MiB 预算，请减少单日照片数量后重试", std::nullopt);
             return;
         }
-        request.source = std::make_shared<pickpick::win::winImageSource>();
+        auto source = std::make_shared<pickpick::win::winImageSource>();
+        request.source = source;
         request.matcher = pickpick::bridge::selectCudaNeighborMatcherFromEnvironment();
         request.cancel = &handle->cancel;
         request.progress = [handle](const pickpick::similarity::analysisProgress& state) {
@@ -298,6 +301,11 @@ void runAnalysis(pickpick_analyze_handle* handle, std::vector<std::uint8_t> list
             return;
         }
         pickpick::similarity::analysisResult result = pickpick::similarity::analyze(request);
+        const std::string configError = source->configError();
+        if (!configError.empty()) {
+            finish(handle, 2, configError, std::nullopt);
+            return;
+        }
         std::size_t failed = 0;
         for (const pickpick::similarity::dayResult& day : result.days) {
             failed += day.failures.size();
@@ -324,14 +332,15 @@ int copyText(const std::string& value, char* buffer, std::size_t capacity) {
     if (buffer == nullptr || capacity == 0) {
         return 2;
     }
-    if (value.size() >= capacity) {
-        std::memcpy(buffer, value.data(), capacity - 1);
-        buffer[capacity - 1] = '\0';
-        return 2;
+    if (value.size() < capacity) {
+        std::memcpy(buffer, value.data(), value.size());
+        buffer[value.size()] = '\0';
+        return 0;
     }
-    std::memcpy(buffer, value.data(), value.size());
-    buffer[value.size()] = '\0';
-    return 0;
+    const std::size_t bytes = pickpick::win::utf8PrefixLength(value, capacity - 1);
+    std::memcpy(buffer, value.data(), bytes);
+    buffer[bytes] = '\0';
+    return 2;
 }
 
 const pickpick::similarity::analysisResult* readyResult(const pickpick_analyze_handle* handle) {
@@ -341,25 +350,40 @@ const pickpick::similarity::analysisResult* readyResult(const pickpick_analyze_h
     return &*handle->result;
 }
 
-std::string requestedMatcher() {
-    char buffer[128];
-    const DWORD length = GetEnvironmentVariableA("PICKPICK_MATCHER", buffer, static_cast<DWORD>(sizeof(buffer)));
-    if (length == 0 || length >= sizeof(buffer)) {
-        return "auto";
+bool isAsciiSpace(unsigned char character) {
+    return character == ' ' || character == '\t' || character == '\n' || character == '\r' || character == '\f' ||
+           character == '\v';
+}
+
+std::string matcherConfigReason(const std::string& requested) {
+    const std::string prefix = "不支持的 PICKPICK_MATCHER 值 ";
+    const std::string suffix = "，使用 CPU";
+    constexpr std::size_t reasonLimit = sizeof(pickpick_matcher_probe_result::failure_reason) - 1;
+    if (prefix.size() + requested.size() + suffix.size() <= reasonLimit) {
+        return prefix + requested + suffix;
     }
-    std::string value(buffer, buffer + length);
+    const std::string ellipsis = "…";
+    const std::size_t fixed = prefix.size() + suffix.size() + ellipsis.size();
+    const std::size_t budget = fixed < reasonLimit ? reasonLimit - fixed : 0;
+    return prefix + pickpick::win::utf8Prefix(requested, budget) + ellipsis + suffix;
+}
+
+std::string requestedMatcher() {
+    std::string value = pickpick::win::environmentUtf8(L"PICKPICK_MATCHER");
     std::size_t begin = 0;
-    while (begin < value.size() && std::isspace(static_cast<unsigned char>(value[begin])) != 0) {
+    while (begin < value.size() && isAsciiSpace(static_cast<unsigned char>(value[begin]))) {
         ++begin;
     }
     std::size_t end = value.size();
-    while (end > begin && std::isspace(static_cast<unsigned char>(value[end - 1])) != 0) {
+    while (end > begin && isAsciiSpace(static_cast<unsigned char>(value[end - 1]))) {
         --end;
     }
     value = value.substr(begin, end - begin);
-    std::transform(value.begin(), value.end(), value.begin(), [](unsigned char character) {
-        return static_cast<char>(std::tolower(character));
-    });
+    for (char& character : value) {
+        if (character >= 'A' && character <= 'Z') {
+            character = static_cast<char>(character - 'A' + 'a');
+        }
+    }
     if (value.empty()) {
         return "auto";
     }
@@ -399,7 +423,7 @@ similarity::neighborMatcherSelection selectCudaNeighborMatcherFromEnvironment() 
         return selection;
     }
     if (requested != "auto" && requested != "cuda") {
-        selection.fallbackReason = "不支持的 PICKPICK_MATCHER 值 " + requested + "，使用 CPU";
+        selection.fallbackReason = matcherConfigReason(requested);
         selection.requestedBackend = "cpu";
         return selection;
     }
@@ -432,7 +456,8 @@ pickpick_matcher_probe_result pickpick_matcher_probe(void) {
         return result;
     }
     if (requested != "auto" && requested != "cuda") {
-        std::snprintf(result.failure_reason, sizeof(result.failure_reason), "不支持的 PICKPICK_MATCHER 值 %s，使用 CPU", requested.c_str());
+        const std::string reason = matcherConfigReason(requested);
+        std::snprintf(result.failure_reason, sizeof(result.failure_reason), "%s", reason.c_str());
         return result;
     }
     pickpick_cuda_probe_pod pod{};
@@ -808,6 +833,8 @@ int pickpick_raw_display_develop(const char* utf8Path, int maxLongEdge, std::uin
         return 2;
     }
     try {
+        // RAW 显示与 JPEG/RAW 分析共用同一进程级许可；在 RAW 互斥锁之前取得，覆盖显影与输出拷贝，失败自动归还。
+        const pickpick::win::decodePermit permit(pickpick::win::decodeLimit);
         const pickpick::win::developedImage image = pickpick::win::developRawFile(utf8Path, maxLongEdge);
         if (image.rgba.empty() || image.width <= 0 || image.height <= 0) {
             copyText("无法显影此 RAW 原图", error, errorCapacity);
@@ -833,6 +860,9 @@ int pickpick_raw_display_develop(const char* utf8Path, int maxLongEdge, std::uin
             *outPath = image.path == pickpick::win::rawDevelopPath::cuda ? 1 : 0;
         }
         return 0;
+    } catch (const std::invalid_argument& failure) {
+        copyText(failure.what(), error, errorCapacity);
+        return 2;
     } catch (const pickpick::similarity::sourceError& failure) {
         copyText(failure.what(), error, errorCapacity);
         return 1;

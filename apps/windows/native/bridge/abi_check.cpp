@@ -1,6 +1,6 @@
-// version: 1.0
+// version: 1.1
 // author: wilbur
-// decription: C ABI 分组与直接 analyze 的对照检查
+// decription: C ABI 分组与直接 analyze 的对照检查，覆盖 CUDA 少行非法视图与 UTF-8 诊断
 
 #include "c_api.h"
 #include "cuda_neighbor_matcher.h"
@@ -292,7 +292,7 @@ void expectSame(const std::vector<checkPhoto>& photos, const std::string& label)
 
 void checkCr2(const std::filesystem::path& path) {
     const std::vector<std::uint8_t> jpeg = pickpick::win::encodeRgbJpeg(pattern(40, 20, 4).data(), 40, 20, 90);
-    std::vector<std::uint8_t> container(16 + 2 + 24 + 4, 0);
+    std::vector<std::uint8_t> container(16 + 3 * 30, 0);
     container[0] = 'I';
     container[1] = 'I';
     container[2] = 42;
@@ -300,20 +300,28 @@ void checkCr2(const std::filesystem::path& path) {
     container[8] = 'C';
     container[9] = 'R';
     container[10] = 2;
-    container[16] = 2;
-    container[18] = 0x01;
-    container[19] = 0x02;
-    container[20] = 4;
-    container[22] = 1;
-    const std::uint32_t jpegOffset = static_cast<std::uint32_t>(container.size());
-    std::memcpy(container.data() + 26, &jpegOffset, 4);
-    container[30] = 0x02;
-    container[31] = 0x02;
-    container[32] = 4;
-    container[34] = 1;
-    const std::uint32_t jpegLength = static_cast<std::uint32_t>(jpeg.size());
-    std::memcpy(container.data() + 38, &jpegLength, 4);
-    container.insert(container.end(), jpeg.begin(), jpeg.end());
+    const auto appendDirectory = [&](std::uint32_t directory, std::uint32_t next, const std::vector<std::uint8_t>& bytes) {
+        std::uint8_t* entry = container.data() + directory;
+        entry[0] = 2;
+        for (int i = 0; i < 2; ++i) {
+            auto* tag = entry + 2 + 12 * i;
+            tag[0] = static_cast<std::uint8_t>(1 + i);
+            tag[1] = 2;
+            tag[2] = 4;
+            tag[4] = 1;
+            const auto value = static_cast<std::uint32_t>(i == 0 ? container.size() : bytes.size());
+            std::memcpy(tag + 8, &value, sizeof(value));
+        }
+        std::memcpy(entry + 26, &next, sizeof(next));
+        container.insert(container.end(), bytes.begin(), bytes.end());
+    };
+    // 较大预览缺少 EOI，RAW 目录刻意放入完整 JPEG，只有第一个候选可交付。
+    container[12] = 76;
+    appendDirectory(16, 46, jpeg);
+    auto other = pickpick::win::encodeRgbJpeg(pattern(80, 40, 6).data(), 80, 40, 90);
+    appendDirectory(76, 0, other);
+    other.resize(other.size() - 2);
+    appendDirectory(46, 76, other);
     writeBytes(path, container);
 
     pickpick::similarity::photoAsset asset;
@@ -484,6 +492,81 @@ void expectIndices(const pickpick::similarity::neighborDirectionResult& directio
     }
 }
 
+bool isValidUtf8(const std::string& text) {
+    if (text.empty()) {
+        return true;
+    }
+    return MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, text.data(), static_cast<int>(text.size()), nullptr, 0) != 0;
+}
+
+void expectRejected(pickpick::similarity::neighborMatcher& matcher, const pickpick::similarity::descriptorView& first,
+                    const pickpick::similarity::descriptorView& second, const std::string& label) {
+    pickpick::similarity::neighborPairResult result;
+    if (matcher.searchPair(first, second, nullptr, result) || result.succeeded || result.error.empty()) {
+        fail(label + " 应返回错误");
+        return;
+    }
+    if (result.dispatches != 0 || result.commandBuffers != 0 || result.forward.rows != 0 || result.backward.rows != 0 ||
+        !result.forward.candidates.empty() || !result.forward.boundaryDistanceSquared.empty() ||
+        !result.backward.candidates.empty() || !result.backward.boundaryDistanceSquared.empty()) {
+        fail(label + " 不应发射或分配结果");
+    }
+    if (!isValidUtf8(result.error)) {
+        fail(label + " 的错误不是合法 UTF-8");
+    }
+}
+
+std::string utf8PrefixText(const std::string& text, std::size_t maxBytes) {
+    if (text.size() <= maxBytes) {
+        return text;
+    }
+    std::size_t length = maxBytes;
+    while (length > 0 && (static_cast<unsigned char>(text[length]) & 0xc0) == 0x80) {
+        --length;
+    }
+    return text.substr(0, length);
+}
+
+void checkFailureReasonCapacities() {
+    char fullReason[512] = {};
+    void* available = pickpick_cuda_create_matcher(fullReason, static_cast<int>(sizeof(fullReason)));
+    if (available != nullptr) {
+        pickpick_cuda_destroy_matcher(available);
+        return;
+    }
+    const auto fullTerminator = std::find(fullReason, fullReason + sizeof(fullReason), '\0');
+    if (fullTerminator == fullReason + sizeof(fullReason)) {
+        fail("512 字节容量缺少结尾 NUL");
+        return;
+    }
+    const std::string expected(fullReason, static_cast<std::size_t>(fullTerminator - fullReason));
+    if (expected.empty() || !isValidUtf8(expected)) {
+        fail("512 字节容量的失败原因无效");
+        return;
+    }
+    for (int capacity = 1; capacity <= 64; ++capacity) {
+        std::vector<char> reason(static_cast<std::size_t>(capacity), '\x7f');
+        void* matcher = pickpick_cuda_create_matcher(reason.data(), capacity);
+        if (matcher != nullptr) {
+            pickpick_cuda_destroy_matcher(matcher);
+            fail("容量 " + std::to_string(capacity) + " 应返回创建失败");
+            continue;
+        }
+        const auto terminator = std::find(reason.begin(), reason.end(), '\0');
+        if (terminator == reason.end()) {
+            fail("容量 " + std::to_string(capacity) + " 缺少结尾 NUL");
+            continue;
+        }
+        const std::string reasonText(reason.data(), static_cast<std::size_t>(terminator - reason.begin()));
+        const std::string prefix = utf8PrefixText(expected, static_cast<std::size_t>(capacity - 1));
+        if (reasonText != prefix) {
+            fail("容量 " + std::to_string(capacity) + " 的失败原因不是完整消息的最长合法前缀");
+        } else if (!isValidUtf8(reasonText)) {
+            fail("容量 " + std::to_string(capacity) + " 的失败原因不是合法 UTF-8");
+        }
+    }
+}
+
 void checkNeighborIndices(bool cudaSelected) {
     constexpr int kQueryRows = 18;
     constexpr int kTrainRows = 21;
@@ -570,6 +653,48 @@ void checkNeighborIndices(bool cudaSelected) {
         fail("任一侧少于 2 行时不应启动内核");
     }
 
+    pickpick::similarity::descriptorView emptyView = shortView;
+    emptyView.rows = 0;
+    pickpick::similarity::neighborPairResult emptyResult;
+    if (!selection.matcher->searchPair(emptyView, trainView, nullptr, emptyResult) || !emptyResult.succeeded ||
+        emptyResult.dispatches != 0 || emptyResult.forward.rows != 0 || !emptyResult.forward.candidates.empty() ||
+        !emptyResult.forward.boundaryDistanceSquared.empty() || emptyResult.backward.rows != kTrainRows ||
+        emptyResult.backward.trainRows != 0 || emptyResult.backward.candidateCount != 0 ||
+        emptyResult.backward.candidates.size() != static_cast<std::size_t>(kTrainRows) * kKept ||
+        emptyResult.backward.boundaryDistanceSquared.size() != static_cast<std::size_t>(kTrainRows)) {
+        fail("0 行合法输入应返回空匹配且不发射内核");
+    }
+
+    pickpick::similarity::descriptorView badColumns = trainView;
+    badColumns.columns = kColumns - 1;
+    pickpick::similarity::descriptorView badStride = trainView;
+    badStride.rowStride = kColumns - 1;
+    pickpick::similarity::descriptorView singleBadStride = shortView;
+    singleBadStride.rowStride = kColumns - 1;
+    pickpick::similarity::descriptorView singleHugeStride = shortView;
+    singleHugeStride.rowStride = std::numeric_limits<std::size_t>::max();
+    expectRejected(*selection.matcher, shortView, badColumns, "单行叠加非法列");
+    expectRejected(*selection.matcher, badColumns, shortView, "非法列叠加单行");
+    expectRejected(*selection.matcher, emptyView, badColumns, "0 行叠加非法列");
+    expectRejected(*selection.matcher, shortView, badStride, "单行叠加非法步长");
+    expectRejected(*selection.matcher, singleBadStride, trainView, "单行自身非法步长");
+    expectRejected(*selection.matcher, singleHugeStride, trainView, "单行步长溢出");
+    expectRejected(*selection.matcher, queryView, badColumns, "常规行叠加非法列");
+
+    constexpr int kHugeRows = 120000;
+    std::vector<float> hugeRowData(static_cast<std::size_t>(kHugeRows) * kColumns, 1.0f);
+    pickpick::similarity::descriptorView hugeView;
+    hugeView.data = hugeRowData.data();
+    hugeView.rows = kHugeRows;
+    hugeView.columns = kColumns;
+    hugeView.rowStride = kColumns;
+    pickpick::similarity::descriptorView twoRowView = queryView;
+    twoRowView.rows = 2;
+    expectRejected(*selection.matcher, shortView, hugeView, "单行叠加超容量");
+    expectRejected(*selection.matcher, emptyView, hugeView, "0 行叠加超容量");
+    expectRejected(*selection.matcher, twoRowView, hugeView, "两行叠加超容量");
+    compareOnce();
+
     pickpick::similarity::cancelToken cancel;
     cancel.cancel();
     pickpick::similarity::neighborPairResult cancelled;
@@ -600,6 +725,12 @@ int main() {
     const pickpick_matcher_probe_result probe = pickpick_matcher_probe();
     if (probe.cuda_selected != 0 && (probe.device_name[0] == '\0' || probe.compute_major < 6)) {
         fail("选中 CUDA 时设备信息不完整");
+    }
+    if (probe.failure_reason[0] != '\0' && !isValidUtf8(probe.failure_reason)) {
+        fail("匹配器探测失败原因不是合法 UTF-8");
+    }
+    if (probe.cuda_selected == 0) {
+        checkFailureReasonCapacities();
     }
     checkNeighborIndices(probe.cuda_selected != 0);
     pickpick_analyze_result empty{};
@@ -642,11 +773,20 @@ int main() {
     SetEnvironmentVariableA("PICKPICK_CANDIDATE", "hybrid");
 
     const std::vector<std::uint8_t> large = pattern(1600, 1200, 2);
-    writeBytes(root / "large.jpg", pickpick::win::encodeRgbJpeg(large.data(), 1600, 1200, 90));
+    auto encoded = pickpick::win::encodeRgbJpeg(large.data(), 1600, 1200, 90);
+    writeBytes(root / "large.jpg", encoded);
     checkPhoto good;
     good.id = "large";
     good.files.push_back({utf8Path(root / "large.jpg"), false});
     expectSame({good}, "合格 JPG");
+    encoded.resize(encoded.size() / 4);
+    writeBytes(root / "truncated.jpg", encoded);
+    checkPhoto truncated;
+    truncated.id = "truncated";
+    truncated.files.push_back({utf8Path(root / "truncated.jpg"), false});
+    if (runAbi({truncated}, rejected, ignored) != 5) {
+        fail("截断 JPEG 单一来源应保留失败记录");
+    }
 
     checkPhoto shortPhoto;
     shortPhoto.id = "tiny";

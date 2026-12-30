@@ -1,10 +1,12 @@
-// version: 1.2
+// version: 1.3
 // author: wilbur
-// decription: pickpick-raw-cuda-v1 的 CPU 显影，LibRaw 拆包、数据错误拒绝与有效画幅处理
+// decription: pickpick-raw-cuda-v1 的 CPU 显影，LibRaw 拆包条带与有效画幅、白平衡校验和错误拒绝
 
 #include "raw_develop.h"
 
+#include "environmentUtf8.h"
 #include "similarityCore/imageSource.h"
+#include "utf8Prefix.h"
 
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -21,6 +23,7 @@
 
 #include <atomic>
 #include <cstring>
+#include <iterator>
 #include <limits>
 #include <mutex>
 #include <new>
@@ -60,20 +63,35 @@ std::wstring widePath(const std::string& path) {
 }
 
 std::string rawMode() {
-    const DWORD length = GetEnvironmentVariableA("PICKPICK_RAW", nullptr, 0);
-    if (length == 0) {
+    const std::string value = environmentUtf8(L"PICKPICK_RAW");
+    if (value.empty()) {
         return "auto";
     }
-    std::string value(length, '\0');
-    GetEnvironmentVariableA("PICKPICK_RAW", value.data(), length);
-    value.resize(length - 1);
     return value;
+}
+
+constexpr std::size_t rawConfigMessageLimit = 511;
+
+std::string rawModeError(const std::string& mode) {
+    if (mode == "auto" || mode == "cpu" || mode == "cuda") {
+        return {};
+    }
+    const std::string prefix = "PICKPICK_RAW 只能是 auto、cpu 或 cuda，实际值“";
+    const std::string closing = "”";
+    const std::string truncated = "…（已截断）”";
+    if (prefix.size() + mode.size() + closing.size() <= rawConfigMessageLimit) {
+        return prefix + mode + closing;
+    }
+    const std::size_t fixed = prefix.size() + truncated.size();
+    const std::size_t valueBudget = fixed < rawConfigMessageLimit ? rawConfigMessageLimit - fixed : 0;
+    return prefix + utf8Prefix(mode, valueBudget) + truncated;
 }
 
 rawDevelopPath choosePath() {
     const std::string mode = rawMode();
-    if (mode != "auto" && mode != "cpu" && mode != "cuda") {
-        throw std::invalid_argument("PICKPICK_RAW 只能是 auto、cpu 或 cuda");
+    const std::string error = rawModeError(mode);
+    if (!error.empty()) {
+        throw rawConfigFailure(error);
     }
     if (mode == "cpu" || gRawGpuDisabled.load() != 0) {
         return rawDevelopPath::cpu;
@@ -177,6 +195,54 @@ bool preservesRawPhase(const libraw_data_t& data, int dx, int dy) {
            static_cast<unsigned>(dy) % rows == 0 && static_cast<unsigned>(dx) % cols == 0;
 }
 
+// LibRaw 只核对宽度总和，重叠和缺口可能相互抵消。
+bool pana8StripsCoverFrame(const pana8_tags_t& tags, int rawWidth, int rawHeight) {
+    const int count = static_cast<int>(tags.stripe_count);
+    if (count <= 0 || count > static_cast<int>(std::size(tags.stripe_left)) || rawWidth <= 0 || rawHeight <= 0) {
+        return false;
+    }
+    int covered = 0;
+    for (int index = 0; index < count; ++index) {
+        const int width = static_cast<int>(tags.stripe_width[index]);
+        const int height = static_cast<int>(tags.stripe_height[index]);
+        const int start = static_cast<int>(tags.stripe_left[index]);
+        if (width <= 0 || height != rawHeight || start >= rawWidth || width > rawWidth - start) {
+            return false;
+        }
+        const int end = start + width;
+        for (int other = 0; other < index; ++other) {
+            const int otherStart = tags.stripe_left[other];
+            if (start < otherStart + tags.stripe_width[other] && otherStart < end) {
+                return false;
+            }
+        }
+        covered += width;
+    }
+    return covered == rawWidth;
+}
+
+// 保留 65:24 等相机画幅，狭长或过小的可选裁切回退到活动区。
+bool credibleInsetCrop(const libraw_data_t& data, int left, int top, int width, int height) {
+    const auto& crop = data.sizes.raw_inset_crops[0];
+    const int dx = static_cast<int>(crop.cleft) - left;
+    const int dy = static_cast<int>(crop.ctop) - top;
+    if (crop.cwidth < 3 || crop.cheight < 3 || dx < 0 || dy < 0 || crop.cwidth > width || crop.cheight > height ||
+        dx > width - crop.cwidth || dy > height - crop.cheight) {
+        return false;
+    }
+    const int cropWidth = static_cast<int>(crop.cwidth);
+    const int cropHeight = static_cast<int>(crop.cheight);
+    if (cropWidth * 4 < width || cropHeight * 4 < height) {
+        return false;
+    }
+    const int longEdge = cropWidth >= cropHeight ? cropWidth : cropHeight;
+    const int shortEdge = cropWidth >= cropHeight ? cropHeight : cropWidth;
+    if (longEdge > shortEdge * 3) {
+        return false;
+    }
+    return preservesRawPhase(data, dx, dy);
+}
+
 bayerFrame unpackRaw(const std::wstring& path, std::vector<std::uint16_t>& samples, std::vector<float>& pattern) {
     LibRaw raw;
     raw.imgdata.params.output_color = 1;
@@ -210,6 +276,13 @@ bayerFrame unpackRaw(const std::wstring& path, std::vector<std::uint16_t>& sampl
     if (pixels == 0) {
         throw similarity::sourceError("无法显影此 RAW 原图");
     }
+    if (decoder && std::strcmp(decoder, "panasonicC8_load_raw()") == 0) {
+        const libraw_internal_data_t* internal = raw.get_internal_data_pointer();
+        if (internal == nullptr ||
+            !pana8StripsCoverFrame(internal->unpacker_data.pana8, raw.imgdata.sizes.raw_width, raw.imgdata.sizes.raw_height)) {
+            throw similarity::sourceError("RAW 条带数据无效: 条带重叠或未覆盖整幅画面");
+        }
+    }
     int unpacked = 0;
     try {
         unpacked = raw.unpack();
@@ -228,6 +301,9 @@ bayerFrame unpackRaw(const std::wstring& path, std::vector<std::uint16_t>& sampl
     const unsigned short* bayer = data.rawdata.raw_image;
     if (bayer == nullptr || data.idata.filters <= 1000 || data.idata.colors < 3 || data.idata.is_foveon != 0) {
         throw similarity::sourceError("无法显影此 RAW 原图");
+    }
+    if (!rawCameraWhiteBalanceValid(data.color.cam_mul)) {
+        throw similarity::sourceError("RAW 相机白平衡系数无效");
     }
     int width = data.sizes.width;
     int height = data.sizes.height;
@@ -253,19 +329,14 @@ bayerFrame unpackRaw(const std::wstring& path, std::vector<std::uint16_t>& sampl
     }
 
     // Panasonic encoding 8 supplies the manufacturer's active rectangle in
-    // sensor coordinates. Preserve the original rectangle if it is unsuitable.
-    if (decoder && std::strcmp(decoder, "panasonicC8_load_raw()") == 0) {
+    // sensor coordinates. Preserve the verified original rectangle if it is
+    // out of bounds, too narrow or otherwise not credible.
+    if (decoder && std::strcmp(decoder, "panasonicC8_load_raw()") == 0 && credibleInsetCrop(data, left, top, width, height)) {
         const auto& crop = data.sizes.raw_inset_crops[0];
-        const int dx = static_cast<int>(crop.cleft) - left;
-        const int dy = static_cast<int>(crop.ctop) - top;
-        if (crop.cwidth >= 3 && crop.cheight >= 3 && dx >= 0 && dy >= 0 &&
-            crop.cwidth <= width && crop.cheight <= height && dx <= width - crop.cwidth && dy <= height - crop.cheight &&
-            preservesRawPhase(data, dx, dy)) {
-            left = crop.cleft;
-            top = crop.ctop;
-            width = crop.cwidth;
-            height = crop.cheight;
-        }
+        left = crop.cleft;
+        top = crop.ctop;
+        width = crop.cwidth;
+        height = crop.cheight;
     }
 
     samples.resize(static_cast<std::size_t>(width) * static_cast<std::size_t>(height));
@@ -465,9 +536,51 @@ int maxAbsDiff(const pickpick::win::developedImage& left, const pickpick::win::d
     return worst;
 }
 
+void checkRawMetadata() {
+    using namespace pickpick::win;
+    pana8_tags_t strips{};
+    strips.stripe_count = 3;
+    for (int i = 0; i < 3; ++i) {
+        strips.stripe_left[i] = static_cast<std::uint16_t>((2 - i) * 2000);
+        strips.stripe_width[i] = 2000;
+        strips.stripe_height[i] = 4000;
+    }
+    if (!pana8StripsCoverFrame(strips, 6000, 4000)) fail("倒序三条带完整覆盖应通过");
+    strips.stripe_left[1] = 1999;
+    if (pana8StripsCoverFrame(strips, 6000, 4000)) fail("重叠与缺口同时存在应失败");
+    strips.stripe_left[1] = 2000;
+    strips.stripe_width[1] = 1999;
+    if (pana8StripsCoverFrame(strips, 6000, 4000)) fail("条带缺口应失败");
+
+    LibRaw raw;
+    raw.imgdata.idata.filters = 0xB4B4B4B4u;
+    auto& crop = raw.imgdata.sizes.raw_inset_crops[0];
+    crop.cleft = 4;
+    crop.ctop = 4;
+    crop.cwidth = 6000;
+    crop.cheight = 3376;
+    if (!credibleInsetCrop(raw.imgdata, 0, 0, 6008, 4008)) fail("相位一致的宽幅裁切应保留");
+    crop.cwidth = 4;
+    if (credibleInsetCrop(raw.imgdata, 0, 0, 6008, 4008)) fail("异常窄幅应回退");
+    crop.cheight = 4;
+    if (credibleInsetCrop(raw.imgdata, 0, 0, 6008, 4008)) fail("异常微小裁切应回退");
+
+    float gains[4] = {434.f, 256.f, 573.f, 0.f};
+    if (!rawCameraWhiteBalanceValid(gains)) fail("三色 Bayer 可省略第四项");
+    for (int channel = 0; channel < 3; ++channel) {
+        const float saved = gains[channel];
+        for (float invalid : {0.f, -1.f, std::numeric_limits<float>::infinity(), std::numeric_limits<float>::quiet_NaN()}) {
+            gains[channel] = invalid;
+            if (rawCameraWhiteBalanceValid(gains)) fail("异常白平衡未整组拒绝");
+        }
+        gains[channel] = saved;
+    }
+}
+
 }  // namespace
 
 int main() {
+    checkRawMetadata();
     std::cout << "LibRaw " << LibRaw::version() << " runtime " << LibRaw::versionNumber() << " headers " << LIBRAW_VERSION << '\n';
     if (LibRaw::versionNumber() != LIBRAW_VERSION) {
         fail("LibRaw 库与头文件的完整版本不一致");

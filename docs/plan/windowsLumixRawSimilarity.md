@@ -1,7 +1,7 @@
 <!--
-version: 1.0
+version: 1.1
 author: wilbur
-decription: Windows 松下 RW2 显影修复与相似度性能优化方案及审核记录
+decription: Windows 松下 RW2 显影修复、相似度性能优化方案及缺陷复验归属
 -->
 # Windows 松下 RW2 显影修复与相似度分析优化方案
 
@@ -101,20 +101,20 @@ decription: Windows 松下 RW2 显影修复与相似度性能优化方案及审�
 | P0-03 JPEG SIMD 并发首次初始化 | 选择固定 SIMD 配方。`bootstrap.ps1` 对 OpenCV 4.14.0 内置 libjpeg-turbo 3.1.2 源码应用最小补丁：将 `THREAD_LOCAL` 恢复为 `__declspec(thread)`，并为 NASM 汇编目标显式保留 `/MD`；`ENABLE_LIBJPEG_TURBO_SIMD=ON`、`REQUIRE_SIMD=ON`，缺少 NASM 或生成配置不含 `WITH_SIMD 1`/MSVC 线程局部时冷构建失败。补丁文本随 `bootstrap.ps1` 计入配方身份，`installed.sha256` 覆盖生成头与库，`recipe.txt` 记录配方和 NASM 版本。`dependencies.ps1`、原生 `CMakeLists.txt`、`pickpick-ffi/build.rs` 均校验生成头；桥接 DLL 与 Rust 静态消费者均链接同一 `libjpeg-turbo.lib`，独立检查确认新旧标量/SIMD 输出逐像素一致且全新进程并发首次解码稳定。 |
 | P1-01 LibRaw 成功判定与错误分类 | `open_file` 后记录解码器和识别阶段 `error_count()`，已有错误即拒绝；`unpack()` 先处理返回码，再要求错误计数未增加；`LIBRAW_UNSUFFICIENT_MEMORY` 转 `std::bad_alloc`（ABI 返回 4），`LIBRAW_TOO_BIG` 与 1280 MiB 额度超限给出独立文案（返回 1），普通读取/解包失败带 LibRaw 错误串。复制 Bayer 与显影申请前拒绝错误数据，C ABI 所有输出在入口清空/置 `-1`。用旧版 LibRaw 0.21.4 链接当前拆包代码验证真实问题文件被拒绝（`897391`、`496909` 计数），新依赖及截断、损坏、额度、非 RAW 样本均失败且清空输出。 |
 | P1-02 有效裁切、相位与行距 | 仅当 `unpack_function_name()` 为 `panasonicC8_load_raw()` 时考虑厂商默认 `raw_inset_crops[0]`；裁切置于原有效区域与传感器内，起点使用绝对坐标，校验 8×2 CFA 周期和 `cblack` 行列周期，不采用用户比例裁切 `[1]`。`raw_pitch` 按字节校验 16 位样本对齐、每行最小宽度和 `int` 上限，非零非法行距拒绝。探针确认 484 个正常文件横拍源尺寸 6000×4000、竖拍 4000×6000，方向只应用一次。 |
-| P1-03 三条 RAW 使用路径 | 固定样本 `P1001264.RW2`（横）与 `P1001253.RW2`（竖）检查长边 0、2048、1280、320、768 的 CPU/CUDA 输出尺寸、源尺寸、方向、透明度、实际后端和最大通道差不超过 1；全库 484 张 CUDA 检查和独立探针确认专用解码器、零错误计数。真实 `winImageSource::fetch(rawDecode, 1280)`、`prepareFrame` 强制完整显影来源、JPG→RAW 预览→RAW 全幅→JPG 切换和损坏 RAW 隔离均已检查。真实 CR2 缺样和交互式界面验收列为未覆盖/由主会话补验。 |
-| P1-04 离线配方与身份 | 归档经长度 612,705 字节、SHA-256 `7edf96c5b70cff88980a02ab0fc8af125cb6a4a377985573c654439d9d02355c` 和 `LibRaw-0.22.3/` 根目录核验；`.tmp/lumixCheck/LibRaw-0.22.3-gh.tar.gz` 与 `third_party/windows/LibRaw-0.22.3.tar.gz` 摘要一致，未使用无 `gh` 的截断下载。旧 `LibRaw-0.21.4` 归档和旧依赖目录 `14.44.35207-55AD29CD2EBE7FC99FEC` 保留。新配方目录使用完整 `installed.sha256` 与 `recipe.txt`，取消旧 Exiv2 兼容校验路径；`rawDevelopCheck` 校验静态链接 `LibRaw::versionNumber()` 与头文件完整版本相等。 |
+| P1-03 三条 RAW 使用路径 | 固定样本 `P1001264.RW2`（横）与 `P1001253.RW2`（竖）检查长边 0、2048、1280、320、768 的 CPU/CUDA 输出尺寸、源尺寸、方向、透明度、实际后端和最大通道差不超过 1；全库 484 张 CUDA 检查和独立探针确认专用解码器、零错误计数。真实 `winImageSource::fetch(rawDecode, 1280)`、`prepareFrame` 强制完整显影来源、JPG→RAW 预览→RAW 全幅→JPG 切换和损坏 RAW 隔离均已检查。真实 CR2 的后续样本和生产会话复验见[Windows 缺陷验收报告](../report/windowsIssueAcceptance.md)。 |
+| P1-04 离线配方与身份 | 归档经长度 612,705 字节、SHA-256 `7edf96c5b70cff88980a02ab0fc8af125cb6a4a377985573c654439d9d02355c` 和 `LibRaw-0.22.3/` 根目录核验；`.tmp/lumixCheck/LibRaw-0.22.3-gh.tar.gz` 与 `third_party/windows/LibRaw-0.22.3.tar.gz` 摘要一致，未使用无 `gh` 的截断下载。旧 `LibRaw-0.21.4` 归档和旧依赖目录 `14.44.35207-55AD29CD2EBE7FC99FEC` 保留。历史配方为 `6A505A35B5987B089A3A`，提交 `567d2d1` 的脚本实算配方为 `6A505A35B5985EF77CAB`。修复版使用 `6A505A35B59815E7E2B3`，见[配方归属与复验](../report/windowsLumixRawSimilarityAcceptance.md)。新配方目录使用完整 `installed.sha256` 与 `recipe.txt`，取消旧 Exiv2 兼容校验路径；`rawDevelopCheck` 校验静态链接 `LibRaw::versionNumber()` 与头文件完整版本相等。 |
 | P1-05 测量工具 | `measure.py` 要求明确运行名称，显式 DLL 必须存在且配套依赖根，记录绝对路径、DLL/运行库/清单摘要、依赖身份、匹配器、候选模式和设备探测；结果复制接口全部检查返回码；完整保存组 ID、有序成员、最低分对、指纹、照片摘要和失败。`pairTrace` 独立导出实际比较集合和逐对证据，`pairEvaluatorTrace.cpp` 记录去重后匹配序列。既有旧基线证据文件未改写。 |
 
 ### 实施与独立验收记录（2026-12-30）
 
-- 依赖归档与配方：`third_party/windows/LibRaw-0.22.3.tar.gz` 与 `.tmp/lumixCheck/LibRaw-0.22.3-gh.tar.gz` 均为 612,705 字节、`7edf96c5...02355c`；`bootstrap.ps1 -Offline` 复跑通过，安装根 `.build/windows/x64/deps/14.44.35207-6A505A35B5987B089A3A` 的 `recipe.txt` 为配方 `6A505A35B5987B089A3A`、`JPEG 3.1.2 NASM SIMD MSVC TLS`、`NASM version 3.01`。旧依赖目录保留。
+- 历史依赖归档 `third_party/windows/LibRaw-0.22.3.tar.gz` 与 `.tmp/lumixCheck/LibRaw-0.22.3-gh.tar.gz` 均为 612,705 字节，摘要 `7edf96c5...02355c`。当时复跑通过的安装根为 `.build/windows/x64/deps/14.44.35207-6A505A35B5987B089A3A`，使用 JPEG 3.1.2 NASM SIMD MSVC TLS 与 NASM 3.01。保留该目录供历史核对。旧依赖目录保留。
 - 正式构建与验证：`build.ps1 -Configuration Release`、`verify.ps1 -Configuration Release`、`build.ps1 -Configuration Debug`、`verify.ps1 -Configuration Debug` 全部通过；`clusteringCheck`、`rawDevelopCheck`（`LibRaw 0.22.3-Release runtime 5635 headers 5635`，CUDA 最大绝对误差 0）、`abiCheck`（近邻检查走 CUDA RTX 4060 Ti）、`folderCheck` 均通过；Cargo Release/Debug 的 `pickpick_bridge.dll` 与原生目录摘要一致；未执行 `-ShellCopies`。
 - RAW 证据：新 DLL 在 `P1001264.RW2`/`P1001253.RW2` 长边 0、2048、1280、320、768 上 CPU/CUDA 均成功、实际后端匹配、最大通道差 0–1，源尺寸分别 6000×4000 与 4000×6000；与配对 JPG 灰度相关分别约 0.969/0.975，`P1001264` 新图与 `reference.jpg` 相关 0.96878、与 `rawpy.jpg` 相关 0.99571（旧紫噪图分别为 0.01237/0.02243）。全库 484 张 CUDA 成功 484、失败 0，相关最小/中位/最大 0.9531/0.9896/0.9978；独立探针 484 张均为 `panasonicC8_load_raw()`、`errors=0`、`rejected=0`。截断、损坏、额度超限、非 RAW 样本在 CPU/CUDA 均拒绝且输出清零、`out_path=-1`；旧依赖下当前拆包逻辑拒绝原问题文件（错误计数 897,391/496,909）。
 - 方向与 SIMD 证据：生成奇数非方形 37×23、23×37 的 EXIF 1–8 样本，桥接路径与 Rust `jpeg_decode.c` 路径在标量旧依赖与 SIMD 新依赖下输出哈希/像素逐项一致；内嵌预览容器方向 6/8 与内嵌局部方向冲突时内嵌方向优先；12 线程全新进程直接解码、桥接 `winImageSource` 解码与 Rust 路径各重复 10 次全部一致；新配方静态库包含 `jsimd`/SSE2/AVX2 汇编目标，生成头 `WITH_SIMD 1`、`THREAD_LOCAL __declspec(thread)`。
 - CUDA 独立检查：`cudaCheck` 链接启用 `PICKPICK_CUDA_NEIGHBOR_CHECK` 的独立检查构建，在 RTX 4060 Ti 上覆盖 0/1/2/7/8/9/10/块边界/非连续行距/不同尺寸/1200×1200/重复并列/非有限值/超规格、双向全部候选与第九名边界、发射前与队列满/排队/上传后/内核后/回读期间取消、6 路并发、扩缩复用、可控额度失败与新匹配器恢复，全部通过；显存 before/after 报告 7298355200/7298355200 字节。`ratioCheck` 在真实 GPU 上核对比值阈值 0.70–0.80 边界和非有限输入回退的 CPU/CUDA 逐对证据，全部一致。
 - 逐对与业务一致性：六个完整分析结果（旧 CPU/CUDA/auto、新 CPU/CUDA/auto）均为 484 张、116,886 可能对、2,946 实际比较、113,940 跳过、72 组、267 正常、0 失败，五类指纹 `2.0.0`、`c156268f2bd0f2be`、`ae1a412120842a95`、`1abf8039c0886c22`、`2e9cc87514694bd8` 相同，组/成员/正常/失败/最低分对与分数量化差 0；2,946 条 `E` 证据和 2,946 条 `M` 去重匹配序列在旧/新 auto 与新 CPU/auto 之间逐 key 全等。旧 `frozenOldAuto.tsv` 与重新编译重跑的旧基线 trace 除 `T` 计时外 6,720 行完全一致，确认该工件完整可用。
 - 整库计时（同机同清单、Release、新 DLL SHA-256 `ec5b95d5...456ffb`）：旧基线 `before.log`/`warm.log` 照片484 73.78/73.39 秒、候选计划至结束 36.16/36.09 秒、总计 110.91/110.48 秒；新 `acceptNewAuto` 照片484 52.45 秒、候选计划至结束 6.09 秒、总计 59.49 秒，达到 55.34/18.08 秒阶段目标；新 `acceptNewCuda` 总计 59.28 秒，新 `acceptNewCpu` 总计 65.11 秒。旧 `acceptOldCpu`/`acceptOldCuda` 总计 125.25/109.79 秒。前序 `after.log` 记录 97.88 秒（照片484 90.72 秒）明显受当时机器负载影响，不作为最终计时结论，原文件保留。
-- 未覆盖/主会话后续：真实 CR2 原片缺样；交互式应用的 JPG→RAW→JPG、失败直方图清空、重试与旋转状态由主会话补验；真实生产扫描入口、全库 RAW 生产验收、最终独立整库复验及 `-Stage` 分发验收由主会话完成；真实 GPU 硬件故障难以稳定制造，仅以可控额度/阶段钩子覆盖清理路径。
+- [后续独立验收](../report/windowsIssueAcceptance.md)覆盖三份真实 Canon CR2、生产 Shell 切源与失败重试、现场 478 对照片、RAW 显影和 Release 暂存包。原阶段的 484 对记录保留在上文。桌面窗口截图与真实 GPU 硬件故障未复测。
 
 ### 实施阶段检查脚本与日志（已清理）
 
