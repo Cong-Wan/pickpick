@@ -121,7 +121,20 @@ fn single(item: &Item) -> LogicalPhoto {
     }
 }
 
+pub fn file_class(name: &str) -> Option<FileClass> {
+    split_name(name).map(|(_, _, class)| class)
+}
+
 fn classify_name(name: &str) -> Option<Item> {
+    let (file_name, stem, class) = split_name(name)?;
+    Some(Item {
+        original: file_name.to_string(),
+        stem: stem.to_ascii_lowercase(),
+        class,
+    })
+}
+
+fn split_name(name: &str) -> Option<(&str, &str, FileClass)> {
     let file_name = name.rsplit(['/', '\\']).next().unwrap_or(name);
     if file_name.is_empty() || file_name.starts_with('.') {
         return None;
@@ -131,11 +144,7 @@ fn classify_name(name: &str) -> Option<Item> {
         return None;
     }
     let class = classify_extension(&extension.to_ascii_lowercase())?;
-    Some(Item {
-        original: file_name.to_string(),
-        stem: stem.to_ascii_lowercase(),
-        class,
-    })
+    Some((file_name, stem, class))
 }
 
 fn classify_extension(extension: &str) -> Option<FileClass> {

@@ -31,7 +31,7 @@ pub use layout::{
     similar_three_right_column_width, SimilarCollageLayout, HISTOGRAM_CANVAS_MARGIN,
     LIBRARY_CONTENT_MAX_WIDTH, SIMILAR_SINGLE_CARD_MAX,
 };
-pub use pairing::{pair_file_names, FileClass, LogicalPhoto, PairResult, PairWarning};
+pub use pairing::{file_class, pair_file_names, FileClass, LogicalPhoto, PairResult, PairWarning};
 pub use recycle::{
     pre_delete_declares_recycle, preflight_link_counts, recycle_operation_flags_valid, sink_observation_acceptable,
     HardLinkAmbiguity, FOF_ALLOWUNDO, FOF_FILESONLY, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_NORECURSION,

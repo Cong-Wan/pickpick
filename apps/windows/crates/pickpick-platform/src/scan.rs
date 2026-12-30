@@ -9,13 +9,13 @@ use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use pickpick_core::{
     library_id, photo_id, FileKind, LibraryManifest, PhotoAsset, RootIdentity, ScanWarning, SourceFile,
 };
-use pickpick_rules::{pair_file_names, FileClass, LogicalPhoto};
+use pickpick_rules::{file_class, pair_file_names, FileClass, LogicalPhoto};
 use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_FILE_NOT_FOUND, ERROR_IO_PENDING, ERROR_PATH_NOT_FOUND, HANDLE, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, FindClose, FindFirstFileExW, FindNextFileW, GetFileInformationByHandleEx, GetFinalPathNameByHandleW,
@@ -28,13 +28,14 @@ use windows_sys::Win32::System::IO::{GetOverlappedResult, OVERLAPPED};
 
 use crate::failure::{failure, input_changed, ChangeScope, InputChange, PlatformError};
 use crate::identity::{content_version, file_version, DirectoryIdentity, FileIdentity};
-use crate::time::{filetime_to_instant, read_source_clock, resolve_capture_time, ImportZone, SourceClock};
+use crate::time::{filetime_to_instant, read_mapped_clock, read_rw2_capture, read_source_clock, resolve_capture_time, ImportZone, SourceClock};
 
 const VOLUME_NAME_DOS: u32 = 0;
 const VOLUME_NAME_GUID: u32 = 1;
 const FULL_READ_LIMIT: u64 = 128 << 20;
+const RW2_HEADER_BYTES: u64 = 16 << 10;
 const PREFIX_READ: u64 = 16 << 20;
-// Each metadata worker may hold the input and one Exiv2 copy.
+// 映射不可用时仍按原有读取上限约束并发内存。
 const SCAN_INPUT_BYTES: u64 = 1024 << 20;
 const METADATA_READERS: usize = (SCAN_INPUT_BYTES / (2 * FULL_READ_LIMIT)) as usize;
 
@@ -56,7 +57,7 @@ pub fn classify_entry(name: &str, attributes: u32) -> EntryClass {
     {
         return EntryClass::Skip;
     }
-    let supported = !pair_file_names(&[name]).photos.is_empty();
+    let supported = file_class(name).is_some();
     if attributes & FILE_ATTRIBUTE_DIRECTORY != 0 {
         if supported {
             EntryClass::DirectoryWithPhotoName
@@ -123,6 +124,12 @@ pub fn import_folder(picker: crate::dialog::FolderPicker, options: &ScanOptions)
 }
 
 pub fn scan_directory(path: &Path, options: &ScanOptions) -> Result<ScannedLibrary, PlatformError> {
+    scan_directory_with_progress(path, options, |_, _| {})
+}
+
+pub fn scan_directory_with_progress(
+    path: &Path, options: &ScanOptions, mut progress: impl FnMut(usize, Option<usize>),
+) -> Result<ScannedLibrary, PlatformError> {
     check_cancel(options)?;
     let open_path = extended_path(path)?;
     let root_handle = open_root(&open_path)?;
@@ -134,7 +141,7 @@ pub fn scan_directory(path: &Path, options: &ScanOptions) -> Result<ScannedLibra
         return Err(failure(2, "所选位置不是文件夹"));
     }
     let mut warnings = Vec::new();
-    let mut opened = enumerate_children(&root, options, &mut warnings)?;
+    let opened = enumerate_children(&root, options, &mut warnings, &mut progress)?;
     check_cancel(options)?;
     let root_after_handle = match open_directory(&open_path) {
         Ok(handle) => handle,
@@ -167,14 +174,21 @@ pub fn scan_directory(path: &Path, options: &ScanOptions) -> Result<ScannedLibra
             }],
         ));
     }
-    assemble(root, opened.split_off(0), warnings, options.zone)
+    assemble(root, opened, warnings, options.zone)
 }
 
 pub fn verify_library(library: &ScannedLibrary) -> Result<(), PlatformError> {
+    verify_library_with_progress(library, |_| true)
+}
+
+pub fn verify_library_with_progress(
+    library: &ScannedLibrary, mut progress: impl FnMut(usize) -> bool,
+) -> Result<(), PlatformError> {
     let root = read_directory_identity(&library.root.open_path).map_err(|error| root_read_error(library, error))?;
-    let mut observed = Vec::new();
+    let mut observed = Vec::with_capacity(library.sources.len());
     for source in &library.sources {
         observed.push(read_observed(&library.root.open_path, &source.relative_name, FILE_GENERIC_READ)?);
+        if !progress(observed.len()) { return Err(failure(1, "已取消复核")); }
     }
     verify_against(library, &root, &observed)?;
     let again = read_directory_identity(&library.root.open_path).map_err(|error| root_read_error(library, error))?;
@@ -197,8 +211,12 @@ pub fn verify_against(
     }
     let mut changes = Vec::new();
     let mut reasons = Vec::new();
+    let mut by_name = HashMap::with_capacity(observed.len());
+    for item in observed {
+        by_name.entry(item.relative_name.as_str()).or_insert(item);
+    }
     for source in &library.sources {
-        let Some(facts) = observed.iter().find(|item| item.relative_name == source.relative_name) else {
+        let Some(facts) = by_name.get(source.relative_name.as_str()) else {
             reasons.push(format!("{} 文件已不存在", source.relative_name));
             changes.push(source_change(library, source));
             continue;
@@ -414,6 +432,7 @@ fn enumerate_children(
     root: &DirectoryIdentity,
     options: &ScanOptions,
     warnings: &mut Vec<ScanWarning>,
+    progress: &mut impl FnMut(usize, Option<usize>),
 ) -> Result<Vec<OpenedFile>, PlatformError> {
     let pattern = join_extended(&root.open_path, "*");
     let wide = wide_path(&pattern);
@@ -437,9 +456,14 @@ fn enumerate_children(
     }
     let find = FindGuard(find);
     let mut names = Vec::new();
+    let mut entries = 0;
     loop {
         check_cancel(options)?;
         let name = wide_text(&data.cFileName);
+        if name != "." && name != ".." {
+            entries += 1;
+            progress(entries, None);
+        }
         match classify_entry(&name, data.dwFileAttributes) {
             EntryClass::Skip | EntryClass::Ignore => {}
             EntryClass::DirectoryWithPhotoName => warnings.push(ScanWarning {
@@ -457,7 +481,9 @@ fn enumerate_children(
             break;
         }
     }
-    open_metadata(root, &names, options, warnings)
+    drop(find);
+    progress(0, Some(names.len()));
+    open_metadata(root, &names, options, warnings, progress)
 }
 
 fn open_metadata(
@@ -465,33 +491,44 @@ fn open_metadata(
     names: &[String],
     options: &ScanOptions,
     warnings: &mut Vec<ScanWarning>,
+    progress: &mut impl FnMut(usize, Option<usize>),
 ) -> Result<Vec<OpenedFile>, PlatformError> {
+    let next = AtomicUsize::new(0);
+    // 并行读取仍按目录枚举顺序交付，避免文件名配对受调度顺序影响。
     let mut files = Vec::with_capacity(names.len());
-    let readers = METADATA_READERS.max(1);
-    for chunk in names.chunks(readers) {
-        check_cancel(options)?;
-        let mut outcome = Vec::with_capacity(chunk.len());
-        std::thread::scope(|scope| {
-            let mut jobs = Vec::with_capacity(chunk.len());
-            for name in chunk {
-                jobs.push(scope.spawn(|| open_child(root, name)));
-            }
-            for job in jobs {
-                outcome.push(job.join().unwrap_or_else(|_| Err(OpenError::Resource("读取元数据的线程中断".to_string()))));
-            }
-        });
-        for (name, item) in chunk.iter().zip(outcome) {
-            match item {
-                Ok(file) => files.push(file),
-                Err(OpenError::Resource(message)) => return Err(failure(4, message)),
-                Err(OpenError::Skip(reason)) => warnings.push(ScanWarning {
-                    name: name.clone(),
-                    reason,
-                }),
-            }
+    files.resize_with(names.len(), || None);
+    std::thread::scope(|scope| {
+        let (sender, receiver) = std::sync::mpsc::sync_channel(METADATA_READERS);
+        let mut jobs = Vec::new();
+        for _ in 0..METADATA_READERS.min(names.len()) {
+            let sender = sender.clone();
+            let next = &next;
+            jobs.push(scope.spawn(move || {
+                while check_cancel(options).is_ok() {
+                    let index = next.fetch_add(1, Ordering::Relaxed);
+                    let Some(name) = names.get(index) else { break; };
+                    if sender.send((index, open_child(root, name))).is_err() { break; }
+                }
+            }));
         }
-    }
-    Ok(files)
+        drop(sender);
+        let mut done = 0;
+        for (index, item) in receiver {
+            check_cancel(options)?;
+            match item {
+                Ok(file) => files[index] = Some(file),
+                Err(OpenError::Resource(message)) => return Err(failure(4, message)),
+                Err(OpenError::Skip(reason)) => warnings.push(ScanWarning { name: names[index].clone(), reason }),
+            }
+            done += 1;
+            progress(done, Some(names.len()));
+        }
+        for job in jobs {
+            job.join().map_err(|_| failure(4, "读取元数据的线程中断"))?;
+        }
+        check_cancel(options)
+    })?;
+    Ok(files.into_iter().flatten().collect())
 }
 
 struct FindGuard(HANDLE);
@@ -523,16 +560,14 @@ fn open_child(root: &DirectoryIdentity, name: &str) -> Result<OpenedFile, OpenEr
     let byte_size = u64::try_from(standard.EndOfFile).unwrap_or(0);
     let modified = filetime_to_instant(basic.LastWriteTime);
     let changed = filetime_to_instant(basic.ChangeTime);
-    let class = pair_file_names(&[name]).photos.into_iter().next().map(|photo| file_class(&photo, name)).unwrap_or(FileClass::Other);
+    let class = file_class(name).ok_or_else(|| OpenError::Skip("不支持的图片格式".to_string()))?;
     let kind = match class {
         FileClass::Jpeg => FileKind::Jpeg,
         FileClass::Raw => FileKind::Raw,
         FileClass::Other => FileKind::Other,
     };
     let extension = name.rsplit_once('.').map(|(_, extension)| extension).unwrap_or("");
-    let bytes = read_for_metadata(&handle, byte_size).map_err(|error| classify_open(error, "读取"))?;
-    let clock = read_source_clock(&bytes, kind, extension, modified);
-    drop(bytes);
+    let clock = read_metadata(&handle, byte_size, kind, extension, modified).map_err(|error| classify_open(error, "读取"))?;
     Ok(OpenedFile {
         name: name.to_string(),
         class,
@@ -544,15 +579,6 @@ fn open_child(root: &DirectoryIdentity, name: &str) -> Result<OpenedFile, OpenEr
         clock,
         display_path: join_display(&root.display_path, name),
     })
-}
-
-fn file_class(photo: &LogicalPhoto, name: &str) -> FileClass {
-    let _ = photo;
-    match name.rsplit_once('.').map(|(_, extension)| extension.to_ascii_lowercase()).as_deref() {
-        Some("jpg" | "jpeg") => FileClass::Jpeg,
-        Some("cr2" | "rw2") => FileClass::Raw,
-        _ => FileClass::Other,
-    }
 }
 
 fn read_observed(root_open: &str, name: &str, access: u32) -> Result<ObservedSource, PlatformError> {
@@ -705,8 +731,22 @@ fn final_path(handle: HANDLE, flags: u32) -> Result<String, u32> {
     }
 }
 
-fn read_for_metadata(handle: &OwnedHandle, byte_size: u64) -> Result<Vec<u8>, u32> {
+fn read_metadata(
+    handle: &OwnedHandle, byte_size: u64, kind: FileKind, extension: &str, modified: Option<pickpick_core::FileInstant>,
+) -> Result<SourceClock, u32> {
     let wanted = if byte_size > FULL_READ_LIMIT { PREFIX_READ } else { byte_size };
+    if kind == FileKind::Raw && extension.eq_ignore_ascii_case("rw2") && wanted > RW2_HEADER_BYTES {
+        let header = read_for_metadata(handle, RW2_HEADER_BYTES)?;
+        if let Some(clock) = read_rw2_capture(&header, modified) { return Ok(clock); }
+    }
+    if wanted >= 64 * 1024 {
+        if let Some(clock) = read_mapped_clock(handle.0, wanted as usize, kind, extension, modified) { return Ok(clock); }
+    }
+    let bytes = read_for_metadata(handle, wanted)?;
+    Ok(read_source_clock(&bytes, kind, extension, modified))
+}
+
+fn read_for_metadata(handle: &OwnedHandle, wanted: u64) -> Result<Vec<u8>, u32> {
     if wanted == 0 {
         return Ok(Vec::new());
     }

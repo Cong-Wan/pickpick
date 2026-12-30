@@ -73,7 +73,7 @@ struct Shared {
     input_through: AtomicU64,
     input_reset: AtomicBool,
     cancel_analysis: AtomicBool,
-    cancel: Mutex<Option<Arc<AtomicBool>>>,
+    cancel: Mutex<Option<(u64, Arc<AtomicBool>)>>,
 }
 
 /// Input and completion use different slots. A busy decoder cannot back up the
@@ -205,8 +205,14 @@ impl Desktop {
         self.wake_worker();
     }
 
+    pub fn cancel_import(&self, serial: u64) {
+        if let Some((active, flag)) = self.shared.cancel.lock().expect("cancel").as_ref() {
+            if *active == serial { flag.store(true, Ordering::Release); }
+        }
+    }
+
     fn cancel_active(&self) {
-        if let Some(flag) = self.shared.cancel.lock().expect("cancel").as_ref() {
+        if let Some((_, flag)) = self.shared.cancel.lock().expect("cancel").as_ref() {
             flag.store(true, Ordering::Release);
         }
     }
@@ -326,7 +332,7 @@ fn drive(shared: Arc<Shared>, events: Receiver<Event>) {
             }
             serial = event.serial;
             let cancel = Arc::new(AtomicBool::new(false));
-            *shared.cancel.lock().expect("cancel") = Some(cancel.clone());
+            *shared.cancel.lock().expect("cancel") = Some((serial, cancel.clone()));
             shell.work_cancel = Some(cancel.clone());
             if shared.stopped.load(Ordering::Acquire) { break; }
             if serial <= shared.cancel_through.load(Ordering::Acquire) || serial < shared.latest_drop.load(Ordering::Acquire)
@@ -342,7 +348,8 @@ fn drive(shared: Arc<Shared>, events: Receiver<Event>) {
                 // A frame is acknowledged only after SurfaceTexture::present.
                 if !matches!(state.dialog, Some(AppDialog::TrashExecuting { .. })) {
                     if serial < publisher.latest_drop.load(Ordering::Acquire) { return false; }
-                    publish(&publisher, state, size, serial, false);
+                    let viewport = publisher.viewport.lock().expect("viewport").unwrap_or(size);
+                    publish(&publisher, state, viewport, serial, false);
                     return !publisher.stopped.load(Ordering::Acquire) && !cancel.load(Ordering::Acquire);
                 }
                 publish(&publisher, state, size, serial, true);

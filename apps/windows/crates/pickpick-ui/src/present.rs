@@ -210,6 +210,10 @@ pub fn present(shell: &Shell, width: f64, height: f64) -> DisplayList {
         sheet: false,
     };
     pen.fill(0.0, 0.0, width, height, BACKGROUND);
+    if let Some(progress) = &shell.import_progress {
+        pen.import_panel(progress);
+        return pen.list;
+    }
     let surfaces = pages::visible(shell);
     for (index, surface) in surfaces.iter().copied().enumerate() {
         pen.overlay = index > 0;
@@ -286,15 +290,6 @@ pub fn present(shell: &Shell, width: f64, height: f64) -> DisplayList {
                 pen.bounded_text(28.0, height - 28.0, notice.clone(), 14.0, DELETE_TEXT, Some(width - 56.0));
             }
         }
-    }
-    if shell.busy {
-        pen.overlay = true;
-        pen.fill(0.0, 0.0, width, height, Srgb::rgb(0xDDE2E9));
-        let (x, y) = ((width - 400.0) / 2.0, (height - 200.0) / 2.0);
-        pen.fill(x, y, 400.0, 200.0, SURFACE);
-        pen.center_text(x+16.0, y+40.0, 368.0, shell.busy_title.as_deref().unwrap_or("正在扫描文件夹"), 20.0, TEXT);
-        pen.center_text(x+16.0, y+84.0, 368.0, "正在处理，请稍候", 14.0, SECONDARY);
-        pen.center_text(x+16.0, y+132.0, 368.0, "Esc 取消 · 等待当前操作结束", 14.0, SECONDARY);
     }
     pen.list.modal = shell.busy || shell.dialog.is_some() || shell.full_text.is_some() || shell.review.is_some();
     pen.list
@@ -462,6 +457,29 @@ impl Pen<'_> {
             }
             Some(Ok(_)) => {}
         }
+    }
+
+    fn import_panel(&mut self, progress: &crate::session::ImportProgress) {
+        self.overlay = true;
+        self.list.modal = true;
+        let (width, height) = (self.metrics.width, self.metrics.height);
+        let (x, y) = ((width - 420.0) / 2.0, (height - 248.0) / 2.0);
+        self.fill(0.0, 0.0, width, height, Srgb::rgb(0xDDE2E9));
+        self.fill(x, y, 420.0, 248.0, SURFACE);
+        self.center_text(x + 28.0, y + 26.0, 364.0, progress.stage, 20.0, TEXT);
+        self.center_text(x + 28.0, y + 60.0, 364.0, &progress.folder, 14.0, SECONDARY);
+        let done = progress.done;
+        if let Some(total) = progress.total.filter(|total| *total > 0) {
+            let fraction = done as f64 / total as f64;
+            self.progress_bar(x + 28.0, y + 103.0, 364.0, fraction);
+            self.text(x + 28.0, y + 120.0, format!("{done} / {total} 个文件"), 14.0, TEXT);
+            self.center_text(x + 332.0, y + 120.0, 60.0, format!("{}%", done * 100 / total), 14.0, ACCENT);
+        } else {
+            self.center_text(x + 28.0, y + 106.0, 364.0, format!("已读取 {done} 项"), 16.0, TEXT);
+        }
+        let seconds = progress.started.elapsed().as_secs_f64();
+        self.center_text(x + 28.0, y + 151.0, 364.0, format!("已用时 {seconds:.1} 秒 · 可按 Esc 取消"), 14.0, SECONDARY);
+        self.button(x + 156.0, y + 186.0, 108.0, "取消", ControlId::CancelDialog, false);
     }
 
     fn home(&mut self) {

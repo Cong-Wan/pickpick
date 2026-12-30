@@ -40,6 +40,7 @@ struct Gpu {
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum PointerTarget {
     Control(crate::session::ControlId),
+    CancelImport(u64),
     Photo(OriginalRequestKey),
     Blank,
 }
@@ -238,7 +239,7 @@ impl ApplicationHandler for App {
                 }
                 self.cursor = position;
                 self.cursor_inside = true;
-                if matches!(self.pressed_target, Some(PointerTarget::Control(_))) && (self.dragging || self.pressed_target != self.target_at(position)) {
+                if matches!(self.pressed_target, Some(PointerTarget::Control(_) | PointerTarget::CancelImport(_))) && (self.dragging || self.pressed_target != self.target_at(position)) {
                     self.pressed_target = None;
                     self.desktop.send(|shell| shell.cancel_pointer());
                     self.invalidate_pointer_paint();
@@ -332,7 +333,8 @@ impl App {
     }
 
     fn update_hover(&mut self) {
-        let next = self.cursor_inside.then(|| self.target_at(self.cursor)).flatten().filter(|target| matches!(target, PointerTarget::Control(_)));
+        let next = self.cursor_inside.then(|| self.target_at(self.cursor)).flatten()
+            .filter(|target| matches!(target, PointerTarget::Control(_) | PointerTarget::CancelImport(_)));
         if next != self.hover {
             self.hover = next;
             self.invalidate_pointer_paint();
@@ -348,8 +350,12 @@ impl App {
         let x = position.x / scale;
         let y = position.y / scale;
         let frame = self.desktop.frame.as_ref()?;
-        if frame.size != (self.desktop.width(), self.desktop.height()) || frame.busy || frame.waiting_for_present { return None; }
+        if frame.size != (self.desktop.width(), self.desktop.height()) || frame.waiting_for_present { return None; }
         let list = &frame.list;
+        if frame.busy {
+            return list.active_hits().iter().any(|hit| hit.id == crate::session::ControlId::CancelDialog
+                && contains(hit.x, hit.y, hit.width, hit.height, x, y)).then_some(PointerTarget::CancelImport(frame.serial));
+        }
         if let Some(hit) = list.active_hits().iter().rev().find(|hit| contains(hit.x, hit.y, hit.width, hit.height, x, y)) {
             if hit.id == crate::session::ControlId::Back && list.buttons.iter().any(|button| button.style == ButtonStyle::Disabled && contains(button.hit.x, button.hit.y, button.hit.width, button.hit.height, x, y)) { return None; }
             return Some(PointerTarget::Control(hit.id.clone()));
@@ -367,6 +373,10 @@ impl App {
             PointerTarget::Control(id) => {
                 self.last_click = None;
                 self.desktop.send(move |shell| { shell.release_pointer(Some(id)); });
+            }
+            PointerTarget::CancelImport(serial) => {
+                self.last_click = None;
+                self.desktop.cancel_import(serial);
             }
             PointerTarget::Photo(key) => {
                 let scale = self.scale();
@@ -448,7 +458,11 @@ impl App {
             let mut painted = list.clone();
             let buttons = if !painted.sheet_hits.is_empty() { &mut painted.sheet_buttons } else if painted.modal { &mut painted.overlay_buttons } else { &mut painted.buttons };
             for button in buttons {
-                let target = PointerTarget::Control(button.hit.id.clone());
+                let target = if render.busy {
+                    PointerTarget::CancelImport(render.serial)
+                } else {
+                    PointerTarget::Control(button.hit.id.clone())
+                };
                 button.hovered = self.hover.as_ref() == Some(&target);
                 button.pressed = button.hovered && self.pressed_target.as_ref() == Some(&target);
             }

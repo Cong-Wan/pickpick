@@ -42,6 +42,13 @@ struct ExifText {
 }
 
 extern "C" {
+    fn pickpick_exif_read_file(
+        handle: windows_sys::Win32::Foundation::HANDLE,
+        size: usize,
+        kind: i32,
+        extension: *const i8,
+        out: *mut ExifText,
+    ) -> i32;
     fn pickpick_exif_read(
         data: *const u8,
         size: usize,
@@ -178,6 +185,64 @@ pub struct SourceClock {
 }
 
 pub fn read_source_clock(bytes: &[u8], kind: FileKind, extension: &str, modified: Option<FileInstant>) -> SourceClock {
+    read_clock(kind, extension, modified, |code, ext, text| unsafe {
+        pickpick_exif_read(bytes.as_ptr(), bytes.len(), code, ext, text)
+    }).expect("内存元数据读取无需文件映射")
+}
+
+// 主目录中的 RAW 拍摄时间优先级最高。只有三个相关字段均可确定时才跳过 Exiv2 对大块预览数据的读取。
+pub(crate) fn read_rw2_capture(bytes: &[u8], modified: Option<FileInstant>) -> Option<SourceClock> {
+    if !bytes.starts_with(b"II\x55\0\x18\0\0\0") { return None; }
+    let directory = |offset: usize| {
+        let count = u16::from_le_bytes(bytes.get(offset..offset + 2)?.try_into().ok()?) as usize;
+        let end = offset + 2 + count * 12;
+        bytes.get(end..end + 4)?;
+        Some(bytes.get(offset + 2..end)?.chunks_exact(12))
+    };
+    let root = directory(24)?;
+    let root_end = 24 + 2 + root.len() * 12 + 4;
+    let mut pointers = root.filter(|entry| entry[..2] == [0x69, 0x87]);
+    let pointer = pointers.next()?;
+    if pointers.next().is_some() || pointer[2..8] != [4, 0, 1, 0, 0, 0] { return None; }
+    let offset = u32::from_le_bytes(pointer[8..].try_into().ok()?) as usize;
+    if offset < root_end { return None; }
+    let (mut date, mut sub, mut zone) = (None, None, None);
+    for entry in directory(offset)? {
+        let field = match u16::from_le_bytes([entry[0], entry[1]]) {
+            0x9003 => &mut date,
+            0x9291 => &mut sub,
+            0x9011 => &mut zone,
+            _ => continue,
+        };
+        if field.is_some() || entry[2..4] != [2, 0] { return None; }
+        let length = u32::from_le_bytes(entry[4..8].try_into().ok()?) as usize;
+        let value = if length <= 4 {
+            &entry[8..8 + length]
+        } else {
+            let start = u32::from_le_bytes(entry[8..].try_into().ok()?) as usize;
+            bytes.get(start..start.checked_add(length)?)?
+        };
+        if value.last() != Some(&0) || length > 32 { return None; }
+        *field = Some(value);
+    }
+    if sub.is_some_and(|v| v.len() > 16) || zone.is_some_and(|v| v.len() > 16) { return None; }
+    let original = stamp_from(date?, sub.unwrap_or_default(), zone.unwrap_or_default())?;
+    Some(SourceClock { kind: FileKind::Raw, width: 0, height: 0, original: Some(original), digitized: None, tiff: None, modified })
+}
+
+pub(crate) fn read_mapped_clock(
+    handle: windows_sys::Win32::Foundation::HANDLE, size: usize, kind: FileKind,
+    extension: &str, modified: Option<FileInstant>,
+) -> Option<SourceClock> {
+    read_clock(kind, extension, modified, |code, ext, text| unsafe {
+        pickpick_exif_read_file(handle, size, code, ext, text)
+    })
+}
+
+fn read_clock(
+    kind: FileKind, extension: &str, modified: Option<FileInstant>,
+    read: impl FnOnce(i32, *const i8, &mut ExifText) -> i32,
+) -> Option<SourceClock> {
     let mut clock = SourceClock {
         kind,
         width: 0,
@@ -187,9 +252,6 @@ pub fn read_source_clock(bytes: &[u8], kind: FileKind, extension: &str, modified
         tiff: None,
         modified,
     };
-    if bytes.is_empty() {
-        return clock;
-    }
     let mut text = ExifText {
         original: [0; 32],
         original_sub: [0; 16],
@@ -209,16 +271,17 @@ pub fn read_source_clock(bytes: &[u8], kind: FileKind, extension: &str, modified
         FileKind::Raw => KIND_RAW,
         FileKind::Other => KIND_OTHER,
     };
-    let read = unsafe { pickpick_exif_read(bytes.as_ptr(), bytes.len(), kind_code, extension.as_ptr(), &mut text) };
-    if read == 0 {
-        return clock;
+    match read(kind_code, extension.as_ptr(), &mut text) {
+        -1 => return None,
+        0 => return Some(clock),
+        _ => {}
     }
     clock.width = text.width;
     clock.height = text.height;
     clock.original = stamp_from(&text.original, &text.original_sub, &text.original_offset);
     clock.digitized = stamp_from(&text.digitized, &text.digitized_sub, &text.digitized_offset);
     clock.tiff = stamp_from(&text.tiff, &text.tiff_sub, &text.tiff_offset);
-    clock
+    Some(clock)
 }
 
 pub fn resolve_capture_time(files: &[SourceClock], zone: ImportZone) -> CaptureTime {

@@ -21,7 +21,8 @@ use pickpick_core::{
 };
 use pickpick_ffi::{decode_still_bytes, start_analysis, NativeAnalysis};
 use pickpick_platform::{
-    scan_directory, system_folder_dialog, verify_library, DirectoryIdentity, ImportZone, ScanOptions, ScannedLibrary, TrackedSource,
+    scan_directory, scan_directory_with_progress, system_folder_dialog, verify_library, verify_library_with_progress,
+    DirectoryIdentity, ImportZone, ScanOptions, ScannedLibrary, TrackedSource,
 };
 use pickpick_rules::{
     library_content_width, similar_collage_height, similar_grid_columns, map_blank_click, map_key, DialogKind, InputAction, InputContext, LogicalKey, Modifiers, PressCommit, PressContext,
@@ -285,6 +286,15 @@ fn reveal_row(offset: usize, row: usize, visible: usize, total: usize) -> usize 
     offset.min(row).max((row + 1).saturating_sub(visible)).min(total.saturating_sub(visible))
 }
 
+pub(crate) struct ImportProgress {
+    pub folder: String,
+    pub stage: &'static str,
+    pub done: usize,
+    pub total: Option<usize>,
+    pub started: std::time::Instant,
+    published: std::time::Instant,
+}
+
 pub struct Shell {
     pub route: AppRoute,
     pub dialog: Option<AppDialog>,
@@ -319,7 +329,7 @@ pub struct Shell {
     sheet_generation: u64,
     pub help_offset: usize,
     pub mode_offset: usize,
-    pub busy_title: Option<String>,
+    pub(crate) import_progress: Option<ImportProgress>,
     analysis_started: Option<std::time::Instant>,
     pub review: Option<OriginalReview>,
     pub keep_both_left: Option<String>,
@@ -399,7 +409,7 @@ impl Shell {
             sheet_generation: 0,
             help_offset: 0,
             mode_offset: 0,
-            busy_title: None,
+            import_progress: None,
             analysis_started: None,
             review: None,
             keep_both_left: None,
@@ -840,18 +850,53 @@ impl Shell {
         }
     }
 
-    fn import_path(&mut self, path: &std::path::Path) {
+    fn begin_import_work(&mut self, folder: String, stage: &'static str, total: Option<usize>) {
+        let now = std::time::Instant::now();
         self.busy = true;
-        self.busy_title = Some(format!("正在扫描 {}", path.file_name().map(|name| name.to_string_lossy()).unwrap_or_default()));
+        self.notice = None;
+        self.import_progress = Some(ImportProgress { folder, stage, done: 0, total, started: now, published: now });
+        self.publish_import();
+    }
+
+    fn publish_import(&self) {
         if self.before_operation.as_ref().is_some_and(|publish| !publish(self)) {
-            self.busy = false;
+            if let Some(cancel) = &self.work_cancel {
+                cancel.store(true, std::sync::atomic::Ordering::Release);
+            }
+        }
+    }
+
+    fn report_import(&mut self, stage: &'static str, done: usize, total: Option<usize>) {
+        let Some(progress) = &mut self.import_progress else { return; };
+        if progress.stage == stage && Some(done) != total && progress.published.elapsed().as_millis() < 40 {
             return;
         }
+        progress.stage = stage;
+        progress.done = done;
+        progress.total = total;
+        progress.published = std::time::Instant::now();
+        self.publish_import();
+    }
+
+    fn end_import_work(&mut self) {
+        self.busy = false;
+        self.import_progress = None;
+    }
+
+    fn import_path(&mut self, path: &std::path::Path) {
+        let folder = path.file_name().unwrap_or(path.as_os_str()).to_string_lossy().into_owned();
+        self.begin_import_work(folder, "正在读取文件夹", None);
         let mut options = ScanOptions::with_zone(ImportZone::capture());
         options.cancel = self.work_cancel.clone();
-        let scanned = scan_directory(path, &options);
-        if self.cancel_requested() { self.busy = false; self.notice = Some("已取消导入".to_string()); return; }
-        self.busy = false;
+        let scanned = scan_directory_with_progress(path, &options, |done, total| {
+            let stage = if total.is_some() { "正在读取照片信息" } else { "正在读取文件夹" };
+            self.report_import(stage, done, total);
+        });
+        if self.cancel_requested() {
+            self.end_import_work();
+            self.notice = Some("已取消导入".to_string());
+            return;
+        }
         match scanned {
             Ok(library) if library.manifest.photos.is_empty() => {
                 self.notice = Some(DROP_EMPTY.to_string());
@@ -864,12 +909,16 @@ impl Shell {
                     zone: options.zone,
                 });
                 let mut manifest = library.manifest;
-                self.busy = true;
-                self.busy_title = Some(format!("正在核对 {}", manifest.name));
-                if let Some(publish) = &self.before_operation { publish(self); }
-                note_undecodable_stills(&mut manifest, self.work_cancel.as_deref());
-                self.busy = false;
-                if !self.cancel_requested() { self.present_candidate(manifest); } else { self.pending_import = None; }
+                note_undecodable_stills(&mut manifest, |done, total| {
+                    self.report_import("正在检查图片格式", done, Some(total));
+                    !self.cancel_requested()
+                });
+                if self.cancel_requested() {
+                    self.pending_import = None;
+                    self.notice = Some("已取消导入".to_string());
+                } else {
+                    self.present_candidate(manifest);
+                }
             }
             Err(error) => {
                 self.notice = Some(if error.code == 2 {
@@ -879,6 +928,7 @@ impl Shell {
                 });
             }
         }
+        self.end_import_work();
     }
 
     fn present_candidate(&mut self, manifest: LibraryManifest) {
@@ -1134,11 +1184,13 @@ impl Shell {
                     root: pending.root,
                     sources: pending.sources,
                 };
-                self.busy = true;
-                self.busy_title = Some(format!("正在复核 {}", manifest.name));
-                if let Some(publish) = &self.before_operation { publish(self); }
-                let verified = verify_library(&library);
-                self.busy = false;
+                let total = Some(library.sources.len());
+                self.begin_import_work(manifest.name.clone(), "正在复核图库文件", total);
+                let verified = verify_library_with_progress(&library, |done| {
+                    self.report_import("正在复核图库文件", done, total);
+                    !self.cancel_requested()
+                });
+                self.end_import_work();
                 if self.cancel_requested() {
                     self.candidate = None;
                     self.pending_import = None;
@@ -2963,15 +3015,17 @@ fn effective_source(photo: &PhotoAsset, requested: DisplaySource) -> DisplaySour
     fixed_source(photo).unwrap_or(requested)
 }
 
-fn note_undecodable_stills(manifest: &mut LibraryManifest, cancel: Option<&std::sync::atomic::AtomicBool>) {
+fn note_undecodable_stills(manifest: &mut LibraryManifest, mut progress: impl FnMut(usize, usize) -> bool) {
     let mut notes = Vec::new();
+    let total = manifest.photos.iter().flat_map(|photo| &photo.files)
+        .filter(|file| file.kind == pickpick_core::FileKind::Other).count();
+    let mut done = 0;
     for photo in &manifest.photos {
-        if cancel.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire)) { return; }
         for file in &photo.files {
+            if file.kind != pickpick_core::FileKind::Other { continue; }
+            if !progress(done, total) { return; }
+            done += 1;
             let extension = file.relative_name.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
-            if !matches!(extension.as_str(), "png" | "webp" | "avif" | "heic" | "heif") {
-                continue;
-            }
             if file.version.byte_size > 8 * 1024 * 1024 {
                 notes.push((file.relative_name.clone(), format!("导入时未解码 {extension}")));
                 continue;
@@ -2990,6 +3044,7 @@ fn note_undecodable_stills(manifest: &mut LibraryManifest, cancel: Option<&std::
             }
         }
     }
+    if total > 0 && !progress(done, total) { return; }
     for (name, reason) in notes {
         manifest.warnings.push(pickpick_core::ScanWarning { name, reason });
     }

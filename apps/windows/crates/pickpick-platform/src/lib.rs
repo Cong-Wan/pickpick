@@ -21,6 +21,7 @@ pub use failure::{ChangeScope, InputChange, PlatformError};
 pub use identity::{content_version, file_version, DirectoryIdentity, FileIdentity};
 pub use scan::{
     classify_entry, import_folder, probe_image_child, probe_trash_child, refresh_directory, scan_directory, verify_against, verify_library,
+    scan_directory_with_progress, verify_library_with_progress,
     EntryClass, ObservedSource, ScanOptions, ScannedLibrary, TrackedSource,
 };
 pub use protect::{

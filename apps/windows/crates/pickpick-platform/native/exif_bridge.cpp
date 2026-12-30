@@ -6,6 +6,8 @@
 // 后者会把预览 JPEG 里尚未出现的标签补进主元数据，拍摄时间不能走那条路。
 // 缩略图 IFD 的键在 Thumbnail 组，这里不取。
 
+#define NOMINMAX
+#include <windows.h>
 #include <exiv2/cr2image.hpp>
 #include <exiv2/exif.hpp>
 #include <exiv2/image.hpp>
@@ -136,4 +138,23 @@ extern "C" int pickpick_exif_read(
     } catch (...) {
         return 0;
     }
+}
+
+extern "C" int pickpick_exif_read_file(
+    HANDLE file, size_t size, int kind, const char* extension, ExifText* out) {
+    HANDLE mapping = CreateFileMappingW(file, nullptr, PAGE_READONLY, 0, 0, nullptr);
+    if (!mapping) return -1;
+    const auto* bytes = static_cast<const uint8_t*>(MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, size));
+    CloseHandle(mapping);
+    if (!bytes) return -1;
+
+    // 移动介质离线可能在访问映射页时出错，回到原句柄的显式读取路径。
+    int result = -1;
+    __try {
+        result = pickpick_exif_read(bytes, size, kind, extension, out);
+    } __except (GetExceptionCode() == EXCEPTION_IN_PAGE_ERROR ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) {
+        result = -1;
+    }
+    UnmapViewOfFile(bytes);
+    return result;
 }
