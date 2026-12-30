@@ -11,15 +11,6 @@ use pickpick_core::{
     SnapshotGroup, TimeSource,
 };
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct SampleAlbum {
-    pub id: &'static str,
-    pub name: &'static str,
-    pub cover: &'static str,
-    pub count: usize,
-    pub days: usize,
-}
-
 struct SceneDef {
     time: &'static str,
     name: &'static str,
@@ -34,7 +25,6 @@ struct DayDef {
 struct LibraryDef {
     id: &'static str,
     name: &'static str,
-    cover: &'static str,
     start: i32,
     days: &'static [DayDef],
 }
@@ -108,23 +98,10 @@ const COAST: &[DayDef] = &[
 ];
 
 const LIBRARIES: &[LibraryDef] = &[
-    LibraryDef { id: "alpineTrip", name: "山野之行", cover: "alpineLake", start: 4128, days: ALPINE },
-    LibraryDef { id: "tokyoStreet", name: "东京街头", cover: "alley", start: 2670, days: TOKYO },
-    LibraryDef { id: "coastWalk", name: "海岸漫游", cover: "surfer", start: 1516, days: COAST },
+    LibraryDef { id: "alpineTrip", name: "山野之行", start: 4128, days: ALPINE },
+    LibraryDef { id: "tokyoStreet", name: "东京街头", start: 2670, days: TOKYO },
+    LibraryDef { id: "coastWalk", name: "海岸漫游", start: 1516, days: COAST },
 ];
-
-pub fn albums() -> Vec<SampleAlbum> {
-    LIBRARIES
-        .iter()
-        .map(|definition| SampleAlbum {
-            id: definition.id,
-            name: definition.name,
-            cover: definition.cover,
-            count: photo_count(definition),
-            days: definition.days.len(),
-        })
-        .collect()
-}
 
 pub fn load_sample(id: &str) -> Result<LibraryManifest, String> {
     let definition = LIBRARIES
@@ -259,14 +236,6 @@ fn manifest(definition: &LibraryDef) -> LibraryManifest {
     }
 }
 
-fn photo_count(definition: &LibraryDef) -> usize {
-    definition
-        .days
-        .iter()
-        .map(|day| day.scenes.iter().map(|scene| scene.count as usize).sum::<usize>())
-        .sum()
-}
-
 fn parse_date(value: &str) -> (i32, i32, i32) {
     let mut parts = value.split('-');
     let year = parts.next().unwrap_or("0").parse().unwrap_or(0);
@@ -289,7 +258,7 @@ mod tests {
 
     #[test]
     fn three_samples_publish_preset_groups_without_fingerprints() {
-        let names: Vec<&str> = albums().iter().map(|album| album.name).collect();
+        let names: Vec<&str> = LIBRARIES.iter().map(|album| album.name).collect();
         assert_eq!(names, vec!["山野之行", "东京街头", "海岸漫游"]);
         let manifest = load_sample("alpineTrip").unwrap();
         assert_eq!(manifest.photos.len(), 19);

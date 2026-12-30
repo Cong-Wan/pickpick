@@ -15,7 +15,8 @@ use winit::dpi::{LogicalSize, PhysicalPosition};
 use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, EventLoop};
 use winit::keyboard::{Key, ModifiersState, NamedKey, PhysicalKey};
-use winit::window::{Theme, Window, WindowId};
+use winit::platform::windows::{IconExtWindows, WindowAttributesExtWindows};
+use winit::window::{Icon, Theme, Window, WindowId};
 
 use crate::canvas::{rgba_len, resize_rgba, OriginalRequestKey, TextureSlot};
 use crate::present::{ButtonCmd, ButtonStyle, DisplayList, IconKind};
@@ -530,7 +531,10 @@ impl App {
 
 impl Gpu {
     fn new(event_loop: &ActiveEventLoop) -> Result<Self, String> {
+        let icon = Icon::from_resource(1, None).map_err(|error| error.to_string())?;
         let attributes = Window::default_attributes()
+            .with_window_icon(Some(icon.clone()))
+            .with_taskbar_icon(Some(icon))
             .with_title("pickpick")
             .with_inner_size(LogicalSize::new(INITIAL_WIDTH, INITIAL_HEIGHT))
             .with_min_inner_size(LogicalSize::new(MIN_WIDTH, MIN_HEIGHT))
@@ -1044,6 +1048,18 @@ fn draw_icon(pixels: &mut [u8], width: u32, height: u32, scale: f64, kind: IconK
     let s = size * scale;
     match kind {
         IconKind::Brand => {
+            static ARTWORK: std::sync::OnceLock<Option<crate::canvas::RgbaImage>> = std::sync::OnceLock::new();
+            let image = ARTWORK.get_or_init(|| {
+                let icon = include_bytes!("../../../resources/appIcon.ico");
+                let length = u32::from_le_bytes(icon[14..18].try_into().ok()?) as usize;
+                let offset = u32::from_le_bytes(icon[18..22].try_into().ok()?) as usize;
+                let (image, _) = pickpick_ffi::decode_still_bytes(icon.get(offset..offset + length)?).ok()?;
+                Some(crate::canvas::rgb_to_rgba(image))
+            });
+            if let Some(image) = image {
+                blit_rgba(pixels, width, height, scale, x, y, size, size, image.width, image.height, &image.rgba);
+                return;
+            }
             let outline = |pixels: &mut [u8], pts: &[(f64,f64)], ink| {
                 for pair in pts.windows(2) { line(pixels,width,height,x0+s*pair[0].0,y0+s*pair[0].1,x0+s*pair[1].0,y0+s*pair[1].1,stroke,ink); }
             };

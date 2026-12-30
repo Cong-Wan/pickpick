@@ -280,6 +280,8 @@ pub fn present(shell: &Shell, width: f64, height: f64) -> DisplayList {
                 } else {
                     pen.bounded_text(120.0, 30.0, notice.clone(), 14.0, DELETE_TEXT, Some(width - 492.0));
                 }
+            } else if shell.dialog.is_none() && shell.route == AppRoute::Home {
+                pen.center_text(28.0, height - 78.0, width - 56.0, notice.clone(), 14.0, SECONDARY);
             } else {
                 pen.bounded_text(28.0, height - 28.0, notice.clone(), 14.0, DELETE_TEXT, Some(width - 56.0));
             }
@@ -467,31 +469,24 @@ impl Pen<'_> {
         let height = self.metrics.height;
         let header = if self.metrics.short() { 54.0 } else { 64.0 };
         self.fill(0.0, 0.0, width, header, SURFACE);
-        self.list.icons.push(IconCmd { kind: IconKind::Brand, x: 20.0, y: 10.0, size: 34.0, color: ACCENT });
-        self.text(56.0, 14.0, copy::APP_NAME, 22.0, TEXT);
+        self.list.icons.push(IconCmd { kind: IconKind::Brand, x: 20.0, y: (header - 36.0) / 2.0, size: 36.0, color: ACCENT });
+        self.text(60.0, (header - 28.0) / 2.0, copy::APP_NAME, 22.0, TEXT);
         if let Some(manifest) = &self.shell.manifest {
             self.button(width - 430.0, 12.0, 300.0, &copy::resume_title(&manifest.name), ControlId::ResumeLibrary, false);
         }
         self.button(width - 120.0, 12.0, 92.0, copy::SHORTCUTS, ControlId::Help, false);
         let zone_w = (width - 60.0).min(940.0);
         let zone_x = (width - zone_w) / 2.0;
-        let zone_h = if self.metrics.short() { 320.0 } else { 420.0 };
-        let zone_y = (height - zone_h - 158.0) / 2.0;
+        let zone_h = if self.metrics.short() { 320.0 } else { (height * 0.465).clamp(360.0, 450.0) };
+        let zone_y = (height - zone_h) / 2.0;
         self.card(zone_x, zone_y, zone_w, zone_h, ControlId::OpenFolder, ButtonStyle::DropZone);
-        self.list.icons.push(IconCmd { kind: IconKind::Brand, x: width / 2.0 - 58.0, y: zone_y + 26.0, size: 116.0, color: ACCENT });
-        let title_y = zone_y + zone_h - 166.0;
+        let art = if self.metrics.short() { 96.0 } else { 128.0 };
+        let art_y = zone_y + (zone_h - art - 148.0) / 2.0;
+        self.list.icons.push(IconCmd { kind: IconKind::Brand, x: (width - art) / 2.0, y: art_y, size: art, color: ACCENT });
+        let title_y = art_y + art + 14.0;
         self.center_text(zone_x, title_y, zone_w, copy::DROP_TITLE, 26.0, TEXT);
         self.center_text(zone_x, title_y + 40.0, zone_w, copy::DROP_DETAIL, 14.0, SECONDARY);
         self.button(width / 2.0 - 125.0, title_y + 78.0, 250.0, &format!("{}   Ctrl+O", copy::CHOOSE_FOLDER), ControlId::OpenFolder, true);
-        self.text(zone_x, zone_y + zone_h + 22.0, copy::SAFETY_SAMPLE, 14.0, SECONDARY);
-        let cell = (zone_w - 24.0) / 3.0;
-        for (index, album) in crate::samples::albums().iter().enumerate() {
-            let x = zone_x + index as f64 * (cell + 12.0);
-            let y = zone_y + zone_h + 48.0;
-            self.card(x, y, cell, 64.0, ControlId::Sample(album.id.to_string()), ButtonStyle::Card);
-            self.text(x + 16.0, y + 8.0, album.name, 16.0, TEXT);
-            self.text(x + 16.0, y + 36.0, format!("{} · {} 天", copy::photo_count(album.count), album.days), 14.0, SECONDARY);
-        }
         self.text(28.0, height - 36.0, copy::SAFETY_CONFIRMED, 14.0, SECONDARY);
         self.text(width - 146.0, height - 36.0, copy::version(), 14.0, SECONDARY);
     }
@@ -1238,14 +1233,12 @@ mod tests {
     }
 
     #[test]
-    fn home_uses_mac_copy_and_three_samples() {
+    fn home_has_no_sample_controls() {
         let shell = Shell::new();
         let list = present(&shell, 1360.0, 860.0);
         let joined = list.texts.iter().map(|text| text.text.as_str()).collect::<Vec<_>>().join("\n");
         assert!(joined.contains("将照片文件夹拖到这里"));
-        assert!(joined.contains("山野之行"));
-        assert!(joined.contains("东京街头"));
-        assert!(joined.contains("海岸漫游"));
+        assert!(!list.hits.iter().any(|hit| matches!(hit.id, ControlId::Sample(_))));
         assert!(joined.contains("选择文件夹"));
         assert!(joined.contains(copy::SAFETY_CONFIRMED));
         assert!(list.icons.iter().any(|icon| icon.kind == IconKind::Brand));

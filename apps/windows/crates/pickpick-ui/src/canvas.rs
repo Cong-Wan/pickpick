@@ -297,7 +297,7 @@ pub fn clamp_pan(
     (pan_x.clamp(-limit_x, limit_x), pan_y.clamp(-limit_y, limit_y))
 }
 
-fn rgb_to_rgba(image: JpegImage) -> RgbaImage {
+pub(crate) fn rgb_to_rgba(image: JpegImage) -> RgbaImage {
     let mut rgba = Vec::with_capacity(image.rgb.len() / 3 * 4);
     for chunk in image.rgb.chunks_exact(3) {
         rgba.extend_from_slice(&[chunk[0], chunk[1], chunk[2], 255]);

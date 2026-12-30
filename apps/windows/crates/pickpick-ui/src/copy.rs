@@ -16,7 +16,6 @@ pub const DROP_DETAIL: &str = "支持 JPG、PNG、CR2、RW2；同名 JPG 与 RAW
 pub const CHOOSE_FOLDER: &str = "选择文件夹";
 pub const SHORTCUTS: &str = "快捷键";
 pub const SAFETY_CONFIRMED: &str = "本地处理 · 标记不移动原片 · 确认后回收副本、保护原件";
-pub const SAFETY_SAMPLE: &str = "示例图库 · 仅供演示";
 pub const SAMPLE_MARK_ONLY: &str = "示例图库只演示待删除标记，不会移动文件";
 pub const SAMPLE_GROUPING: &str = "示例图库，使用预置分组";
 pub const NOT_ANALYZED: &str = "尚未进行相似度分析";
