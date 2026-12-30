@@ -69,6 +69,7 @@ pub enum ButtonStyle {
     Danger,
     Destructive,
     Disabled,
+    Checkbox { checked: bool, locked: bool },
     Card,
     DropZone,
 }
@@ -420,7 +421,7 @@ impl Pen<'_> {
 
     fn card(&mut self, x: f64, y: f64, width: f64, height: f64, id: ControlId, style: ButtonStyle) {
         let hit = HitCmd { x, y, width, height, id };
-        if style != ButtonStyle::Disabled { self.push_hit(hit.clone()); }
+        if !matches!(style, ButtonStyle::Disabled | ButtonStyle::Checkbox { locked: true, .. }) { self.push_hit(hit.clone()); }
         let buttons = if self.overlay { &mut self.list.overlay_buttons } else { &mut self.list.buttons };
         buttons.push(ButtonCmd { hit, style, hovered: false, pressed: false });
     }
@@ -899,9 +900,13 @@ impl Pen<'_> {
         self.bounded_text(left, 86.0, format!("{} · {}", album, copy::day_heading(&trash.day_key)), 14.0, SECONDARY, Some(inner));
         match phase {
             TrashPhase::Manifest => {
+                let (selected_count, available) = trash.selection_state(None);
+                let all = available > 0 && selected_count == available;
+                self.styled_button(left + inner - 112.0, 50.0, 112.0, if all { "取消全选" } else { "全选" },
+                    ControlId::TrashToggleAll, if available == 0 { ButtonStyle::Disabled } else { ButtonStyle::Standard });
                 self.bounded_text(left, 112.0, copy::TRASH_RULE, 14.0, SECONDARY, Some(inner));
                 let top = 144.0;
-                let row_h = 76.0;
+                let row_h = 84.0;
                 let visible = ((footer - 8.0 - top) / row_h).floor().max(1.0) as usize;
                 self.list.scroll_limit = trash.rows.len().saturating_sub(visible);
                 let offset = trash.list_offset.min(self.list.scroll_limit);
@@ -910,13 +915,17 @@ impl Pen<'_> {
                 for (index, row) in trash.rows.iter().skip(offset).take(visible).enumerate() {
                     let y = top + index as f64 * row_h;
                     let selected = trash.selected.contains(&row.photo_id);
-                    let locked = row.conflict || row.residual || row.image_blocked;
+                    let locked = !row.selectable();
                     self.fill(left, y, inner, row_h - 6.0, if selected { SELECTED } else { BACKGROUND });
-                    let check = if locked { "锁定" } else if selected { "✓" } else { "□" };
-                    self.styled_button(left + 8.0, y + 8.0, 52.0, check, ControlId::TrashToggle(row.photo_id.clone()), if locked { ButtonStyle::Disabled } else if selected { ButtonStyle::Selected } else { ButtonStyle::Standard });
-                    self.bounded_text(left + 70.0, y + 8.0, row.display_name.clone(), 16.0, TEXT, Some(inner - 300.0));
+                    self.card(left + 4.0, y + 4.0, inner - 354.0, row_h - 14.0, ControlId::TrashToggle(row.photo_id.clone()),
+                        ButtonStyle::Checkbox { checked: selected, locked });
+                    self.thumbnail(&row.photo_id, left + 50.0, y + 5.0, 68.0, 68.0, false);
+                    let name_x = left + 130.0;
+                    let text_w = Some(inner - 490.0);
+                    let text_y = if locked { y + 6.0 } else { y + 15.0 };
+                    self.bounded_text(name_x, text_y, row.display_name.clone(), 16.0, TEXT, text_w);
                     let mut state = format!("{} · {} 个文件{}", row.group_title, row.file_count, if row.file_count > 1 { " · 配对" } else { "" });
-                    self.bounded_text(left + 70.0, y + 32.0, state.clone(), 14.0, SECONDARY, Some(inner - 258.0));
+                    self.bounded_text(name_x, text_y + 24.0, state.clone(), 14.0, SECONDARY, text_w);
                     if locked {
                         let reasons = [
                             row.conflict.then_some(copy::TRASH_CONFLICT),
@@ -925,16 +934,19 @@ impl Pen<'_> {
                         ].into_iter().flatten().collect::<Vec<_>>().join(" · ");
                         state.push_str(" · ");
                         state.push_str(&reasons);
-                        self.bounded_text(left + 70.0, y + 50.0, reasons, 14.0, DELETE_TEXT, Some(inner - 258.0));
+                        self.bounded_text(name_x, y + 52.0, reasons, 14.0, DELETE_TEXT, text_w);
                     }
                     let details = format!("{}\n{}\n{}{}", row.display_name, state, row.relative_names.join("\n"), if row.other_side.is_empty() { String::new() } else { format!("\n未显示侧：{}", row.other_side) });
-                    self.button(left + inner - 222.0, y + 4.0, 64.0, "全文", ControlId::TrashShowFull(details), false);
-                    self.button(left + inner - 150.0, y + 4.0, 64.0, "复核", ControlId::TrashReview(row.photo_id.clone()), false);
-                    self.button(left + inner - 78.0, y + 4.0, 70.0, copy::TRASH_CLEAR, ControlId::TrashClear(row.photo_id.clone()), false);
+                    let actions_y = y + 21.0;
+                    self.button(left + inner - 222.0, actions_y, 64.0, "全文", ControlId::TrashShowFull(details), false);
+                    self.button(left + inner - 150.0, actions_y, 64.0, "复核", ControlId::TrashReview(row.photo_id.clone()), false);
+                    self.button(left + inner - 78.0, actions_y, 70.0, copy::TRASH_CLEAR, ControlId::TrashClear(row.photo_id.clone()), false);
                     if row.group_title != previous_group {
-                        let eligible = trash.rows.iter().filter(|item| item.group_title == row.group_title && !item.conflict && !item.residual && !item.image_blocked).collect::<Vec<_>>();
-                        let all = !eligible.is_empty() && eligible.iter().all(|item| trash.selected.contains(&item.photo_id));
-                        self.styled_button(left + inner - 184.0, y + 40.0, 176.0, if all { "取消组内勾选" } else { "勾选组内可选项" }, ControlId::TrashToggleGroup(row.group_title.clone()), if eligible.is_empty() { ButtonStyle::Disabled } else { ButtonStyle::Quiet });
+                        let (checked, eligible) = trash.selection_state(Some(&row.group_title));
+                        if eligible > 1 {
+                            self.styled_button(left + inner - 348.0, actions_y, 120.0, if checked == eligible { "取消整组" } else { "全选本组" },
+                                ControlId::TrashToggleGroup(row.group_title.clone()), ButtonStyle::Quiet);
+                        }
                     }
                     previous_group = &row.group_title;
                 }
@@ -943,8 +955,10 @@ impl Pen<'_> {
                 self.bounded_text(left + inner - 164.0, footer, format!("{} / {} 行", (offset + visible).min(trash.rows.len()), trash.rows.len()), 14.0, SECONDARY, Some(164.0));
                 self.button(left, footer + 30.0, 94.0, "关闭清单", ControlId::CancelDialog, false);
                 self.styled_button(left + 102.0, footer + 30.0, 146.0, "撤销选中标记", ControlId::TrashClearSelected, if photos > 0 { ButtonStyle::Standard } else { ButtonStyle::Disabled });
-                self.button(left + 256.0, footer + 30.0, 56.0, "上", ControlId::TrashScroll(-1), false);
-                self.button(left + 320.0, footer + 30.0, 56.0, "下", ControlId::TrashScroll(1), false);
+                if self.list.scroll_limit > 0 {
+                    self.button(left + 256.0, footer + 30.0, 56.0, "上", ControlId::TrashScroll(-1), false);
+                    self.button(left + 320.0, footer + 30.0, 56.0, "下", ControlId::TrashScroll(1), false);
+                }
                 self.styled_button(left + inner - 206.0, footer + 30.0, 206.0, "核对所选文件…", ControlId::TrashConfirmRequest, if photos > 0 { ButtonStyle::Primary } else { ButtonStyle::Disabled });
             }
             TrashPhase::Confirm => {

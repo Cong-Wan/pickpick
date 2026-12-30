@@ -74,6 +74,7 @@ pub enum ControlId {
     Template(TemplateSide),
     TrashToggle(String),
     TrashToggleGroup(String),
+    TrashToggleAll,
     TrashClear(String),
     TrashClearSelected,
     TrashConfirmRequest,
@@ -124,6 +125,12 @@ pub struct TrashRow {
     pub image_blocked: bool,
 }
 
+impl TrashRow {
+    pub(crate) fn selectable(&self) -> bool {
+        !self.conflict && !self.residual && !self.image_blocked
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TrashPhase {
     Manifest,
@@ -152,6 +159,19 @@ pub struct TrashUi {
     pub space_note: String,
     pub protect_dir: String,
     pub operation_token: String,
+}
+
+impl TrashUi {
+    pub(crate) fn selection_state(&self, group: Option<&str>) -> (usize, usize) {
+        let mut available = 0;
+        let mut selected = 0;
+        for row in &self.rows {
+            if !row.selectable() || group.is_some_and(|title| title != row.group_title) { continue; }
+            available += 1;
+            selected += usize::from(self.selected.contains(&row.photo_id));
+        }
+        (selected, available)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -963,6 +983,8 @@ impl Shell {
                     | ControlId::TrashScroll(_)
                     | ControlId::TrashToggle(_)
                     | ControlId::TrashToggleGroup(_)
+                    | ControlId::TrashToggleAll
+                    | ControlId::RetryThumbnail(_)
                     | ControlId::TrashClear(_)
                     | ControlId::TrashClearSelected
                     | ControlId::TrashConfirmRequest
@@ -1044,7 +1066,8 @@ impl Shell {
             }
             ControlId::Template(side) => self.apply_input(InputAction::ChooseTemplate(side)),
             ControlId::TrashToggle(photo_id) => self.toggle_trash(&photo_id),
-            ControlId::TrashToggleGroup(title) => self.toggle_trash_group(&title),
+            ControlId::TrashToggleGroup(title) => self.toggle_trash_selection(Some(&title)),
+            ControlId::TrashToggleAll => self.toggle_trash_selection(None),
             ControlId::TrashClear(photo_id) => {
                 self.reviews.clear_delete_mark(&photo_id);
                 self.rebuild_trash();
@@ -1819,7 +1842,7 @@ impl Shell {
                 trash
                     .selected
                     .iter()
-                    .filter(|id| rows.iter().any(|row| row.photo_id == **id && !row.conflict && !row.image_blocked && !row.residual))
+                    .filter(|id| rows.iter().any(|row| row.photo_id == **id && row.selectable()))
                     .cloned()
                     .collect()
             })
@@ -1861,7 +1884,7 @@ impl Shell {
         let Some(row) = trash.rows.iter().find(|row| row.photo_id == photo_id) else {
             return;
         };
-        if row.conflict || row.image_blocked || row.residual {
+        if !row.selectable() {
             return;
         }
         if !trash.selected.insert(photo_id.to_string()) {
@@ -1869,14 +1892,17 @@ impl Shell {
         }
     }
 
-    fn toggle_trash_group(&mut self, title: &str) {
+    fn toggle_trash_selection(&mut self, group: Option<&str>) {
         let Some(trash) = &mut self.trash else { return; };
         if trash.phase != TrashPhase::Manifest { return; }
-        let ids = trash.rows.iter().filter(|row| row.group_title == title && !row.conflict && !row.image_blocked && !row.residual).map(|row| row.photo_id.clone()).collect::<Vec<_>>();
-        if ids.iter().all(|id| trash.selected.contains(id)) {
-            for id in ids { trash.selected.remove(&id); }
-        } else {
-            trash.selected.extend(ids);
+        let (selected, available) = trash.selection_state(group);
+        for row in &trash.rows {
+            if !row.selectable() || group.is_some_and(|title| title != row.group_title) { continue; }
+            if selected == available {
+                trash.selected.remove(&row.photo_id);
+            } else {
+                trash.selected.insert(row.photo_id.clone());
+            }
         }
     }
 

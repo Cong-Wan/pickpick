@@ -890,6 +890,9 @@ fn raster_into(
 fn draw_button(pixels: &mut [u8], width: u32, height: u32, scale: f64, button: &ButtonCmd) {
     use crate::theme::{ACCENT, BACKGROUND, DIVIDER, SELECTED, SURFACE};
     let (fill, edge) = match button.style {
+        ButtonStyle::Checkbox { locked: true, .. } => (BACKGROUND, DIVIDER),
+        ButtonStyle::Checkbox { checked: true, .. } => (ACCENT, ACCENT),
+        ButtonStyle::Checkbox { .. } => (SURFACE, if button.hovered { ACCENT } else { crate::theme::SECONDARY }),
         ButtonStyle::Quiet if !button.hovered => return,
         ButtonStyle::Quiet => (BACKGROUND, BACKGROUND),
         ButtonStyle::Primary => (if button.hovered { Srgb::rgb(0x105BD4) } else { ACCENT }, ACCENT),
@@ -902,8 +905,12 @@ fn draw_button(pixels: &mut [u8], width: u32, height: u32, scale: f64, button: &
     };
     let fill = if button.pressed { if button.style == ButtonStyle::Primary { Srgb::rgb(0x0D4DAF) } else if button.style == ButtonStyle::Destructive { Srgb::rgb(0x862020) } else { Srgb::rgb(0xD6E0F0) } } else { fill };
     let hit = &button.hit;
-    let (x, y, w, h) = (hit.x * scale, hit.y * scale, hit.width * scale, hit.height * scale);
-    let radius = if matches!(button.style, ButtonStyle::Card | ButtonStyle::DropZone) { 14.0 } else { 8.0 } * scale;
+    let (x, y, w, h, radius) = if matches!(button.style, ButtonStyle::Checkbox { .. }) {
+        ((hit.x + 11.0) * scale, (hit.y + hit.height / 2.0 - 10.0) * scale, 20.0 * scale, 20.0 * scale, 4.0 * scale)
+    } else {
+        let radius = if matches!(button.style, ButtonStyle::Card | ButtonStyle::DropZone) { 14.0 } else { 8.0 };
+        (hit.x * scale, hit.y * scale, hit.width * scale, hit.height * scale, radius * scale)
+    };
     for py in (y.floor() as i32).max(0)..((y+h).ceil() as i32).min(height as i32) {
         for px in (x.floor() as i32).max(0)..((x+w).ceil() as i32).min(width as i32) {
             let dx = (px as f64 + 0.5 - x - w / 2.0).abs() - w / 2.0 + radius;
@@ -914,6 +921,10 @@ fn draw_button(pixels: &mut [u8], width: u32, height: u32, scale: f64, button: &
             let color = if distance > -scale && dash { edge } else { fill };
             blend(pixels, width, px as u32, py as u32, color.with_alpha((coverage * 255.0).round() as u8));
         }
+    }
+    if let ButtonStyle::Checkbox { checked: true, locked: false } = button.style {
+        line(pixels, width, height, x + 4.5 * scale, y + 10.0 * scale, x + 8.5 * scale, y + 14.0 * scale, 2.2 * scale, SURFACE);
+        line(pixels, width, height, x + 8.5 * scale, y + 14.0 * scale, x + 15.5 * scale, y + 6.0 * scale, 2.2 * scale, SURFACE);
     }
 }
 
