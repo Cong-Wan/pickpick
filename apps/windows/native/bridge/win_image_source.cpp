@@ -35,6 +35,7 @@ namespace pickpick::win {
 namespace {
 
 constexpr std::uint64_t decodeLimit = 1280ull << 20;
+constexpr std::uint64_t decodeSlots = 2;
 std::mutex decodeMutex;
 std::condition_variable decodeReady;
 std::uint64_t availableBytes = decodeLimit;
@@ -471,7 +472,7 @@ similarity::pixelBuffer deliverRgb(std::vector<std::uint8_t> rgb, int fullWidth,
 similarity::pixelBuffer fetchJpeg(const sourceReader& input, previewSegment segment, int maxLongEdge,
                                   int& sourceWidth, int& sourceHeight) {
     // 大图先释放普通额度再独占解码，避免多个线程各持有部分额度并相互等待。
-    for (const auto reserved : {decodeLimit / 4, decodeLimit}) {
+    for (const auto reserved : {decodeLimit / decodeSlots, decodeLimit}) {
         if (segment.length > reserved) continue;
         const decodePermit permit(reserved);
         const auto bytes = input.read(segment.offset, segment.length);
