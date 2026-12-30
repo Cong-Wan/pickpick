@@ -274,8 +274,9 @@ fn drive(shared: Arc<Shared>, events: Receiver<Event>) {
         }
         if dirty && serial >= shared.latest_drop.load(Ordering::Acquire) {
             let mut keys = Vec::new();
-            if shell.dialog.is_none() && !shell.busy && matches!(shell.route, AppRoute::Groups | AppRoute::Preview) {
+            if !shell.busy && (matches!(shell.dialog, Some(AppDialog::Template { .. })) || (shell.dialog.is_none() && matches!(shell.route, AppRoute::Groups | AppRoute::Preview))) {
                 for thumb in present(&shell, size.0, size.1).thumbnails {
+                    if shell.dialog.is_some() && !thumb.overlay { continue; }
                     if !keys.contains(&thumb.key) { keys.push(thumb.key); }
                     if keys.len() >= crate::session::thumbnail::MAX_VISIBLE_THUMBNAILS { break; }
                 }

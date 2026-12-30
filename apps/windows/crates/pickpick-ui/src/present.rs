@@ -112,6 +112,7 @@ pub struct ThumbnailCmd {
     pub height: f64,
     pub selected: bool,
     pub sparse: bool,
+    pub overlay: bool,
     pub value: Option<Thumbnail>,
 }
 
@@ -277,7 +278,11 @@ pub fn present(shell: &Shell, width: f64, height: f64) -> DisplayList {
         if let Some(notice) = &shell.notice {
             if shell.dialog.is_none() && matches!(shell.route, AppRoute::Preview | AppRoute::Groups | AppRoute::Review) {
                 // Header notices share the library title slot, never the bottom action row.
-                pen.bounded_text(120.0, 30.0, notice.clone(), 14.0, DELETE_TEXT, Some(width - 492.0));
+                if shell.route == AppRoute::Review {
+                    // The review header owns the notice beneath its title.
+                } else {
+                    pen.bounded_text(120.0, 30.0, notice.clone(), 14.0, DELETE_TEXT, Some(width - 492.0));
+                }
             } else {
                 pen.bounded_text(28.0, height - 28.0, notice.clone(), 14.0, DELETE_TEXT, Some(width - 56.0));
             }
@@ -438,7 +443,7 @@ impl Pen<'_> {
 
     fn progress_bar(&mut self, x: f64, y: f64, width: f64, fraction: f64) {
         self.fill(x, y, width, 5.0, DIVIDER);
-        self.fill(x, y, width * fraction.clamp(0.0, 1.0), 5.0, ACCENT);
+        if fraction > 0.0 { self.fill(x, y, width * fraction.clamp(0.0, 1.0), 5.0, ACCENT); }
     }
 
     fn icon(&mut self, kind: IconKind, x: f64, y: f64, color: Srgb) {
@@ -462,7 +467,7 @@ impl Pen<'_> {
         if selected && !matches!(value, Some(Ok(_))) {
             self.fill(x + 2.0, y + 2.0, width - 4.0, height - 4.0, CANVAS);
         }
-        self.list.thumbnails.push(ThumbnailCmd { key: key.clone(), x: x + 2.0, y: y + 2.0, width: width - 4.0, height: height - 4.0, selected, sparse, value: value.clone() });
+        self.list.thumbnails.push(ThumbnailCmd { key: key.clone(), x: x + 2.0, y: y + 2.0, width: width - 4.0, height: height - 4.0, selected, sparse, overlay: self.overlay, value: value.clone() });
         match value {
             None => self.bounded_text(x + 4.0, y + 4.0, "载入…", 12.0, TEXT, Some(width - 8.0)),
             Some(Err(reason)) => {
@@ -740,62 +745,86 @@ impl Pen<'_> {
         }
     }
 
+    fn decision_button(&mut self, x: f64, y: f64, width: f64, label: &str, decision: pickpick_rules::ReviewKeyDecision, style: ButtonStyle) {
+        self.styled_button(x, y, width, label, ControlId::Decide(decision), if self.shell.decision_enabled(decision) { style } else { ButtonStyle::Disabled });
+    }
+
     fn single(&mut self) {
+        use pickpick_rules::ReviewKeyDecision::*;
         self.review_chrome(false);
         let canvas = self.canvas_rect(1);
         self.draw_canvas(canvas, 0, false);
+        self.zoom_tools((self.metrics.width - 456.0) / 2.0, self.metrics.header_height() + 8.0);
         let y = self.metrics.height - 52.0;
-        self.button(24.0, y, 140.0, copy::MARK_DELETE, ControlId::Decide(pickpick_rules::ReviewKeyDecision::Delete), false);
-
-        self.button(176.0, y, 140.0, copy::LIKE_AND_KEEP, ControlId::Decide(pickpick_rules::ReviewKeyDecision::LikeAndKeep), false);
-
-        self.button(328.0, y, 100.0, copy::KEEP, ControlId::Decide(pickpick_rules::ReviewKeyDecision::Keep), true);
-        self.text(24.0, y - 28.0, copy::MARK_DOES_NOT_MOVE, 14.0, SECONDARY);
-        self.zoom_tools(460.0, y);
+        let x = (self.metrics.width - 680.0) / 2.0;
+        self.decision_button(x, y, 218.0, "标记待删除 · ← A", Delete, ButtonStyle::Danger);
+        self.decision_button(x + 230.0, y, 218.0, "♡ 喜欢并保留 · 空格", LikeAndKeep, ButtonStyle::Standard);
+        self.decision_button(x + 460.0, y, 218.0, "✓ 保留 · D →", Keep, ButtonStyle::Primary);
+        self.center_text(24.0, y - 26.0, self.metrics.width - 48.0, copy::MARK_DOES_NOT_MOVE, 14.0, SECONDARY);
     }
 
     fn compare(&mut self) {
+        use pickpick_rules::ReviewKeyDecision::*;
         self.review_chrome(true);
         let canvas = self.canvas_rect(2);
         let gap = 8.0;
         let half = (canvas.2 - gap) / 2.0;
         self.draw_canvas((canvas.0, canvas.1, half, canvas.3), 0, true);
         self.draw_canvas((canvas.0 + half + gap, canvas.1, half, canvas.3), 1, true);
+        self.zoom_tools((self.metrics.width - 456.0) / 2.0, self.metrics.header_height() + 8.0);
         let y = self.metrics.height - 52.0;
-        self.button(24.0, y, 110.0, copy::KEEP_LEFT, ControlId::Decide(pickpick_rules::ReviewKeyDecision::KeepLeft), false);
-        self.button(144.0, y, 120.0, copy::KEEP_BOTH, ControlId::Decide(pickpick_rules::ReviewKeyDecision::KeepBoth), true);
-        self.button(274.0, y, 180.0, copy::DELETE_BOTH, ControlId::Decide(pickpick_rules::ReviewKeyDecision::DeleteBoth), false);
-        self.button(464.0, y, 110.0, copy::KEEP_RIGHT, ControlId::Decide(pickpick_rules::ReviewKeyDecision::KeepRight), false);
-        let tool_y = self.tool_row(590.0, y).1;
-        self.text(24.0, tool_y - 24.0, copy::MARK_DOES_NOT_MOVE, 14.0, SECONDARY);
-        self.zoom_tools(590.0, y);
+        let x = (self.metrics.width - 876.0) / 2.0;
+        self.decision_button(x, y, 190.0, "← 保留左侧", KeepLeft, ButtonStyle::Standard);
+        self.decision_button(x + 202.0, y, 206.0, "两张都保留 · 空格", KeepBoth, ButtonStyle::Primary);
+        self.decision_button(x + 420.0, y, 254.0, "两张都标记待删除 · Delete", DeleteBoth, ButtonStyle::Danger);
+        self.decision_button(x + 686.0, y, 190.0, "保留右侧 →", KeepRight, ButtonStyle::Standard);
+        let pending = self.shell.current_group().map_or(0, |group| self.shell.reviews.pending(&group).len());
+        self.center_text(24.0, y - 26.0, self.metrics.width - 48.0, if pending > 2 { "保留的照片将继续与下一张比较 · 标记不移动原片" } else { "当前为本组最后两张 · 标记不移动原片" }, 14.0, SECONDARY);
+        self.decision_button(canvas.0 + half - 144.0, self.metrics.header_height() + 52.0, 140.0, "标记左侧待删除", KeepRight, ButtonStyle::Danger);
+        self.decision_button(canvas.0 + canvas.2 - 144.0, self.metrics.header_height() + 52.0, 140.0, "标记右侧待删除", KeepLeft, ButtonStyle::Danger);
     }
 
     fn buffer(&mut self) {
         self.fill(0.0, 0.0, self.metrics.width, self.metrics.height, BACKGROUND);
-        self.list.hits.push(HitCmd {
-            x: 0.0,
-            y: 0.0,
-            width: self.metrics.width,
-            height: self.metrics.height,
-            id: ControlId::Back,
-        });
-        self.text(80.0, 180.0, copy::BUFFER_DONE, 28.0, TEXT);
-        if self.shell.show_auto_kept {
-            let name = self.shell.auto_kept_name.as_deref().unwrap_or("");
-            self.bounded_text(80.0, 224.0, format!("{} {name}", copy::AUTO_KEPT_PREFIX), 16.0, KEEP, Some(self.metrics.width - 160.0));
+        self.push_hit(HitCmd { x: 0.0, y: 0.0, width: self.metrics.width, height: self.metrics.height, id: ControlId::Back });
+        self.review_chrome(false);
+        let width = 600.0;
+        let x = (self.metrics.width - width) / 2.0;
+        let y = (self.metrics.height - 320.0) / 2.0;
+        self.center_text(x, y, width, "✓", 44.0, KEEP);
+        self.center_text(x, y + 70.0, width, copy::BUFFER_DONE, 28.0, TEXT);
+        if let Some(group) = self.shell.current_group() {
+            let counts = self.shell.reviews.counts(&group.member_ids);
+            self.center_text(x, y + 122.0, width, format!("保留 {}     喜欢 {}     待删除 {}", counts.kept, counts.liked, counts.deleted), 18.0, TEXT);
         }
-        self.text(80.0, 268.0, format!("按 Ctrl Z {}", copy::BUFFER_HINT), 14.0, SECONDARY);
-        self.button(80.0, 320.0, 120.0, copy::RETURN_GROUPS, ControlId::Back, false);
+        if self.shell.show_auto_kept {
+            self.center_text(x, y + 164.0, width, format!("{} · {}", copy::AUTO_KEPT_PREFIX, self.shell.auto_kept_name.as_deref().unwrap_or("")), 16.0, KEEP);
+        }
+        self.center_text(x, y + 206.0, width, "点击空白处或 Esc 返回分组", 14.0, SECONDARY);
+        self.styled_button(x + 120.0, y + 248.0, 170.0, "撤回 · Ctrl+Z", ControlId::Undo, if self.shell.can_undo_public() { ButtonStyle::Standard } else { ButtonStyle::Disabled });
+        self.button(x + 310.0, y + 248.0, 170.0, copy::RETURN_GROUPS, ControlId::Back, true);
     }
 
     fn template(&mut self) {
-        self.fill(220.0, 160.0, self.metrics.width - 440.0, 240.0, SURFACE);
-        self.text(248.0, 188.0, copy::TEMPLATE_TITLE, 20.0, TEXT);
-        self.text(248.0, 224.0, copy::TEMPLATE_DETAIL, 14.0, SECONDARY);
-        self.button(248.0, 280.0, 160.0, "左侧", ControlId::Template(pickpick_rules::TemplateSide::Left), false);
-        self.button(428.0, 280.0, 160.0, "右侧", ControlId::Template(pickpick_rules::TemplateSide::Right), true);
-        self.button(608.0, 280.0, 96.0, copy::CLOSE, ControlId::CancelDialog, false);
+        let Some(pickpick_core::AppDialog::Template { left, right }) = &self.shell.dialog else { return; };
+        let width = 704.0_f64.min(self.metrics.width - 80.0);
+        let height = 378.0;
+        let x = (self.metrics.width - width) / 2.0;
+        let y = (self.metrics.height - height) / 2.0;
+        self.fill(x, y, width, height, SURFACE);
+        self.text(x + 24.0, y + 20.0, copy::TEMPLATE_TITLE, 22.0, TEXT);
+        self.button(x + width - 96.0, y + 16.0, 72.0, copy::CLOSE, ControlId::CancelDialog, false);
+        self.text(x + 24.0, y + 60.0, copy::TEMPLATE_DETAIL, 14.0, SECONDARY);
+        let cell = (width - 60.0) / 2.0;
+        for (index, (id, label, side)) in [(left, "左侧 · ←", pickpick_rules::TemplateSide::Left), (right, "右侧 · →", pickpick_rules::TemplateSide::Right)].into_iter().enumerate() {
+            let cell_x = x + 24.0 + index as f64 * (cell + 12.0);
+            let style = if self.shell.template_ready() { ButtonStyle::Card } else { ButtonStyle::Disabled };
+            self.card(cell_x, y + 94.0, cell, 246.0, ControlId::Template(side), style);
+            self.thumbnail(id, cell_x + 6.0, y + 100.0, cell - 12.0, 186.0, false);
+            self.center_text(cell_x + 8.0, y + 292.0, cell - 16.0, self.shell.display_name(id), 14.0, SECONDARY);
+            self.center_text(cell_x, y + 314.0, cell, label, 16.0, TEXT);
+        }
+        if !self.shell.template_ready() { self.center_text(x, y + 348.0, width, "等待两侧真实缩略图载入后选择", 14.0, SECONDARY); }
     }
 
     fn shortcuts(&mut self) {
@@ -1032,25 +1061,24 @@ impl Pen<'_> {
         self.button(width - 110.0, 12.0, 90.0, copy::SHORTCUTS, ControlId::Help, false);
     }
 
-    fn review_chrome(&mut self, comparing: bool) {
-        self.chrome(false);
-        self.button(12.0, self.metrics.header_height() + 8.0, 110.0, copy::RETURN_GROUPS, ControlId::Back, false);
+    fn review_chrome(&mut self, _comparing: bool) {
+        let width = self.metrics.width;
+        let header = self.metrics.header_height();
+        self.fill(0.0, 0.0, width, header, SURFACE);
+        self.button(12.0, 9.0, 144.0, "← 返回分组", ControlId::Back, false);
         if let Some(group) = self.shell.current_group() {
-            let title = if comparing {
-                "相似组".to_string()
-            } else if group.kind == GroupKind::Normal {
-                copy::NORMAL_PHOTOS.to_string()
-            } else {
-                "相似组".to_string()
+            let title = if group.kind == GroupKind::Normal { copy::NORMAL_PHOTOS.to_string() } else {
+                let number = self.shell.snapshot.as_ref().and_then(|snapshot| snapshot.days.iter().find(|day| Some(&day.day_key) == self.shell.selected_day.as_ref())).and_then(|day| day.similar_groups.iter().position(|item| item.group_id == group.id)).map_or(1, |index| index + 1);
+                format!("相似组 {number:02}")
             };
             let counts = self.shell.reviews.counts(&group.member_ids);
-            self.text(140.0, self.metrics.header_height() + 16.0, format!("{title}    保留 {}  喜欢 {}  待删除 {}", counts.kept, counts.liked, counts.deleted), 14.0, TEXT);
-            if self.shell.can_undo_public() {
-                self.button(self.metrics.width - 140.0, self.metrics.header_height() + 8.0, 88.0, "撤回", ControlId::Undo, false);
-            }
+            let status = if group.kind == GroupKind::Similar { format!("剩余 {} 张", counts.pending()) } else { format!("{} / {}", (counts.processed() + 1).min(counts.total), counts.total) };
+            self.center_text(170.0, if self.shell.notice.is_some() { 5.0 } else { 16.0 }, width - 440.0, format!("{title}   ·   {status}"), 16.0, TEXT);
+            if let Some(notice) = &self.shell.notice { self.center_text(170.0, 27.0, width - 440.0, notice.clone(), 14.0, DELETE_TEXT); }
+            self.progress_bar(0.0, header - 5.0, width, counts.processed() as f64 / counts.total.max(1) as f64);
         }
-        let day = self.shell.selected_day.as_deref().unwrap_or("");
-        self.text(140.0, self.metrics.header_height() + 36.0, copy::day_heading(day), 14.0, SECONDARY);
+        self.styled_button(width - 254.0, 9.0, 140.0, "撤回 · Ctrl+Z", ControlId::Undo, if self.shell.can_undo_public() { ButtonStyle::Quiet } else { ButtonStyle::Disabled });
+        self.button(width - 108.0, 9.0, 92.0, copy::SHORTCUTS, ControlId::Help, false);
     }
 
     fn tool_row(&self, x: f64, y: f64) -> (f64, f64) {
@@ -1080,10 +1108,9 @@ impl Pen<'_> {
     }
 
     fn canvas_rect(&self, panes: usize) -> (f64, f64, f64, f64) {
-        let top = self.metrics.header_height() + if panes == 1 && self.shell.route == AppRoute::Preview { 54.0 } else { 56.0 };
+        let top = self.metrics.header_height() + if panes == 2 { 94.0 } else { 54.0 };
         // Reserve a caption row outside the photo scissor, before the filmstrip or tools.
-        let bottom = if self.shell.route == AppRoute::Preview { 178.0 } else { 112.0 }
-            + if panes == 2 && self.tool_row(590.0, 0.0).1 < 0.0 { 44.0 } else { 0.0 };
+        let bottom = if self.shell.route == AppRoute::Preview { 178.0 } else { 112.0 };
         (24.0, top, self.metrics.width - 48.0, (self.metrics.height - top - bottom).max(80.0))
     }
 
@@ -1128,7 +1155,13 @@ impl Pen<'_> {
             });
         }
         if texture.key.is_some() {
-            let page_label_space = if self.shell.route == AppRoute::Preview { 150.0 } else { 0.0 };
+            if self.shell.route == AppRoute::Review {
+                if let Some(photo) = texture.key.as_ref().and_then(|key| self.shell.photo(&key.photo_id)) {
+                    let time = if photo.captured.year > 0 { format!("{:02}:{:02}:{:02}", photo.captured.hour, photo.captured.minute, photo.captured.second) } else { "拍摄时间未知".to_string() };
+                    self.bounded_text(rect.0 + rect.2 - 118.0, rect.1 + rect.3 + 2.0, time, 14.0, SECONDARY, Some(110.0));
+                }
+            }
+            let page_label_space = if self.shell.route == AppRoute::Preview { 150.0 } else { 118.0 };
             self.bounded_text(rect.0 + 16.0, rect.1 + rect.3 + 2.0, self.source_label(slot), 14.0, TEXT, Some(rect.2 - 32.0 - page_label_space));
         }
         if let Some(message) = &texture.failure {

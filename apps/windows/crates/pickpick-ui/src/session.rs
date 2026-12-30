@@ -772,7 +772,7 @@ impl Shell {
     }
 
     pub fn rotation_degrees(&self, photo_id: &str) -> i32 {
-        if self.is_comparing() {
+        if self.route == AppRoute::Review && self.is_comparing() {
             if let Some(group) = self.selected_group.as_deref() {
                 return self
                     .group_rotations
@@ -899,7 +899,7 @@ impl Shell {
         match &self.dialog {
             None => true,
             Some(AppDialog::Shortcuts) => matches!(id, ControlId::CancelDialog | ControlId::TrashScroll(_)),
-            Some(AppDialog::Template { .. }) => matches!(id, ControlId::CancelDialog | ControlId::Template(_)),
+            Some(AppDialog::Template { .. }) => matches!(id, ControlId::CancelDialog | ControlId::Template(_) | ControlId::RetryThumbnail(_)),
             Some(AppDialog::Mode(_)) => matches!(id, ControlId::CancelDialog | ControlId::ChoosePreview | ControlId::ChoosePick | ControlId::TrashScroll(_)),
             Some(AppDialog::TrashManifest { .. }) => matches!(
                 id,
@@ -1409,13 +1409,23 @@ impl Shell {
         self.apply_decision(decision, None);
     }
 
+    pub fn template_ready(&self) -> bool {
+        let Some(AppDialog::Template { left, right }) = &self.dialog else { return false; };
+        [left, right].into_iter().all(|id| self.thumbnail_key(id).and_then(|key| self.thumbnail(&key)).is_some_and(|value| value.is_ok()))
+    }
+
+    pub fn decision_enabled(&self, decision: ReviewKeyDecision) -> bool {
+        self.route == AppRoute::Review && self.current_group().is_some() && self.delete_block_reason(to_decision(decision)).is_none()
+    }
+
     fn choose_template(&mut self, side: TemplateSide) {
-        if self.current_group().is_none() {
+        if self.current_group().is_none() || !self.template_ready() {
             return;
         }
         let (Some(left), Some(right)) = (self.keep_both_left.clone(), self.keep_both_right.clone()) else {
             return;
         };
+        if !matches!(&self.dialog, Some(AppDialog::Template { left: a, right: b }) if a == &left && b == &right) { return; }
         let template = match side {
             TemplateSide::Left => left,
             TemplateSide::Right => right,
@@ -1516,7 +1526,7 @@ impl Shell {
         if !matches!(self.route, AppRoute::Preview | AppRoute::Review) {
             return;
         }
-        let next = if self.is_comparing() {
+        let next = if self.route == AppRoute::Review && self.is_comparing() {
             let Some(group) = self.selected_group.clone() else {
                 return;
             };
@@ -2651,7 +2661,7 @@ impl Shell {
     }
 
     fn apply_saved_rotation(&mut self) {
-        let key = if self.is_comparing() {
+        let key = if self.route == AppRoute::Review && self.is_comparing() {
             self.selected_group.clone()
         } else {
             self.canvas_photo_id()

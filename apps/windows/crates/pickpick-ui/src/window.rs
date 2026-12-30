@@ -797,7 +797,7 @@ fn raster_into(
     for hole in &list.holes {
         clear_canvas_hole(pixels, width, height, scale, hole);
     }
-    for thumb in &list.thumbnails {
+    for thumb in list.thumbnails.iter().filter(|thumb| !thumb.overlay) {
         if let Some(Ok(image)) = &thumb.value {
             let aspect = f64::from(image.width) / f64::from(image.height);
             let sparse = thumb.sparse && pickpick_rules::normal_card_uses_sparse_fill(thumb.width, thumb.height, aspect);
@@ -832,6 +832,20 @@ fn raster_into(
         fill_rect(pixels, width, height, scale, rect.x, rect.y, rect.width, rect.height, rect.color);
     }
     for button in &list.overlay_buttons { draw_button(pixels, width, height, scale, button); }
+    for thumb in list.thumbnails.iter().filter(|thumb| thumb.overlay) {
+        if let Some(Ok(image)) = &thumb.value {
+            let aspect = f64::from(image.width) / f64::from(image.height);
+            let sparse = thumb.sparse && pickpick_rules::normal_card_uses_sparse_fill(thumb.width, thumb.height, aspect);
+            blit_rgba_region(pixels, width, height, scale, thumb.x, thumb.y, thumb.width, thumb.height,
+                image.width, image.height, &image.rgba, true);
+            if sparse {
+                fill_rect(pixels, width, height, scale, thumb.x, thumb.y, thumb.width, thumb.height, Srgb::rgb(0x000000).with_alpha(115));
+                let factor = (thumb.width / f64::from(image.width)).min(thumb.height / f64::from(image.height));
+                let (w, h) = (f64::from(image.width) * factor, f64::from(image.height) * factor);
+                blit_rgba(pixels, width, height, scale, thumb.x + (thumb.width - w)/2.0, thumb.y + (thumb.height - h)/2.0, w, h, image.width, image.height, &image.rgba);
+            }
+        }
+    }
     for text in &list.overlay_texts {
         draw_text(pixels, width, height, scale, font_system, swash, text);
     }
