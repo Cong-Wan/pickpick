@@ -316,6 +316,7 @@ pub struct Shell {
     pub recovery_offset: usize,
     pub full_text: Option<String>,
     pub full_offset: usize,
+    sheet_generation: u64,
     pub help_offset: usize,
     pub mode_offset: usize,
     pub busy_title: Option<String>,
@@ -395,6 +396,7 @@ impl Shell {
             recovery_offset: 0,
             full_text: None,
             full_offset: 0,
+            sheet_generation: 0,
             help_offset: 0,
             mode_offset: 0,
             busy_title: None,
@@ -531,7 +533,7 @@ impl Shell {
         } else if !pressed {
             self.held_key = None;
         }
-        if self.route == AppRoute::Groups && self.dialog.is_none() && !modifiers.ctrl && !modifiers.alt {
+        if self.route == AppRoute::Groups && self.dialog.is_none() && !self.sheet_open() && !modifiers.ctrl && !modifiers.alt {
             if key == LogicalKey::Enter {
                 if pressed && !repeat {
                     self.group_enter = Some(self.press_context());
@@ -575,14 +577,14 @@ impl Shell {
     }
 
     pub fn scroll_film(&mut self, delta: i32) {
-        if self.route == AppRoute::Preview && self.dialog.is_none() {
+        if self.route == AppRoute::Preview && self.dialog.is_none() && !self.sheet_open() {
             self.cancel_pointer();
             self.move_photo(delta);
         }
     }
 
     pub fn scroll_groups(&mut self, dates: bool, delta: i32) {
-        if self.route != AppRoute::Groups || self.dialog.is_some() { return; }
+        if self.route != AppRoute::Groups || self.dialog.is_some() || self.sheet_open() { return; }
         let view = GroupViewport::new(self.group_metrics);
         let Some(snapshot) = &self.snapshot else { return; };
         if dates {
@@ -677,7 +679,7 @@ impl Shell {
     }
 
     pub fn on_canvas_double_click(&mut self, photo_id: &str) {
-        if self.dialog.is_some() {
+        if self.dialog.is_some() || self.sheet_open() {
             return;
         }
         match self.route {
@@ -708,7 +710,7 @@ impl Shell {
     }
 
     pub fn accept_drop(&mut self, paths: &[PathBuf]) {
-        if self.dialog.is_some() || self.busy {
+        if self.dialog.is_some() || self.sheet_open() || self.busy {
             return;
         }
         if paths.len() != 1 {
@@ -723,7 +725,7 @@ impl Shell {
     }
 
     pub fn complete_folder_pick(&mut self) {
-        if self.dialog.is_some() || self.busy {
+        if self.dialog.is_some() || self.sheet_open() || self.busy {
             return;
         }
         match system_folder_dialog() {
@@ -1012,6 +1014,7 @@ impl Shell {
             ControlId::TrashExecute(operation_id) => self.trash_execute(operation_id),
             ControlId::TrashBackToManifest => self.apply_input(InputAction::TrashBackToManifest),
             ControlId::TrashShowFull(text) => {
+                self.sheet_generation = self.sheet_generation.wrapping_add(1);
                 self.review = None;
                 self.full_text = Some(text);
                 self.full_offset = 0;
@@ -1033,6 +1036,10 @@ impl Shell {
     }
 
     fn apply_input(&mut self, action: InputAction) {
+        if self.sheet_open() {
+            if action == InputAction::DismissDialog { self.close_top_sheet(); }
+            return;
+        }
         if self.library_stale.is_some() && self.dialog.is_none() && !matches!(action, InputAction::OpenFolder | InputAction::Help) { return; }
         match action {
             InputAction::OpenFolder => self.effect = ShellEffect::PickFolder,
@@ -2107,6 +2114,7 @@ impl Shell {
     }
 
     fn review_original(&mut self, photo_id: &str) {
+        self.sheet_generation = self.sheet_generation.wrapping_add(1);
         let Some(photo) = self.photo(photo_id).cloned() else {
             self.fail_review(photo_id, "找不到要复核的照片".to_string(), vec![format!("复核 {photo_id}"), "找不到要复核的照片".to_string()]);
             return;
@@ -2588,6 +2596,10 @@ impl Shell {
     }
 
     fn rules_dialog(&self) -> Option<DialogKind> {
+        // A detail sheet has its own press context even when the page has no parent dialog.
+        if self.sheet_open() {
+            return Some(DialogKind::Mode { cancel_on_escape: false, identity: format!("detail-{}", self.sheet_generation) });
+        }
         let dialog = self.dialog.as_ref()?;
         Some(match dialog {
             AppDialog::Mode(ModeContext::Candidate { import_id }) => DialogKind::Mode {
@@ -2998,10 +3010,11 @@ fn snapshot_all_failed(snapshot: &GroupingSnapshot) -> bool {
 }
 
 fn all_failed_message(snapshot: &GroupingSnapshot, manifest: &LibraryManifest) -> String {
+    let names = manifest.photos.iter().map(|photo| (photo.id.as_str(), photo.files.first().map_or(photo.display_name.as_str(), |file| file.relative_name.as_str()))).collect::<std::collections::HashMap<_, _>>();
     let mut reasons = Vec::new();
     for day in &snapshot.days {
         for failure in &day.failures {
-            let name = manifest.photos.iter().find(|photo| photo.id == failure.photo_id).map(|photo| photo.files.first().map_or(photo.display_name.as_str(), |file| file.relative_name.as_str())).unwrap_or("未知照片");
+            let name = names.get(failure.photo_id.as_str()).copied().unwrap_or("未知照片");
             reasons.push(format!("{} · {}", name, failure.reason));
         }
     }

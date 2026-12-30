@@ -663,7 +663,11 @@ impl Pen<'_> {
         let note = grouping_note(snapshot.source == GroupingSource::Sample, snapshot.source == GroupingSource::DateOnly, &day.day_key);
         self.bounded_text(content_x, header + 92.0, format!("当日分析 · {note}"), 14.0, TEXT, Some(content_w - 170.0));
         if !day.failures.is_empty() {
-            let details = day.failures.iter().map(|failure| format!("{} · {}", self.shell.display_name(&failure.photo_id), failure.reason)).collect::<Vec<_>>().join("\n");
+            let names = self.shell.manifest.iter().flat_map(|manifest| manifest.photos.iter()).map(|photo| (photo.id.as_str(), photo.files.first().map_or(photo.display_name.as_str(), |file| file.relative_name.as_str()))).collect::<std::collections::HashMap<_, _>>();
+            let details = day.failures.iter().enumerate().map(|(index, failure)| {
+                let name = names.get(failure.photo_id.as_str()).copied().unwrap_or("未匹配照片");
+                format!("{}. {name} · {}", index + 1, failure.reason)
+            }).collect::<Vec<_>>().join("\n");
             self.styled_button(content_x + content_w - 156.0, header + 82.0, 156.0, &format!("{} 张失败 · 详情", day.failures.len()), ControlId::TrashShowFull(details), ButtonStyle::Danger);
         }
         let residual = day.ordered_ids.iter().filter(|id| self.shell.is_residual(id)).count();
@@ -934,10 +938,11 @@ impl Pen<'_> {
                 self.text(left + 12.0, 178.0, "系统还原只回副本工作目录。回收站清空不影响暂存原件，无自动到期或补删。", 14.0, SECONDARY);
                 if let Some(bytes) = self.shell.confirmation_bytes() { self.text(left + 12.0, 200.0, format!("本次额外复制约 {bytes} 字节"), 14.0, SECONDARY); }
                 let mut lines = vec![format!("保护目录：{}", trash.protect_dir), "冻结文件清单（执行顺序）".to_string()];
+                let by_path = trash.rows.iter().filter(|row| trash.selected.contains(&row.photo_id)).flat_map(|row| row.relative_names.iter().map(move |name| (name.as_str(), row))).collect::<std::collections::HashMap<_, _>>();
                 let mut preceding = None;
                 let mut photo_index = 0;
                 for (index, name) in trash.frozen_names.iter().enumerate() {
-                    let row = trash.rows.iter().find(|row| trash.selected.contains(&row.photo_id) && row.relative_names.contains(name));
+                    let row = by_path.get(name.as_str()).copied();
                     let id = row.map(|row| row.photo_id.as_str());
                     if id != preceding || index == 0 {
                         photo_index += 1;
@@ -1255,6 +1260,6 @@ mod tests {
         assert!(joined.contains("海岸漫游"));
         assert!(joined.contains("选择文件夹"));
         assert!(joined.contains(copy::SAFETY_CONFIRMED));
-        assert!(list.icons.iter().any(|icon| icon.kind == IconKind::Folder));
+        assert!(list.icons.iter().any(|icon| icon.kind == IconKind::Brand));
     }
 }
