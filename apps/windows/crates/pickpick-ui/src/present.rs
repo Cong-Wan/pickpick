@@ -15,7 +15,7 @@ use crate::copy::{self, grouping_note};
 use crate::pages::{self, PickPart, Surface};
 use crate::session::{ControlId, GroupViewport, Shell, TrashPhase};
 use crate::session::thumbnail::{Thumbnail, ThumbnailKey};
-use crate::theme::{Metrics, Srgb, ACCENT, BACKGROUND, CANVAS, DELETE, DELETE_TEXT, DIVIDER, KEEP, LIKE, SECONDARY, SELECTED, SURFACE, TEXT};
+use crate::theme::{Metrics, Srgb, ACCENT, BACKGROUND, CANVAS, DELETE_TEXT, DIVIDER, KEEP, LIKE, SECONDARY, SELECTED, SURFACE, TEXT};
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct RectCmd {
@@ -48,11 +48,7 @@ pub struct HitCmd {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum IconKind {
-    Folder,
     Brand,
-    Heart,
-    Rotate,
-    Trash,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -379,11 +375,6 @@ impl Pen<'_> {
         }
     }
 
-    fn hit(&mut self, x: f64, y: f64, width: f64, height: f64, id: ControlId) {
-        self.fill(x, y, width, height, SURFACE);
-        self.push_hit(HitCmd { x, y, width, height, id });
-    }
-
     fn push_hit(&mut self, hit: HitCmd) {
         if self.sheet {
             self.list.sheet_hits.push(hit);
@@ -448,16 +439,6 @@ impl Pen<'_> {
         if fraction > 0.0 { self.fill(x, y, width * fraction.clamp(0.0, 1.0), 5.0, ACCENT); }
     }
 
-    fn icon(&mut self, kind: IconKind, x: f64, y: f64, color: Srgb) {
-        self.list.icons.push(IconCmd {
-            kind,
-            x,
-            y,
-            size: 18.0,
-            color,
-        });
-    }
-
     fn thumbnail(&mut self, photo_id: &str, x: f64, y: f64, width: f64, height: f64, selected: bool) {
         self.thumbnail_with_fill(photo_id, x, y, width, height, selected, false);
     }
@@ -501,8 +482,8 @@ impl Pen<'_> {
         let title_y = zone_y + zone_h - 166.0;
         self.center_text(zone_x, title_y, zone_w, copy::DROP_TITLE, 26.0, TEXT);
         self.center_text(zone_x, title_y + 40.0, zone_w, copy::DROP_DETAIL, 14.0, SECONDARY);
-        self.button(width / 2.0 - 125.0, title_y + 78.0, 250.0, "选择文件夹   Ctrl+O", ControlId::OpenFolder, true);
-        self.text(zone_x, zone_y + zone_h + 22.0, "示例图库 · 仅供演示", 14.0, SECONDARY);
+        self.button(width / 2.0 - 125.0, title_y + 78.0, 250.0, &format!("{}   Ctrl+O", copy::CHOOSE_FOLDER), ControlId::OpenFolder, true);
+        self.text(zone_x, zone_y + zone_h + 22.0, copy::SAFETY_SAMPLE, 14.0, SECONDARY);
         let cell = (zone_w - 24.0) / 3.0;
         for (index, album) in crate::samples::albums().iter().enumerate() {
             let x = zone_x + index as f64 * (cell + 12.0);
@@ -626,7 +607,7 @@ impl Pen<'_> {
         self.fill(0.0, header, sidebar, self.metrics.height - header, SURFACE);
         let view = GroupViewport::new(self.metrics);
         let Some(snapshot) = &self.shell.snapshot else { return; };
-        self.text(16.0, header + 16.0, format!("拍摄日期 · {} 天", snapshot.days.len()), 14.0, TEXT);
+        self.text(16.0, header + 16.0, format!("{} · {} 天", copy::DATES, snapshot.days.len()), 14.0, TEXT);
         let total = self.shell.reviews.counts(&self.shell.preview_order());
         let foot = self.metrics.height - 118.0;
         self.text(16.0, foot, "图库进度", 14.0, TEXT);
@@ -680,7 +661,7 @@ impl Pen<'_> {
         let visible = view.visible_rows(offset, total_rows, normal);
         let card_w = similar_card_width(content_w, day.similar_groups.len(), narrow);
         if !normal || day.similar_groups.is_empty() {
-            let label = if !normal { "正常照片 · 无" } else { "相似照片 · 无" };
+            let label = format!("{} · 无", if !normal { copy::NORMAL_PHOTOS } else { copy::SIMILAR_PHOTOS });
             self.bounded_text(content_x + content_w - 160.0, view.card_top, label, 14.0, SECONDARY, Some(160.0));
         }
         for (index, group) in groups.iter().enumerate() {
@@ -689,12 +670,13 @@ impl Pen<'_> {
             let row_y = view.row_y(row, offset, normal);
             let first = (normal && index == 0) || (!normal && index == 0) || (normal && index == 1);
             if first {
-                let title = if group.kind == GroupKind::Normal { format!("正常照片 · {} 张", group.member_ids.len()) } else { format!("相似照片 · {} 组", day.similar_groups.len()) };
+                let kind = pages::group_kind_label(group.kind);
+                let title = if group.kind == GroupKind::Normal { format!("{kind} · {} 张", group.member_ids.len()) } else { format!("{kind} · {} 组", day.similar_groups.len()) };
                 self.text(content_x, row_y, title, 16.0, TEXT);
             }
             let y = row_y + if row <= usize::from(normal) { 26.0 } else { 0.0 };
             let (x, width, image_h, label) = if group.kind == GroupKind::Normal {
-                (content_x, content_w, normal_card_height(self.metrics.height), "正常照片".to_string())
+                (content_x, content_w, normal_card_height(self.metrics.height), copy::NORMAL_PHOTOS.to_string())
             } else {
                 let similar = index - usize::from(normal);
                 (content_x + (similar % view.columns) as f64 * (card_w + similar_grid_gap(narrow)), card_w, similar_collage_height(self.metrics.height), format!("相似组 {:02}", similar + 1))
@@ -763,9 +745,9 @@ impl Pen<'_> {
         self.zoom_tools((self.metrics.width - 456.0) / 2.0, self.metrics.header_height() + 8.0);
         let y = self.metrics.height - 52.0;
         let x = (self.metrics.width - 680.0) / 2.0;
-        self.decision_button(x, y, 218.0, "标记待删除 · ← A", Delete, ButtonStyle::Danger);
-        self.decision_button(x + 230.0, y, 218.0, "♡ 喜欢并保留 · 空格", LikeAndKeep, ButtonStyle::Standard);
-        self.decision_button(x + 460.0, y, 218.0, "✓ 保留 · D →", Keep, ButtonStyle::Primary);
+        self.decision_button(x, y, 218.0, &format!("{} · ← A", copy::MARK_DELETE), Delete, ButtonStyle::Danger);
+        self.decision_button(x + 230.0, y, 218.0, &format!("♡ {} · 空格", copy::LIKE_AND_KEEP), LikeAndKeep, ButtonStyle::Standard);
+        self.decision_button(x + 460.0, y, 218.0, &format!("✓ {} · D →", copy::KEEP), Keep, ButtonStyle::Primary);
         self.center_text(24.0, y - 26.0, self.metrics.width - 48.0, copy::MARK_DOES_NOT_MOVE, 14.0, SECONDARY);
     }
 
@@ -780,10 +762,10 @@ impl Pen<'_> {
         self.zoom_tools((self.metrics.width - 456.0) / 2.0, self.metrics.header_height() + 8.0);
         let y = self.metrics.height - 52.0;
         let x = (self.metrics.width - 876.0) / 2.0;
-        self.decision_button(x, y, 190.0, "← 保留左侧", KeepLeft, ButtonStyle::Standard);
-        self.decision_button(x + 202.0, y, 206.0, "两张都保留 · 空格", KeepBoth, ButtonStyle::Primary);
-        self.decision_button(x + 420.0, y, 254.0, "两张都标记待删除 · Delete", DeleteBoth, ButtonStyle::Danger);
-        self.decision_button(x + 686.0, y, 190.0, "保留右侧 →", KeepRight, ButtonStyle::Standard);
+        self.decision_button(x, y, 190.0, &format!("← {}", copy::KEEP_LEFT), KeepLeft, ButtonStyle::Standard);
+        self.decision_button(x + 202.0, y, 206.0, &format!("{} · 空格", copy::KEEP_BOTH), KeepBoth, ButtonStyle::Primary);
+        self.decision_button(x + 420.0, y, 254.0, &format!("{} · Delete", copy::DELETE_BOTH), DeleteBoth, ButtonStyle::Danger);
+        self.decision_button(x + 686.0, y, 190.0, &format!("{} →", copy::KEEP_RIGHT), KeepRight, ButtonStyle::Standard);
         let pending = self.shell.current_group().map_or(0, |group| self.shell.reviews.pending(&group).len());
         self.center_text(24.0, y - 26.0, self.metrics.width - 48.0, if pending > 2 { "保留的照片将继续与下一张比较 · 标记不移动原片" } else { "当前为本组最后两张 · 标记不移动原片" }, 14.0, SECONDARY);
         self.decision_button(canvas.0 + half - 144.0, self.metrics.header_height() + 52.0, 140.0, "标记左侧待删除", KeepRight, ButtonStyle::Danger);
@@ -806,7 +788,7 @@ impl Pen<'_> {
         if self.shell.show_auto_kept {
             self.center_text(x, y + 164.0, width, format!("{} · {}", copy::AUTO_KEPT_PREFIX, self.shell.auto_kept_name.as_deref().unwrap_or("")), 16.0, KEEP);
         }
-        self.center_text(x, y + 206.0, width, "点击空白处或 Esc 返回分组", 14.0, SECONDARY);
+        self.center_text(x, y + 206.0, width, copy::BUFFER_HINT, 14.0, SECONDARY);
         self.styled_button(x + 120.0, y + 248.0, 170.0, "撤回 · Ctrl+Z", ControlId::Undo, if self.shell.can_undo_public() { ButtonStyle::Standard } else { ButtonStyle::Disabled });
         self.button(x + 310.0, y + 248.0, 170.0, copy::RETURN_GROUPS, ControlId::Back, true);
     }
@@ -839,16 +821,16 @@ impl Pen<'_> {
         let x = (self.metrics.width - width) / 2.0;
         let y = (self.metrics.height - height) / 2.0;
         self.fill(x, y, width, height, SURFACE);
-        self.text(x + 24.0, y + 20.0, "快捷键", 22.0, TEXT);
+        self.text(x + 24.0, y + 20.0, copy::SHORTCUTS, 22.0, TEXT);
         self.button(x + width - 96.0, y + 16.0, 72.0, copy::CLOSE, ControlId::CancelDialog, false);
         let entries = [
             ("通用", ""), ("选择文件夹（首页、浏览、分组、挑选）", "Ctrl+O"), ("快捷键帮助", "?"), ("返回、关闭、处理期间取消", "Esc"),
             ("放大 / 缩小 / 适应窗口", "+  −  R"), ("旋转、放大后平移", "工具按钮 / 拖动"),
             ("浏览", ""), ("上一张 / 下一张", "←  →"), ("切换喜欢", "空格 / 双击"),
             ("分组导航", ""), ("选择日期 / 切换分区焦点", "↑  ↓ / Tab"), ("定位组 / 打开组", "←  → / Enter"),
-            ("正常组", ""), ("标记待删除", "←  A"), ("保留", "→  D"), ("喜欢并保留", "空格 / 双击"),
-            ("相似组", ""), ("保留左侧 / 保留右侧", "←  →"), ("两张都保留", "空格"), ("两张都标记待删除", "Delete / Backspace"),
-            ("模板与撤回", ""), ("模板窗口选择左侧 / 右侧", "←  →"), ("取消模板窗口", "Esc"), ("挑选与完成页撤回", "Ctrl+Z"), ("完成页返回分组", "Esc / 点击空白"),
+            ("正常组", ""), (copy::MARK_DELETE, "←  A"), (copy::KEEP, "→  D"), (copy::LIKE_AND_KEEP, "空格 / 双击"),
+            ("相似组", ""), ("保留左侧 / 保留右侧", "←  →"), (copy::KEEP_BOTH, "空格"), (copy::DELETE_BOTH, "Delete / Backspace"),
+            ("模板与撤回", ""), ("模板窗口选择左侧 / 右侧", "←  →"), (copy::CANCEL_TEMPLATE, "Esc"), ("挑选与完成页撤回", "Ctrl+Z"), ("完成页返回分组", "Esc / 点击空白"),
         ];
         let top = y + 68.0;
         let footer = y + height - 48.0;
@@ -878,10 +860,10 @@ impl Pen<'_> {
         self.fill(x, 32.0, width, self.metrics.height - 64.0, SURFACE);
         let title = match phase {
             TrashPhase::Manifest => copy::TRASH_TITLE,
-            TrashPhase::Confirm => "确认回收副本与保护原件",
+            TrashPhase::Confirm => copy::TRASH_CONFIRM_TITLE,
             TrashPhase::Executing if self.shell.trash.as_ref().is_some_and(|trash| trash.phase == TrashPhase::Result) => "正在放回暂存原件",
-            TrashPhase::Executing => "正在回收副本与保护原件",
-            TrashPhase::Result => "文件操作结果",
+            TrashPhase::Executing => copy::TRASH_PROGRESS,
+            TrashPhase::Result => copy::TRASH_RESULT_TITLE,
         };
         self.text(left, 50.0, title, 22.0, TEXT);
         let Some(trash) = self.shell.trash.as_ref() else { return; };
@@ -889,7 +871,7 @@ impl Pen<'_> {
         self.bounded_text(left, 86.0, format!("{} · {}", album, copy::day_heading(&trash.day_key)), 14.0, SECONDARY, Some(inner));
         match phase {
             TrashPhase::Manifest => {
-                self.bounded_text(left, 112.0, "当前日期的待删除标记与配对残留 · 配对按整张照片勾选", 14.0, SECONDARY, Some(inner));
+                self.bounded_text(left, 112.0, copy::TRASH_RULE, 14.0, SECONDARY, Some(inner));
                 let top = 144.0;
                 let row_h = 76.0;
                 let visible = ((footer - 8.0 - top) / row_h).floor().max(1.0) as usize;
@@ -906,15 +888,21 @@ impl Pen<'_> {
                     self.styled_button(left + 8.0, y + 8.0, 52.0, check, ControlId::TrashToggle(row.photo_id.clone()), if locked { ButtonStyle::Disabled } else if selected { ButtonStyle::Selected } else { ButtonStyle::Standard });
                     self.bounded_text(left + 70.0, y + 8.0, row.display_name.clone(), 16.0, TEXT, Some(inner - 300.0));
                     let mut state = format!("{} · {} 个文件{}", row.group_title, row.file_count, if row.file_count > 1 { " · 配对" } else { "" });
-                    if row.conflict { state.push_str(" · 喜欢冲突"); }
-                    if row.residual { state.push_str(" · 配对残留"); }
-                    if row.image_blocked { state.push_str(" · 图像待复核"); }
-                    self.bounded_text(left + 70.0, y + 32.0, format!("{} · {} 个文件{}", row.group_title, row.file_count, if row.file_count > 1 { " · 配对" } else { "" }), 14.0, SECONDARY, Some(inner - 258.0));
-                    if locked { self.bounded_text(left + 70.0, y + 50.0, [if row.conflict { "喜欢冲突" } else { "" }, if row.residual { "配对残留" } else { "" }, if row.image_blocked { "图像待复核" } else { "" }].into_iter().filter(|item| !item.is_empty()).collect::<Vec<_>>().join(" · "), 14.0, DELETE_TEXT, Some(inner - 258.0)); }
+                    self.bounded_text(left + 70.0, y + 32.0, state.clone(), 14.0, SECONDARY, Some(inner - 258.0));
+                    if locked {
+                        let reasons = [
+                            row.conflict.then_some(copy::TRASH_CONFLICT),
+                            row.residual.then_some(copy::TRASH_RESIDUAL),
+                            row.image_blocked.then_some("图像待复核"),
+                        ].into_iter().flatten().collect::<Vec<_>>().join(" · ");
+                        state.push_str(" · ");
+                        state.push_str(&reasons);
+                        self.bounded_text(left + 70.0, y + 50.0, reasons, 14.0, DELETE_TEXT, Some(inner - 258.0));
+                    }
                     let details = format!("{}\n{}\n{}{}", row.display_name, state, row.relative_names.join("\n"), if row.other_side.is_empty() { String::new() } else { format!("\n未显示侧：{}", row.other_side) });
                     self.button(left + inner - 222.0, y + 4.0, 64.0, "全文", ControlId::TrashShowFull(details), false);
                     self.button(left + inner - 150.0, y + 4.0, 64.0, "复核", ControlId::TrashReview(row.photo_id.clone()), false);
-                    self.button(left + inner - 78.0, y + 4.0, 70.0, "撤标记", ControlId::TrashClear(row.photo_id.clone()), false);
+                    self.button(left + inner - 78.0, y + 4.0, 70.0, copy::TRASH_CLEAR, ControlId::TrashClear(row.photo_id.clone()), false);
                     if row.group_title != previous_group {
                         let eligible = trash.rows.iter().filter(|item| item.group_title == row.group_title && !item.conflict && !item.residual && !item.image_blocked).collect::<Vec<_>>();
                         let all = !eligible.is_empty() && eligible.iter().all(|item| trash.selected.contains(&item.photo_id));
@@ -934,8 +922,8 @@ impl Pen<'_> {
             TrashPhase::Confirm => {
                 self.text(left, 116.0, format!("{} 张照片 · {} 个文件", trash.frozen_photos, trash.frozen_files), 18.0, TEXT);
                 self.fill(left, 148.0, inner, 78.0, BACKGROUND);
-                self.text(left + 12.0, 156.0, "Windows 回收站收到同卷副本，核实后原件暂存。应用放回原件无覆盖。", 14.0, TEXT);
-                self.text(left + 12.0, 178.0, "系统还原只回副本工作目录。回收站清空不影响暂存原件，无自动到期或补删。", 14.0, SECONDARY);
+                self.text(left + 12.0, 156.0, copy::TRASH_CONFIRM_NOTE, 14.0, TEXT);
+                self.text(left + 12.0, 178.0, copy::TRASH_SYSTEM_RESTORE, 14.0, SECONDARY);
                 if let Some(bytes) = self.shell.confirmation_bytes() { self.text(left + 12.0, 200.0, format!("本次额外复制约 {bytes} 字节"), 14.0, SECONDARY); }
                 let mut lines = vec![format!("保护目录：{}", trash.protect_dir), "冻结文件清单（执行顺序）".to_string()];
                 let by_path = trash.rows.iter().filter(|row| trash.selected.contains(&row.photo_id)).flat_map(|row| row.relative_names.iter().map(move |name| (name.as_str(), row))).collect::<std::collections::HashMap<_, _>>();
@@ -956,7 +944,7 @@ impl Pen<'_> {
                 self.button(left, footer + 30.0, 100.0, "返回清单", ControlId::TrashBackToManifest, false);
                 self.button(left + 108.0, footer + 30.0, 64.0, "上", ControlId::TrashScroll(-1), false);
                 self.button(left + 180.0, footer + 30.0, 64.0, "下", ControlId::TrashScroll(1), false);
-                self.button(left + inner - 266.0, footer + 30.0, 266.0, &format!("回收 {} 个文件的副本", trash.frozen_files), ControlId::TrashExecute(trash.operation_id), true);
+                self.button(left + inner - 266.0, footer + 30.0, 266.0, &copy::move_files(trash.frozen_files), ControlId::TrashExecute(trash.operation_id), true);
             }
             TrashPhase::Executing => {
                 self.center_text(left, 184.0, inner, "正在处理经确认的文件", 22.0, TEXT);

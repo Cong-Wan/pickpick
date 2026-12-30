@@ -15,11 +15,9 @@ pub const DROP_TITLE: &str = "将照片文件夹拖到这里";
 pub const DROP_DETAIL: &str = "支持 JPG、PNG、CR2、RW2；同名 JPG 与 RAW 自动配对";
 pub const CHOOSE_FOLDER: &str = "选择文件夹";
 pub const SHORTCUTS: &str = "快捷键";
-pub const SHORTCUTS_TITLE: &str = "快捷键与手势";
 pub const SAFETY_CONFIRMED: &str = "本地处理 · 标记不移动原片 · 确认后回收副本、保护原件";
-pub const SAFETY_SAMPLE: &str = "示例照片仅供挑选";
+pub const SAFETY_SAMPLE: &str = "示例图库 · 仅供演示";
 pub const SAMPLE_MARK_ONLY: &str = "示例图库只演示待删除标记，不会移动文件";
-pub const SAMPLE_TRASH_DISABLED: &str = "示例图库只演示待删除标记，禁用实际移入废纸篓操作";
 pub const SAMPLE_GROUPING: &str = "示例图库，使用预置分组";
 pub const NOT_ANALYZED: &str = "尚未进行相似度分析";
 pub const UNKNOWN_DAY_PICK: &str = "日期未知，仅逐张挑选";
@@ -49,42 +47,36 @@ pub const MARK_DOES_NOT_MOVE: &str = "只标记待删除，不会移动或修改
 pub const TEMPLATE_TITLE: &str = "选择模板照片";
 pub const TEMPLATE_DETAIL: &str = "两张都会保留，请选一张作为本组的模板。";
 pub const BUFFER_DONE: &str = "本组已选完";
-pub const BUFFER_HINT: &str = "撤回，点击空白处或按其他键返回分组";
+pub const BUFFER_HINT: &str = "点击空白处或 Esc 返回分组";
 pub const AUTO_KEPT_PREFIX: &str = "已自动保留最后一张";
 pub const FAVORITES_EMPTY: &str = "还没有喜欢的照片";
 pub const SHOW_ALL: &str = "查看全部照片";
 pub const TRASH_TITLE: &str = "待删除照片清单";
-pub const TRASH_RULE: &str =
-    "只列当前日期已标记待删除的照片；JPG 与 RAW 成对选择、整体移入，使用清单中的配对关系。";
+pub const TRASH_RULE: &str = "当前日期的待删除标记与配对残留 · 配对按整张照片勾选";
 pub const TRASH_EMPTY: &str = "当前日期没有可移入废纸篓的待删除照片。";
-pub const TRASH_CONFLICT: &str = "喜欢 + 待删除";
-pub const TRASH_RESIDUAL: &str = "配对仅剩一个文件，待核对";
-pub const TRASH_CLEAR: &str = "取消删除标记";
-pub const TRASH_CONFIRM_TITLE: &str = "确认移入废纸篓";
-pub const TRASH_CONFIRM_NOTE: &str =
-    "只会把同卷副本送进系统回收站，核实后再把原件放进保护目录。应用放回使用这份暂存原件，不消耗回收站副本。系统还原只回到副本工作目录。清空回收站不会删除保护目录里的原件。";
-pub const TRASH_RESULT_TITLE: &str = "移入废纸篓结果";
+pub const TRASH_CONFLICT: &str = "喜欢冲突";
+pub const TRASH_RESIDUAL: &str = "配对残留";
+pub const TRASH_CLEAR: &str = "撤标记";
+pub const TRASH_CONFIRM_TITLE: &str = "确认回收副本与保护原件";
+pub const TRASH_CONFIRM_NOTE: &str = "Windows 回收站收到同卷副本，核实后原件暂存。应用放回原件无覆盖。";
+pub const TRASH_SYSTEM_RESTORE: &str = "系统还原只回副本工作目录。回收站清空不影响暂存原件，无自动到期或补删。";
+pub const TRASH_RESULT_TITLE: &str = "文件操作结果";
 pub const TRASH_NOTHING_MOVED: &str = "未移动任何文件；原图库清单、缓存与选片历史保持不变。";
-pub const TRASH_NONE_MOVED: &str = "没有文件被移入废纸篓";
 pub const TRASH_RESTORE: &str = "放回原处";
 pub const TRASH_DONE: &str = "完成";
-pub const TRASH_PROGRESS: &str = "正在移入废纸篓";
+pub const TRASH_PROGRESS: &str = "正在回收副本与保护原件";
 pub const RAW_DEVELOP_FAILED: &str = "无法显影此 RAW 原图";
 pub const JPG_MISSING: &str = "缺少 JPG 原文件，无法读取原图";
 pub const DROP_ONE: &str = "请一次拖入一个照片文件夹";
 pub const DROP_FOLDER: &str = "请拖入照片文件夹";
 pub const DROP_UNREADABLE: &str = "无法读取文件夹，请点击“选择文件夹”重试";
 pub const DROP_EMPTY: &str = "该文件夹中没有可用的照片";
-pub const HELP_CASE: &str =
-    "Windows 上用 Ctrl 代替 ⌘。Delete 与 Backspace 都只标记待删除，确认前不删除文件。配对名按 ASCII 小写折叠；照片标识的长度前缀是小端。";
-pub const HELP_GESTURE: &str =
-    "手势方向按 macOS 自然滚动设置；双指双击不可用时可用空格或鼠标双击。弹窗期间输入只作用于当前弹窗。";
 pub const DATES: &str = "拍摄日期";
 pub const NORMAL_PHOTOS: &str = "正常照片";
 pub const SIMILAR_PHOTOS: &str = "相似照片";
 pub const FIT: &str = "适应";
 pub const CLOSE: &str = "关闭";
-pub const CANCEL: &str = "取消";
+pub const CANCEL_TEMPLATE: &str = "取消模板窗口";
 
 pub fn resume_title(name: &str) -> String {
     format!("返回 {name}")
@@ -99,7 +91,7 @@ pub fn selected_trash(photos: usize, files: usize) -> String {
 }
 
 pub fn move_files(files: usize) -> String {
-    format!("将 {files} 个文件移入废纸篓")
+    format!("回收 {files} 个文件的副本")
 }
 
 pub fn day_heading(day_key: &str) -> String {

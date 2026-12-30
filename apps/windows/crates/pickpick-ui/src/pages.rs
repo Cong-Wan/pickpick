@@ -87,8 +87,8 @@ pub fn is_pick(surface: Surface) -> bool {
 
 pub fn group_kind_label(kind: GroupKind) -> &'static str {
     match kind {
-        GroupKind::Normal => "正常照片",
-        GroupKind::Similar => "相似照片",
+        GroupKind::Normal => crate::copy::NORMAL_PHOTOS,
+        GroupKind::Similar => crate::copy::SIMILAR_PHOTOS,
     }
 }
 

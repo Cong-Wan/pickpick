@@ -1051,34 +1051,6 @@ fn draw_icon(pixels: &mut [u8], width: u32, height: u32, scale: f64, kind: IconK
             fill_rect(pixels,width,height,scale,x+size*0.29,y+size*0.25,size*0.63,size*0.63,color);
             outline(pixels, &[(0.42,0.56),(0.55,0.69),(0.79,0.41)], crate::theme::SURFACE);
         }
-        IconKind::Folder => {
-            line(pixels, width, height, x0 + s * 0.1, y0 + s * 0.35, x0 + s * 0.4, y0 + s * 0.35, stroke, color);
-            line(pixels, width, height, x0 + s * 0.1, y0 + s * 0.35, x0 + s * 0.1, y0 + s * 0.8, stroke, color);
-            line(pixels, width, height, x0 + s * 0.1, y0 + s * 0.8, x0 + s * 0.9, y0 + s * 0.8, stroke, color);
-            line(pixels, width, height, x0 + s * 0.9, y0 + s * 0.8, x0 + s * 0.9, y0 + s * 0.45, stroke, color);
-            line(pixels, width, height, x0 + s * 0.9, y0 + s * 0.45, x0 + s * 0.4, y0 + s * 0.45, stroke, color);
-        }
-        IconKind::Heart => {
-            line(pixels, width, height, x0 + s * 0.5, y0 + s * 0.82, x0 + s * 0.15, y0 + s * 0.4, stroke, color);
-            line(pixels, width, height, x0 + s * 0.15, y0 + s * 0.4, x0 + s * 0.28, y0 + s * 0.18, stroke, color);
-            line(pixels, width, height, x0 + s * 0.28, y0 + s * 0.18, x0 + s * 0.5, y0 + s * 0.36, stroke, color);
-            line(pixels, width, height, x0 + s * 0.5, y0 + s * 0.36, x0 + s * 0.72, y0 + s * 0.18, stroke, color);
-            line(pixels, width, height, x0 + s * 0.72, y0 + s * 0.18, x0 + s * 0.85, y0 + s * 0.4, stroke, color);
-            line(pixels, width, height, x0 + s * 0.85, y0 + s * 0.4, x0 + s * 0.5, y0 + s * 0.82, stroke, color);
-        }
-        IconKind::Rotate => {
-            line(pixels, width, height, x0 + s * 0.2, y0 + s * 0.35, x0 + s * 0.55, y0 + s * 0.2, stroke, color);
-            line(pixels, width, height, x0 + s * 0.55, y0 + s * 0.2, x0 + s * 0.75, y0 + s * 0.45, stroke, color);
-            line(pixels, width, height, x0 + s * 0.75, y0 + s * 0.45, x0 + s * 0.4, y0 + s * 0.75, stroke, color);
-            line(pixels, width, height, x0 + s * 0.4, y0 + s * 0.75, x0 + s * 0.2, y0 + s * 0.55, stroke, color);
-        }
-        IconKind::Trash => {
-            line(pixels, width, height, x0 + s * 0.25, y0 + s * 0.3, x0 + s * 0.75, y0 + s * 0.3, stroke, color);
-            line(pixels, width, height, x0 + s * 0.32, y0 + s * 0.3, x0 + s * 0.36, y0 + s * 0.8, stroke, color);
-            line(pixels, width, height, x0 + s * 0.68, y0 + s * 0.3, x0 + s * 0.64, y0 + s * 0.8, stroke, color);
-            line(pixels, width, height, x0 + s * 0.36, y0 + s * 0.8, x0 + s * 0.64, y0 + s * 0.8, stroke, color);
-            line(pixels, width, height, x0 + s * 0.4, y0 + s * 0.18, x0 + s * 0.6, y0 + s * 0.18, stroke, color);
-        }
     }
 }
 
