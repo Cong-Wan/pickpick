@@ -72,6 +72,7 @@ pub enum ControlId {
     RetryThumbnail(ThumbnailKey),
     Template(TemplateSide),
     TrashToggle(String),
+    TrashToggleGroup(String),
     TrashClear(String),
     TrashClearSelected,
     TrashConfirmRequest,
@@ -906,6 +907,7 @@ impl Shell {
                 ControlId::CancelDialog
                     | ControlId::TrashScroll(_)
                     | ControlId::TrashToggle(_)
+                    | ControlId::TrashToggleGroup(_)
                     | ControlId::TrashClear(_)
                     | ControlId::TrashClearSelected
                     | ControlId::TrashConfirmRequest
@@ -987,6 +989,7 @@ impl Shell {
             }
             ControlId::Template(side) => self.apply_input(InputAction::ChooseTemplate(side)),
             ControlId::TrashToggle(photo_id) => self.toggle_trash(&photo_id),
+            ControlId::TrashToggleGroup(title) => self.toggle_trash_group(&title),
             ControlId::TrashClear(photo_id) => {
                 self.reviews.clear_delete_mark(&photo_id);
                 self.rebuild_trash();
@@ -1711,9 +1714,11 @@ impl Shell {
             return;
         };
         let mut rows = Vec::new();
+        let mut similar_number = 0;
         for group in day.groups() {
             let title = if group.kind == GroupKind::Similar {
-                "相似照片".to_string()
+                similar_number += 1;
+                format!("相似组 {similar_number:02}")
             } else {
                 "正常照片".to_string()
             };
@@ -1799,6 +1804,21 @@ impl Shell {
         if !trash.selected.insert(photo_id.to_string()) {
             trash.selected.remove(photo_id);
         }
+    }
+
+    fn toggle_trash_group(&mut self, title: &str) {
+        let Some(trash) = &mut self.trash else { return; };
+        if trash.phase != TrashPhase::Manifest { return; }
+        let ids = trash.rows.iter().filter(|row| row.group_title == title && !row.conflict && !row.image_blocked && !row.residual).map(|row| row.photo_id.clone()).collect::<Vec<_>>();
+        if ids.iter().all(|id| trash.selected.contains(id)) {
+            for id in ids { trash.selected.remove(&id); }
+        } else {
+            trash.selected.extend(ids);
+        }
+    }
+
+    pub fn confirmation_bytes(&self) -> Option<u64> {
+        self.confirm.as_ref().map(|credential| credential.targets.iter().map(|target| target.byte_size).sum())
     }
 
     fn return_to_manifest(&mut self) {

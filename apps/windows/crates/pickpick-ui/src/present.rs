@@ -71,6 +71,7 @@ pub enum ButtonStyle {
     Primary,
     Selected,
     Danger,
+    Destructive,
     Disabled,
     Card,
     DropZone,
@@ -397,7 +398,8 @@ impl Pen<'_> {
         let style = match &id {
             ControlId::Back | ControlId::Help | ControlId::Undo => ButtonStyle::Quiet,
             ControlId::SwitchPreview | ControlId::SwitchPick if prominent => ButtonStyle::Selected,
-            ControlId::TrashExecute(_) | ControlId::Decide(pickpick_rules::ReviewKeyDecision::Delete | pickpick_rules::ReviewKeyDecision::DeleteBoth) => ButtonStyle::Danger,
+            ControlId::TrashExecute(_) => ButtonStyle::Destructive,
+            ControlId::Decide(pickpick_rules::ReviewKeyDecision::Delete | pickpick_rules::ReviewKeyDecision::DeleteBoth) => ButtonStyle::Danger,
             _ if prominent => ButtonStyle::Primary,
             _ => ButtonStyle::Standard,
         };
@@ -419,7 +421,7 @@ impl Pen<'_> {
         };
         buttons.push(command);
         let color = match style {
-            ButtonStyle::Primary => SURFACE,
+            ButtonStyle::Primary | ButtonStyle::Destructive => SURFACE,
             ButtonStyle::Selected => ACCENT,
             ButtonStyle::Danger => DELETE_TEXT,
             ButtonStyle::Disabled => SECONDARY,
@@ -828,168 +830,165 @@ impl Pen<'_> {
     }
 
     fn shortcuts(&mut self) {
-        self.fill(160.0, 40.0, (self.metrics.width - 320.0).min(640.0), self.metrics.height - 80.0, SURFACE);
-        self.text(188.0, 64.0, copy::SHORTCUTS_TITLE, 21.0, TEXT);
-        self.button(self.metrics.width.min(760.0) - 40.0, 56.0, 72.0, copy::CLOSE, ControlId::CancelDialog, false);
-        let lines = [
-            "通用",
-            "选择文件夹    Ctrl O",
-            "快捷键与手势    ?",
-            "返回或关闭    Esc",
-            "扫描、复核或分析期间取消    Esc",
-            "放大 / 缩小 / 适应窗口    +  −  R",
-            "旋转 90° 用工具栏按钮，放大后拖拽平移",
-            "预览",
-            "上一张 / 下一张    ←  →",
-            "切换喜欢 · 画布双击    空格",
-            "正常组",
-            "标记待删除    ←  A",
-            "保留    →  D",
-            "喜欢并保留 · 画布双击    空格",
-            "相似组",
-            "保留左侧 / 保留右侧    ←  →",
-            "两张都保留    空格",
-            "两张都标记待删除    ⌫  Delete",
-            "单侧标记待删除等于保留另一侧",
-            "撤回",
-            "撤回上一步（挑选与缓冲页，有历史时）    Ctrl Z",
-            "模板窗口选择左侧 / 右侧    ←  →",
-            "模板窗口取消    Esc",
-            "缓冲页点击空白、按其他普通按键返回分组",
+        let width = 560.0;
+        let height = (self.metrics.height - 64.0).min(736.0);
+        let x = (self.metrics.width - width) / 2.0;
+        let y = (self.metrics.height - height) / 2.0;
+        self.fill(x, y, width, height, SURFACE);
+        self.text(x + 24.0, y + 20.0, "快捷键", 22.0, TEXT);
+        self.button(x + width - 96.0, y + 16.0, 72.0, copy::CLOSE, ControlId::CancelDialog, false);
+        let entries = [
+            ("通用", ""), ("选择文件夹（首页、浏览、分组、挑选）", "Ctrl+O"), ("快捷键帮助", "?"), ("返回、关闭、处理期间取消", "Esc"),
+            ("放大 / 缩小 / 适应窗口", "+  −  R"), ("旋转、放大后平移", "工具按钮 / 拖动"),
+            ("浏览", ""), ("上一张 / 下一张", "←  →"), ("切换喜欢", "空格 / 双击"),
+            ("分组导航", ""), ("选择日期 / 切换分区焦点", "↑  ↓ / Tab"), ("定位组 / 打开组", "←  → / Enter"),
+            ("正常组", ""), ("标记待删除", "←  A"), ("保留", "→  D"), ("喜欢并保留", "空格 / 双击"),
+            ("相似组", ""), ("保留左侧 / 保留右侧", "←  →"), ("两张都保留", "空格"), ("两张都标记待删除", "Delete / Backspace"),
+            ("模板与撤回", ""), ("模板窗口选择左侧 / 右侧", "←  →"), ("取消模板窗口", "Esc"), ("挑选与完成页撤回", "Ctrl+Z"), ("完成页返回分组", "Esc / 点击空白"),
         ];
-        let mut lines = lines.into_iter().map(str::to_string).collect::<Vec<_>>();
-        lines.push(copy::HELP_GESTURE.to_string());
-        lines.push(copy::HELP_CASE.to_string());
-        self.scroll_lines(188.0, 108.0, (self.metrics.width - 360.0).min(600.0), self.metrics.height - 56.0, self.shell.help_offset, &lines);
+        let top = y + 68.0;
+        let footer = y + height - 48.0;
+        let visible = ((footer - top) / 28.0).floor() as usize;
+        self.list.scroll_limit = entries.len().saturating_sub(visible);
+        let offset = self.shell.help_offset.min(self.list.scroll_limit);
+        for (index, (label, key)) in entries.iter().skip(offset).take(visible).enumerate() {
+            let row_y = top + index as f64 * 28.0;
+            if key.is_empty() { self.fill(x + 24.0, row_y, width - 48.0, 24.0, BACKGROUND); }
+            self.bounded_text(x + 30.0, row_y + 3.0, *label, 14.0, if key.is_empty() { ACCENT } else { TEXT }, Some(width - 214.0));
+            if !key.is_empty() {
+                self.fill(x + width - 178.0, row_y, 154.0, 24.0, BACKGROUND);
+                self.center_text(x + width - 178.0, row_y + 3.0, 154.0, *key, 14.0, SECONDARY);
+            }
+        }
+        self.text(x + 24.0, footer + 13.0, format!("{}–{} / {} · 滚动查看", offset + 1, (offset + visible).min(entries.len()), entries.len()), 14.0, SECONDARY);
+        self.button(x + width - 164.0, footer + 4.0, 64.0, "上", ControlId::TrashScroll(-1), false);
+        self.button(x + width - 92.0, footer + 4.0, 64.0, "下", ControlId::TrashScroll(1), false);
     }
 
     fn trash(&mut self, phase: TrashPhase) {
-        let width = self.metrics.width - 240.0;
-        self.fill(120.0, 48.0, width, self.metrics.height - 96.0, SURFACE);
+        let width = (self.metrics.width - 80.0).min(1000.0);
+        let x = (self.metrics.width - width) / 2.0;
+        let left = x + 24.0;
+        let inner = width - 48.0;
+        let footer = self.metrics.height - 114.0;
+        self.fill(x, 32.0, width, self.metrics.height - 64.0, SURFACE);
         let title = match phase {
             TrashPhase::Manifest => copy::TRASH_TITLE,
-            TrashPhase::Confirm => copy::TRASH_CONFIRM_TITLE,
-            TrashPhase::Executing => copy::TRASH_PROGRESS,
-            TrashPhase::Result => copy::TRASH_RESULT_TITLE,
+            TrashPhase::Confirm => "确认回收副本与保护原件",
+            TrashPhase::Executing if self.shell.trash.as_ref().is_some_and(|trash| trash.phase == TrashPhase::Result) => "正在放回暂存原件",
+            TrashPhase::Executing => "正在回收副本与保护原件",
+            TrashPhase::Result => "文件操作结果",
         };
-        self.text(148.0, 60.0, title, 20.0, TEXT);
-        let trash = self.shell.trash.clone();
-        let footer = self.metrics.height - 118.0;
+        self.text(left, 50.0, title, 22.0, TEXT);
+        let Some(trash) = self.shell.trash.as_ref() else { return; };
+        let album = self.shell.manifest.as_ref().map_or(trash.album_name.as_str(), |manifest| manifest.name.as_str());
+        self.bounded_text(left, 86.0, format!("{} · {}", album, copy::day_heading(&trash.day_key)), 14.0, SECONDARY, Some(inner));
         match phase {
             TrashPhase::Manifest => {
-                let rule = wrap_lines(&[copy::TRASH_RULE.to_string()], width - 56.0);
-                let list_top = 102.0 + rule.len() as f64 * 22.0;
-                self.line_rows(148.0, 92.0, width - 56.0, list_top, 0, &rule);
-                let rows = trash.as_ref().map(|item| item.rows.clone()).unwrap_or_default();
-                let selected = trash.as_ref().map(|item| item.selected.clone()).unwrap_or_default();
-                let offset = trash.as_ref().map(|item| item.list_offset).unwrap_or(0);
-                if rows.is_empty() {
-                    self.text(148.0, list_top + 16.0, copy::TRASH_EMPTY, 14.0, TEXT);
+                self.bounded_text(left, 112.0, "当前日期的待删除标记与配对残留 · 配对按整张照片勾选", 14.0, SECONDARY, Some(inner));
+                let top = 144.0;
+                let row_h = 76.0;
+                let visible = ((footer - 8.0 - top) / row_h).floor().max(1.0) as usize;
+                self.list.scroll_limit = trash.rows.len().saturating_sub(visible);
+                let offset = trash.list_offset.min(self.list.scroll_limit);
+                if trash.rows.is_empty() { self.center_text(left, top + 40.0, inner, copy::TRASH_EMPTY, 16.0, SECONDARY); }
+                let mut previous_group = "";
+                for (index, row) in trash.rows.iter().skip(offset).take(visible).enumerate() {
+                    let y = top + index as f64 * row_h;
+                    let selected = trash.selected.contains(&row.photo_id);
+                    let locked = row.conflict || row.residual || row.image_blocked;
+                    self.fill(left, y, inner, row_h - 6.0, if selected { SELECTED } else { BACKGROUND });
+                    let check = if locked { "锁定" } else if selected { "✓" } else { "□" };
+                    self.styled_button(left + 8.0, y + 8.0, 52.0, check, ControlId::TrashToggle(row.photo_id.clone()), if locked { ButtonStyle::Disabled } else if selected { ButtonStyle::Selected } else { ButtonStyle::Standard });
+                    self.bounded_text(left + 70.0, y + 8.0, row.display_name.clone(), 16.0, TEXT, Some(inner - 300.0));
+                    let mut state = format!("{} · {} 个文件{}", row.group_title, row.file_count, if row.file_count > 1 { " · 配对" } else { "" });
+                    if row.conflict { state.push_str(" · 喜欢冲突"); }
+                    if row.residual { state.push_str(" · 配对残留"); }
+                    if row.image_blocked { state.push_str(" · 图像待复核"); }
+                    self.bounded_text(left + 70.0, y + 32.0, format!("{} · {} 个文件{}", row.group_title, row.file_count, if row.file_count > 1 { " · 配对" } else { "" }), 14.0, SECONDARY, Some(inner - 258.0));
+                    if locked { self.bounded_text(left + 70.0, y + 50.0, [if row.conflict { "喜欢冲突" } else { "" }, if row.residual { "配对残留" } else { "" }, if row.image_blocked { "图像待复核" } else { "" }].into_iter().filter(|item| !item.is_empty()).collect::<Vec<_>>().join(" · "), 14.0, DELETE_TEXT, Some(inner - 258.0)); }
+                    let details = format!("{}\n{}\n{}{}", row.display_name, state, row.relative_names.join("\n"), if row.other_side.is_empty() { String::new() } else { format!("\n未显示侧：{}", row.other_side) });
+                    self.button(left + inner - 222.0, y + 4.0, 64.0, "全文", ControlId::TrashShowFull(details), false);
+                    self.button(left + inner - 150.0, y + 4.0, 64.0, "复核", ControlId::TrashReview(row.photo_id.clone()), false);
+                    self.button(left + inner - 78.0, y + 4.0, 70.0, "撤标记", ControlId::TrashClear(row.photo_id.clone()), false);
+                    if row.group_title != previous_group {
+                        let eligible = trash.rows.iter().filter(|item| item.group_title == row.group_title && !item.conflict && !item.residual && !item.image_blocked).collect::<Vec<_>>();
+                        let all = !eligible.is_empty() && eligible.iter().all(|item| trash.selected.contains(&item.photo_id));
+                        self.styled_button(left + inner - 184.0, y + 40.0, 176.0, if all { "取消组内勾选" } else { "勾选组内可选项" }, ControlId::TrashToggleGroup(row.group_title.clone()), if eligible.is_empty() { ButtonStyle::Disabled } else { ButtonStyle::Quiet });
+                    }
+                    previous_group = &row.group_title;
                 }
-                self.scroll_block(148.0, list_top, width - 56.0, footer - 8.0, offset, &rows.iter().map(|row| {
-                    let mark = if selected.contains(&row.photo_id) { "已勾选" } else { "未勾选" };
-                    let files = if row.relative_names.is_empty() {
-                        format!("{} 个文件", row.file_count)
-                    } else {
-                        row.relative_names.join("、")
-                    };
-                    let mut label = format!("{mark} {} · {} · {files}", row.display_name, row.group_title);
-                    if row.conflict {
-                        label.push_str(" · ");
-                        label.push_str(copy::TRASH_CONFLICT);
-                    }
-                    if row.residual {
-                        label = format!("{} · {label}", copy::TRASH_RESIDUAL);
-                    }
-                    if row.image_blocked {
-                        label.push_str(" · 图像未通过复核");
-                    }
-                    if !row.other_side.is_empty() {
-                        label.push_str(" · 未显示的另一侧：");
-                        label.push_str(&row.other_side);
-                    }
-                    let mut full = format!("{label}\n{}", row.relative_names.join("\n"));
-                    if !row.other_side.is_empty() {
-                        full.push_str("\n未显示的另一侧：");
-                        full.push_str(&row.other_side);
-                    }
-                    (label, row.photo_id.clone(), full)
-                }).collect::<Vec<_>>(), true);
                 let (photos, files) = trash_counts(self.shell);
-                self.text(148.0, footer, copy::selected_trash(photos, files), 14.0, TEXT);
-                self.button(148.0, footer + 28.0, 72.0, copy::CANCEL, ControlId::CancelDialog, false);
-                self.button(228.0, footer + 28.0, 120.0, copy::TRASH_CLEAR, ControlId::TrashClearSelected, false);
-                self.button(356.0, footer + 28.0, 72.0, "上", ControlId::TrashScroll(-1), false);
-                self.button(436.0, footer + 28.0, 72.0, "下", ControlId::TrashScroll(1), false);
-                self.button(516.0, footer + 28.0, 180.0, "核对移入废纸篓…", ControlId::TrashConfirmRequest, true);
+                self.text(left, footer, copy::selected_trash(photos, files), 16.0, TEXT);
+                self.bounded_text(left + inner - 164.0, footer, format!("{} / {} 行", (offset + visible).min(trash.rows.len()), trash.rows.len()), 14.0, SECONDARY, Some(164.0));
+                self.button(left, footer + 30.0, 94.0, "关闭清单", ControlId::CancelDialog, false);
+                self.styled_button(left + 102.0, footer + 30.0, 146.0, "撤销选中标记", ControlId::TrashClearSelected, if photos > 0 { ButtonStyle::Standard } else { ButtonStyle::Disabled });
+                self.button(left + 256.0, footer + 30.0, 56.0, "上", ControlId::TrashScroll(-1), false);
+                self.button(left + 320.0, footer + 30.0, 56.0, "下", ControlId::TrashScroll(1), false);
+                self.styled_button(left + inner - 206.0, footer + 30.0, 206.0, "核对所选文件…", ControlId::TrashConfirmRequest, if photos > 0 { ButtonStyle::Primary } else { ButtonStyle::Disabled });
             }
             TrashPhase::Confirm => {
-                let names = trash.as_ref().map(|item| item.frozen_names.clone()).unwrap_or_default();
-                let rows = trash.as_ref().map(|item| item.rows.clone()).unwrap_or_default();
-                let selected = trash.as_ref().map(|item| item.selected.clone()).unwrap_or_default();
-                let offset = trash.as_ref().map(|item| item.list_offset).unwrap_or(0);
-                let album = trash.as_ref().map(|item| item.album_name.clone()).unwrap_or_default();
-                let day = trash.as_ref().map(|item| item.day_key.clone()).unwrap_or_default();
-                let photos = trash.as_ref().map(|item| item.frozen_photos).unwrap_or(0);
-                let files = trash.as_ref().map(|item| item.frozen_files).unwrap_or(0);
-                let note = trash.as_ref().map(|item| item.space_note.clone()).unwrap_or_default();
-                let mut lines = vec![
-                    format!("{album} · {day} · {photos} 张照片 · {files} 个文件"),
-                    copy::TRASH_CONFIRM_NOTE.to_string(),
-                    note,
-                ];
-                lines.extend(names);
-                for row in rows {
-                    if !selected.contains(&row.photo_id) {
-                        continue;
+                self.text(left, 116.0, format!("{} 张照片 · {} 个文件", trash.frozen_photos, trash.frozen_files), 18.0, TEXT);
+                self.fill(left, 148.0, inner, 78.0, BACKGROUND);
+                self.text(left + 12.0, 156.0, "Windows 回收站收到同卷副本，核实后原件暂存。应用放回原件无覆盖。", 14.0, TEXT);
+                self.text(left + 12.0, 178.0, "系统还原只回副本工作目录。回收站清空不影响暂存原件，无自动到期或补删。", 14.0, SECONDARY);
+                if let Some(bytes) = self.shell.confirmation_bytes() { self.text(left + 12.0, 200.0, format!("本次额外复制约 {bytes} 字节"), 14.0, SECONDARY); }
+                let mut lines = vec![format!("保护目录：{}", trash.protect_dir), "冻结文件清单（执行顺序）".to_string()];
+                let mut preceding = None;
+                let mut photo_index = 0;
+                for (index, name) in trash.frozen_names.iter().enumerate() {
+                    let row = trash.rows.iter().find(|row| trash.selected.contains(&row.photo_id) && row.relative_names.contains(name));
+                    let id = row.map(|row| row.photo_id.as_str());
+                    if id != preceding || index == 0 {
+                        photo_index += 1;
+                        lines.push(format!("照片 {photo_index} · {}", row.map_or("文件".to_string(), |row| if row.file_count > 1 { format!("配对 · {} 个文件", row.file_count) } else { "单个文件".to_string() })));
+                        preceding = id;
                     }
-                    lines.push(row.display_name);
-                    if !row.other_side.is_empty() {
-                        lines.push(format!("未显示的另一侧：{}", row.other_side));
-                    }
+                    lines.push(format!("{}. {}{}", index + 1, name, if row.is_some_and(|row| row.other_side == *name) { " · 未显示侧" } else { "" }));
                 }
-                self.scroll_lines(148.0, 100.0, width - 56.0, footer - 8.0, offset, &lines);
-                let operation = trash.as_ref().map(|item| item.operation_id).unwrap_or(pickpick_core::SessionId(0));
-                self.button(148.0, footer + 28.0, 88.0, copy::CANCEL, ControlId::TrashBackToManifest, false);
-                self.button(248.0, footer + 28.0, 72.0, "上", ControlId::TrashScroll(-1), false);
-                self.button(328.0, footer + 28.0, 72.0, "下", ControlId::TrashScroll(1), false);
-                self.button(412.0, footer + 28.0, 240.0, &copy::move_files(files), ControlId::TrashExecute(operation), true);
+                self.scroll_lines(left, 240.0, inner, footer - 8.0, trash.list_offset, &lines);
+                self.text(left, footer, "执行前再次核对冻结目标及磁盘身份", 14.0, SECONDARY);
+                self.button(left, footer + 30.0, 100.0, "返回清单", ControlId::TrashBackToManifest, false);
+                self.button(left + 108.0, footer + 30.0, 64.0, "上", ControlId::TrashScroll(-1), false);
+                self.button(left + 180.0, footer + 30.0, 64.0, "下", ControlId::TrashScroll(1), false);
+                self.button(left + inner - 266.0, footer + 30.0, 266.0, &format!("回收 {} 个文件的副本", trash.frozen_files), ControlId::TrashExecute(trash.operation_id), true);
             }
             TrashPhase::Executing => {
-                self.text(148.0, 150.0, "正在处理经确认的文件，Esc 可在当前项完成后停止", 14.0, SECONDARY);
+                self.center_text(left, 184.0, inner, "正在处理经确认的文件", 22.0, TEXT);
+                self.center_text(left, 230.0, inner, if trash.phase == TrashPhase::Result { "正在按身份放回暂存原件" } else { "正在核对、复制并保护原件" }, 16.0, SECONDARY);
+                self.center_text(left, 272.0, inner, "Esc 可在当前项完成后停止 · 正在等待文件操作返回", 14.0, SECONDARY);
             }
             TrashPhase::Result => {
-                let mut lines = trash.as_ref().map(|item| item.result_lines.clone()).unwrap_or_default();
-                lines.extend(trash.as_ref().map(|item| item.restore_lines.clone()).unwrap_or_default());
-                let offset = trash.as_ref().map(|item| item.list_offset).unwrap_or(0);
-                if lines.is_empty() {
-                    lines.push(copy::TRASH_NONE_MOVED.to_string());
-                    lines.push(copy::TRASH_NOTHING_MOVED.to_string());
-                }
-                self.scroll_lines(148.0, 100.0, width - 56.0, footer - 8.0, offset, &lines);
-                self.button(148.0, footer + 28.0, 110.0, copy::TRASH_RESTORE, ControlId::TrashRestore, false);
-                self.button(266.0, footer + 28.0, 130.0, "打开保护目录", ControlId::TrashOpenProtect, false);
-                self.button(404.0, footer + 28.0, 72.0, "上", ControlId::TrashScroll(-1), false);
-                self.button(484.0, footer + 28.0, 72.0, "下", ControlId::TrashScroll(1), false);
-                self.button(564.0, footer + 28.0, 96.0, copy::TRASH_DONE, ControlId::TrashDismiss, true);
-                if self.shell.can_reconcile() {
-                    self.button(668.0, footer + 28.0, 130.0, "重试核对磁盘", ControlId::ReconcileLibrary, false);
-                }
+                let restored = trash.recorded.iter().filter(|item| item.restored).count();
+                let remaining = trash.recorded.len().saturating_sub(restored);
+                self.text(left, 118.0, format!("已暂存 {} 个 · 已放回 {restored} 个 · 待放回/核对 {remaining} 个", trash.moved_files), 18.0, TEXT);
+                let mut lines = trash.result_lines.clone();
+                lines.extend(trash.restore_lines.clone());
+                if trash.moved_files == 0 { lines.insert(0, copy::TRASH_NOTHING_MOVED.to_string()); }
+                self.scroll_lines(left, 154.0, inner, footer - 8.0, trash.list_offset, &lines);
+                self.styled_button(left, footer + 30.0, 110.0, copy::TRASH_RESTORE, ControlId::TrashRestore, if remaining > 0 { ButtonStyle::Standard } else { ButtonStyle::Disabled });
+                self.styled_button(left + 118.0, footer + 30.0, 130.0, "打开保护目录", ControlId::TrashOpenProtect, if !trash.protect_dir.is_empty() && std::path::Path::new(&trash.protect_dir).is_dir() { ButtonStyle::Standard } else { ButtonStyle::Disabled });
+                self.button(left + 256.0, footer + 30.0, 56.0, "上", ControlId::TrashScroll(-1), false);
+                self.button(left + 320.0, footer + 30.0, 56.0, "下", ControlId::TrashScroll(1), false);
+                if self.shell.can_reconcile() { self.button(left + inner - 240.0, footer + 30.0, 140.0, "重试核对磁盘", ControlId::ReconcileLibrary, false); }
+                self.button(left + inner - 92.0, footer + 30.0, 92.0, copy::TRASH_DONE, ControlId::TrashDismiss, true);
             }
         }
     }
 
     fn recovery(&mut self) {
-        self.fill(120.0, 48.0, self.metrics.width - 240.0, self.metrics.height - 96.0, SURFACE);
-        self.text(148.0, 64.0, "未完成的保护记录", 20.0, TEXT);
-        self.text(148.0, 96.0, "启动时只对账，不自动续删。下面的按钮只放回下一份暂存原件，不消耗回收站副本。", 14.0, SECONDARY);
-        let lines = self.shell.recovery_lines.clone();
-        self.scroll_lines(148.0, 124.0, self.metrics.width - 296.0, self.metrics.height - 168.0, self.shell.recovery_offset, &lines);
+        let width = (self.metrics.width - 80.0).min(1000.0);
+        let left = (self.metrics.width - width) / 2.0 + 24.0;
+        self.fill(left - 24.0, 32.0, width, self.metrics.height - 64.0, SURFACE);
+        self.text(left, 50.0, "保护记录 · 启动对账", 22.0, TEXT);
+        self.bounded_text(left, 88.0, "启动时只对账。每次显式放回一份暂存原件，回收站副本保留，无自动续删。", 14.0, SECONDARY, Some(width - 48.0));
+        self.scroll_lines(left, 128.0, width - 48.0, self.metrics.height - 122.0, self.shell.recovery_offset, &self.shell.recovery_lines);
         let footer = self.metrics.height - 90.0;
-        self.button(148.0, footer, 88.0, copy::CLOSE, ControlId::CancelDialog, false);
-        self.button(248.0, footer, 72.0, "上", ControlId::TrashScroll(-1), false);
-        self.button(328.0, footer, 72.0, "下", ControlId::TrashScroll(1), false);
-        self.button(412.0, footer, 180.0, "放回下一份暂存原件", ControlId::TrashRetry, false);
+        self.button(left, footer, 88.0, copy::CLOSE, ControlId::CancelDialog, false);
+        self.button(left + 98.0, footer, 64.0, "上", ControlId::TrashScroll(-1), false);
+        self.button(left + 172.0, footer, 64.0, "下", ControlId::TrashScroll(1), false);
+        let pending = self.shell.recovery_lines.iter().any(|line| line.starts_with("未完成") && (line.contains("阶段 staged ") || line.contains("阶段 restore_intent ") || line.contains("原件已按身份和校验在保护目录")));
+        self.styled_button(left + width - 268.0, footer, 220.0, "放回下一份暂存原件", ControlId::TrashRetry, if pending { ButtonStyle::Standard } else { ButtonStyle::Disabled });
     }
 
     fn scroll_lines(&mut self, x: f64, y: f64, width: f64, bottom: f64, offset: usize, lines: &[String]) {
@@ -1008,40 +1007,6 @@ impl Pen<'_> {
             }
             self.bounded_text(x, cursor, line, 14.0, TEXT, Some(width));
             cursor += row;
-        }
-    }
-
-    fn scroll_block(
-        &mut self,
-        x: f64,
-        y: f64,
-        width: f64,
-        bottom: f64,
-        offset: usize,
-        rows: &[(String, String, String)],
-        actions: bool,
-    ) {
-        let row_h = 58.0;
-        let visible = ((bottom - y) / row_h).floor().max(1.0) as usize;
-        self.list.scroll_limit = rows.len().saturating_sub(visible);
-        let offset = offset.min(self.list.scroll_limit);
-        let mut cursor = y;
-        for (label, photo_id, full) in rows.iter().skip(offset).take(visible) {
-            if cursor + 36.0 > bottom {
-                break;
-            }
-            let shown = if label.chars().count() > 42 {
-                format!("{}…", label.chars().take(42).collect::<String>())
-            } else {
-                label.clone()
-            };
-            if actions {
-                self.button(x, cursor, (width - 210.0).max(180.0), &shown, ControlId::TrashToggle(photo_id.clone()), false);
-                self.button(x + width - 200.0, cursor, 64.0, "全文", ControlId::TrashShowFull(full.clone()), false);
-                self.button(x + width - 128.0, cursor, 64.0, "复核", ControlId::TrashReview(photo_id.clone()), false);
-                self.button(x + width - 56.0, cursor, 56.0, "取消", ControlId::TrashClear(photo_id.clone()), false);
-            }
-            cursor += row_h;
         }
     }
 

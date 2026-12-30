@@ -343,6 +343,7 @@ impl App {
         if frame.size != (self.desktop.width(), self.desktop.height()) || frame.busy || frame.waiting_for_present { return None; }
         let list = &frame.list;
         if let Some(hit) = list.active_hits().iter().rev().find(|hit| contains(hit.x, hit.y, hit.width, hit.height, x, y)) {
+            if hit.id == crate::session::ControlId::Back && list.buttons.iter().any(|button| button.style == ButtonStyle::Disabled && contains(button.hit.x, button.hit.y, button.hit.width, button.hit.height, x, y)) { return None; }
             return Some(PointerTarget::Control(hit.id.clone()));
         }
         if !frame.modal {
@@ -868,12 +869,13 @@ fn draw_button(pixels: &mut [u8], width: u32, height: u32, scale: f64, button: &
         ButtonStyle::Quiet => (BACKGROUND, BACKGROUND),
         ButtonStyle::Primary => (if button.hovered { Srgb::rgb(0x105BD4) } else { ACCENT }, ACCENT),
         ButtonStyle::Selected => (SELECTED, ACCENT),
+        ButtonStyle::Destructive => (if button.hovered { Srgb::rgb(0xA32121) } else { crate::theme::DELETE_TEXT }, crate::theme::DELETE_TEXT),
         ButtonStyle::Danger => (if button.hovered { Srgb::rgb(0xFFE4E3) } else { Srgb::rgb(0xFFF2F1) }, Srgb::rgb(0xE39B9B)),
         ButtonStyle::Disabled => (BACKGROUND, DIVIDER),
         ButtonStyle::Card | ButtonStyle::DropZone => (if button.hovered { SELECTED } else { SURFACE }, if button.hovered { ACCENT } else { DIVIDER }),
         ButtonStyle::Standard => (if button.hovered { BACKGROUND } else { SURFACE }, if button.hovered { Srgb::rgb(0xA8B2C2) } else { DIVIDER }),
     };
-    let fill = if button.pressed { if button.style == ButtonStyle::Primary { Srgb::rgb(0x0D4DAF) } else { Srgb::rgb(0xD6E0F0) } } else { fill };
+    let fill = if button.pressed { if button.style == ButtonStyle::Primary { Srgb::rgb(0x0D4DAF) } else if button.style == ButtonStyle::Destructive { Srgb::rgb(0x862020) } else { Srgb::rgb(0xD6E0F0) } } else { fill };
     let hit = &button.hit;
     let (x, y, w, h) = (hit.x * scale, hit.y * scale, hit.width * scale, hit.height * scale);
     let radius = if matches!(button.style, ButtonStyle::Card | ButtonStyle::DropZone) { 14.0 } else { 8.0 } * scale;
