@@ -1,10 +1,10 @@
-# version: 1.1
+# version: 1.2
 # author: wilbur
-# decription: pickpick-app 包清单
+# decription: pickpick-app 包清单，V1.1 版本资源
 
 [package]
 name = "pickpick-app"
-version = "1.0.0"
+version = "1.1.0"
 edition = "2021"
 description = "pickpick Windows 窗口入口"
 publish = false
