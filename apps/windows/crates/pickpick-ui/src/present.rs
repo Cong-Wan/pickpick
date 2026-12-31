@@ -1,8 +1,13 @@
-// version: 1.0
+// version: 1.1
 // author: wilbur
-// decription: 把会话画成矩形、文字和画布指令
+// decription: 把会话画成首页、日期分组、恢复弹窗与画布指令
 
 //! 布局用 DIP。直方图用画布显示区域的左上角加 12，不跟窗口左上角，也不跟放大后的图像。
+
+#[path = "gallery.rs"]
+mod gallery;
+#[path = "library.rs"]
+mod library;
 
 use pickpick_core::{AppRoute, GroupKind, GroupingSource};
 use pickpick_rules::{
@@ -24,6 +29,7 @@ pub struct RectCmd {
     pub width: f64,
     pub height: f64,
     pub color: Srgb,
+    pub radius: f64,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -35,6 +41,8 @@ pub struct TextCmd {
     pub color: Srgb,
     pub max_width: Option<f64>,
     pub centered: bool,
+    pub bold: bool,
+    pub suffix: Option<(String, f32)>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -48,7 +56,8 @@ pub struct HitCmd {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum IconKind {
-    Brand,
+    Brand, Prints, Keyboard, Folder, Shield, Key, Close, Info, Eye, List,
+    Back, Next, Stack, Photo, Calendar, Check, Heart, Bin,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -58,6 +67,7 @@ pub struct IconCmd {
     pub y: f64,
     pub size: f64,
     pub color: Srgb,
+    pub overlay: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -72,6 +82,11 @@ pub enum ButtonStyle {
     Checkbox { checked: bool, locked: bool },
     Card,
     DropZone,
+    Folder,
+    Close,
+    Day(bool),
+    Tile(bool),
+    Segment(bool),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -112,11 +127,13 @@ pub struct ThumbnailCmd {
     pub sparse: bool,
     pub overlay: bool,
     pub value: Option<Thumbnail>,
+    pub clip: Option<RectCmd>,
 }
 
 #[derive(Clone, Debug)]
 pub struct DisplayList {
     pub rects: Vec<RectCmd>,
+    pub decals: Vec<RectCmd>,
     pub buttons: Vec<ButtonCmd>,
     pub overlay_buttons: Vec<ButtonCmd>,
     pub sheet_buttons: Vec<ButtonCmd>,
@@ -153,7 +170,7 @@ pub struct ReviewThumbCmd {
 
 impl DisplayList {
     pub fn same_overlay(&self, other: &Self) -> bool {
-        self.rects == other.rects && self.holes == other.holes
+        self.rects == other.rects && self.holes == other.holes && self.decals == other.decals
             && self.buttons == other.buttons && self.overlay_buttons == other.overlay_buttons && self.sheet_buttons == other.sheet_buttons
             && self.histograms == other.histograms && self.icons == other.icons && self.texts == other.texts
             && self.overlay_rects == other.overlay_rects && self.overlay_texts == other.overlay_texts
@@ -187,6 +204,7 @@ pub fn present(shell: &Shell, width: f64, height: f64) -> DisplayList {
         metrics,
         list: DisplayList {
             rects: Vec::new(),
+            decals: Vec::new(),
             buttons: Vec::new(),
             overlay_buttons: Vec::new(),
             sheet_buttons: Vec::new(),
@@ -219,12 +237,12 @@ pub fn present(shell: &Shell, width: f64, height: f64) -> DisplayList {
     for (index, surface) in surfaces.iter().copied().enumerate() {
         pen.overlay = index > 0;
         if pen.overlay {
-            // The modal may cut through a background label at either edge of the panel.
-            pen.fill(0.0, 0.0, width, height, Srgb::rgb(0xDDE2E9));
+            let tint = if surface == Surface::OpenMode { 0xC5C9CE } else { 0xDDE2E9 };
+            pen.fill(0.0, 0.0, width, height, Srgb::rgb(tint));
         }
         match surface {
             Surface::Home => pen.home(),
-            Surface::OpenMode => pen.open_mode(),
+            Surface::OpenMode => pen.mode(),
             Surface::Analysis => pen.analysis(),
             Surface::Preview => pen.preview(),
             Surface::DateGroups => pen.groups(),
@@ -264,13 +282,18 @@ pub fn present(shell: &Shell, width: f64, height: f64) -> DisplayList {
                 text_top = 64.0 + fitted.1 + 12.0;
             }
         } else {
-            pen.text(48.0, 28.0, "全文", 20.0, TEXT);
+            let title = if shell.dialog == Some(pickpick_core::AppDialog::Recovery) {
+                if shell.full_text.as_ref() == Some(&shell.recovery.original) { "原件放回位置" } else { "本机恢复记录" }
+            } else { "全文" };
+            pen.text(48.0, 28.0, title, 20.0, TEXT);
         }
         let lines = vec![shell.full_text.clone().unwrap_or_default()];
         pen.scroll_lines(48.0, text_top, width - 96.0, height - 120.0, shell.full_offset, &lines);
         pen.button(48.0, height - 72.0, 88.0, copy::CLOSE, ControlId::CancelDialog, false);
-        pen.button(148.0, height - 72.0, 72.0, "上", ControlId::TrashScroll(-1), false);
-        pen.button(228.0, height - 72.0, 72.0, "下", ControlId::TrashScroll(1), false);
+        if pen.list.scroll_limit > 0 {
+            pen.button(148.0, height - 72.0, 72.0, "上", ControlId::TrashScroll(-1), false);
+            pen.button(228.0, height - 72.0, 72.0, "下", ControlId::TrashScroll(1), false);
+        }
         if let Some(notice) = &shell.notice {
             pen.bounded_text(320.0, height - 64.0, notice.clone(), 14.0, DELETE_TEXT, Some(width - 348.0));
         }
@@ -283,7 +306,7 @@ pub fn present(shell: &Shell, width: f64, height: f64) -> DisplayList {
                 if shell.route == AppRoute::Review {
                     // The review header owns the notice beneath its title.
                 } else {
-                    pen.bounded_text(120.0, 30.0, notice.clone(), 14.0, DELETE_TEXT, Some(width - 492.0));
+                    pen.bounded_text(56.0, 30.0, notice.clone(), 13.0, DELETE_TEXT, Some(width / 2.0 - 190.0));
                 }
             } else if shell.dialog.is_none() && shell.route == AppRoute::Home {
                 pen.center_text(28.0, height - 78.0, width - 56.0, notice.clone(), 14.0, SECONDARY);
@@ -340,7 +363,11 @@ fn wrap_lines(lines: &[String], width: f64) -> Vec<String> {
 
 impl Pen<'_> {
     fn fill(&mut self, x: f64, y: f64, width: f64, height: f64, color: Srgb) {
-        let rect = RectCmd { x, y, width, height, color };
+        self.round(x, y, width, height, 0.0, color);
+    }
+
+    fn round(&mut self, x: f64, y: f64, width: f64, height: f64, radius: f64, color: Srgb) {
+        let rect = RectCmd { x, y, width, height, radius, color };
         if self.sheet {
             self.list.sheet_rects.push(rect);
         } else if self.overlay {
@@ -363,6 +390,8 @@ impl Pen<'_> {
             color,
             max_width,
             centered: false,
+            bold: false,
+            suffix: None,
         };
         if self.sheet {
             self.list.sheet_texts.push(text);
@@ -416,7 +445,7 @@ impl Pen<'_> {
             ButtonStyle::Disabled => SECONDARY,
             _ => TEXT,
         };
-        texts.push(TextCmd { x: x + 8.0, y: y + 8.0, text: label.to_string(), size: 16.0, color, max_width: Some(width - 16.0), centered: true });
+        texts.push(TextCmd { x: x + 8.0, y: y + 8.0, text: label.to_string(), size: 16.0, color, max_width: Some(width - 16.0), centered: true, bold: false, suffix: None });
     }
 
     fn card(&mut self, x: f64, y: f64, width: f64, height: f64, id: ControlId, style: ButtonStyle) {
@@ -433,8 +462,8 @@ impl Pen<'_> {
     }
 
     fn progress_bar(&mut self, x: f64, y: f64, width: f64, fraction: f64) {
-        self.fill(x, y, width, 5.0, DIVIDER);
-        if fraction > 0.0 { self.fill(x, y, width * fraction.clamp(0.0, 1.0), 5.0, ACCENT); }
+        self.round(x, y, width, 5.0, 2.5, DIVIDER);
+        if fraction > 0.0 { self.round(x, y, width * fraction.clamp(0.0, 1.0), 5.0, 2.5, ACCENT); }
     }
 
     fn thumbnail(&mut self, photo_id: &str, x: f64, y: f64, width: f64, height: f64, selected: bool) {
@@ -444,12 +473,23 @@ impl Pen<'_> {
     fn thumbnail_with_fill(&mut self, photo_id: &str, x: f64, y: f64, width: f64, height: f64, selected: bool, sparse: bool) {
         let Some(key) = self.shell.thumbnail_key(photo_id) else { return; };
         let value = self.shell.thumbnail(&key).cloned();
-        self.fill(x, y, width, height, if selected { ACCENT } else { CANVAS });
-        if selected && !matches!(value, Some(Ok(_))) {
+        let gallery = self.shell.route == AppRoute::Groups && !self.overlay;
+        let inset = if gallery { 0.0 } else { 2.0 };
+        if !gallery { self.fill(x, y, width, height, if selected { ACCENT } else { CANVAS }); }
+        if selected && !gallery && !matches!(value, Some(Ok(_))) {
             self.fill(x + 2.0, y + 2.0, width - 4.0, height - 4.0, CANVAS);
         }
-        self.list.thumbnails.push(ThumbnailCmd { key: key.clone(), x: x + 2.0, y: y + 2.0, width: width - 4.0, height: height - 4.0, selected, sparse, overlay: self.overlay, value: value.clone() });
+        let clip = self.list.buttons.last().filter(|_| gallery).map(|button| {
+            let hit = &button.hit;
+            if matches!(button.style, ButtonStyle::Day(_)) {
+                RectCmd { x, y, width, height, radius: 6.0, color: CANVAS }
+            } else {
+                RectCmd { x: hit.x + 1.0, y: hit.y + 1.0, width: hit.width - 2.0, height: hit.height - 2.0, radius: 12.0, color: CANVAS }
+            }
+        });
+        self.list.thumbnails.push(ThumbnailCmd { key: key.clone(), x: x + inset, y: y + inset, width: width - inset * 2.0, height: height - inset * 2.0, selected, sparse, overlay: self.overlay, value: value.clone(), clip });
         match value {
+            None if gallery => {}
             None => self.bounded_text(x + 4.0, y + 4.0, "载入…", 12.0, TEXT, Some(width - 8.0)),
             Some(Err(reason)) => {
                 self.bounded_text(x + 4.0, y + 2.0, reason, 12.0, DELETE_TEXT, Some(width - 8.0));
@@ -466,7 +506,7 @@ impl Pen<'_> {
         let (width, height) = (self.metrics.width, self.metrics.height);
         let (x, y) = ((width - 420.0) / 2.0, (height - 248.0) / 2.0);
         self.fill(0.0, 0.0, width, height, Srgb::rgb(0xDDE2E9));
-        self.fill(x, y, 420.0, 248.0, SURFACE);
+        self.round(x, y, 420.0, 248.0, 20.0, SURFACE);
         self.center_text(x + 28.0, y + 26.0, 364.0, progress.stage, 20.0, TEXT);
         self.center_text(x + 28.0, y + 60.0, 364.0, &progress.folder, 14.0, SECONDARY);
         let done = progress.done;
@@ -481,100 +521,6 @@ impl Pen<'_> {
         let seconds = progress.started.elapsed().as_secs_f64();
         self.center_text(x + 28.0, y + 151.0, 364.0, format!("已用时 {seconds:.1} 秒 · 可按 Esc 取消"), 14.0, SECONDARY);
         self.button(x + 156.0, y + 186.0, 108.0, "取消", ControlId::CancelDialog, false);
-    }
-
-    fn home(&mut self) {
-        let width = self.metrics.width;
-        let height = self.metrics.height;
-        let header = if self.metrics.short() { 54.0 } else { 64.0 };
-        self.fill(0.0, 0.0, width, header, SURFACE);
-        self.list.icons.push(IconCmd { kind: IconKind::Brand, x: 20.0, y: (header - 36.0) / 2.0, size: 36.0, color: ACCENT });
-        self.text(60.0, (header - 28.0) / 2.0, copy::APP_NAME, 22.0, TEXT);
-        if let Some(manifest) = &self.shell.manifest {
-            self.button(width - 430.0, 12.0, 300.0, &copy::resume_title(&manifest.name), ControlId::ResumeLibrary, false);
-        }
-        self.button(width - 120.0, 12.0, 92.0, copy::SHORTCUTS, ControlId::Help, false);
-        let zone_w = (width - 60.0).min(940.0);
-        let zone_x = (width - zone_w) / 2.0;
-        let zone_h = if self.metrics.short() { 320.0 } else { (height * 0.465).clamp(360.0, 450.0) };
-        let zone_y = (height - zone_h) / 2.0;
-        self.card(zone_x, zone_y, zone_w, zone_h, ControlId::OpenFolder, ButtonStyle::DropZone);
-        let art = if self.metrics.short() { 96.0 } else { 128.0 };
-        let art_y = zone_y + (zone_h - art - 148.0) / 2.0;
-        self.list.icons.push(IconCmd { kind: IconKind::Brand, x: (width - art) / 2.0, y: art_y, size: art, color: ACCENT });
-        let title_y = art_y + art + 14.0;
-        self.center_text(zone_x, title_y, zone_w, copy::DROP_TITLE, 26.0, TEXT);
-        self.center_text(zone_x, title_y + 40.0, zone_w, copy::DROP_DETAIL, 14.0, SECONDARY);
-        self.button(width / 2.0 - 125.0, title_y + 78.0, 250.0, &format!("{}   Ctrl+O", copy::CHOOSE_FOLDER), ControlId::OpenFolder, true);
-        self.text(28.0, height - 36.0, copy::SAFETY_CONFIRMED, 14.0, SECONDARY);
-        self.text(width - 146.0, height - 36.0, copy::version(), 14.0, SECONDARY);
-    }
-
-    fn open_mode(&mut self) {
-        let manifest = self.shell.candidate.as_ref().or(self.shell.manifest.as_ref());
-        let warnings = manifest.map(|m| m.warnings.as_slice()).unwrap_or_default();
-        let panel_w = 474.0;
-        let panel_h = if warnings.is_empty() { 380.0 } else { 548.0 };
-        let x = (self.metrics.width - panel_w) / 2.0;
-        let y = (self.metrics.height - panel_h) / 2.0;
-        let inner = panel_w - 48.0;
-        self.fill(x, y, panel_w, panel_h, SURFACE);
-        self.text(x + 24.0, y + 22.0, copy::MODE_TITLE, 22.0, TEXT);
-        self.button(x + panel_w - 94.0, y + 18.0, 70.0, copy::CLOSE, ControlId::CancelDialog, false);
-        if let Some(manifest) = manifest {
-            self.bounded_text(x + 24.0, y + 66.0, manifest.name.clone(), 14.0, SECONDARY, Some(inner - 120.0));
-            self.text(x + panel_w - 142.0, y + 66.0, copy::photo_count(manifest.photos.len()), 14.0, SECONDARY);
-            if manifest.is_sample() { self.text(x + 24.0, y + 88.0, copy::SAMPLE_GROUPING, 14.0, ACCENT); }
-        }
-        let mut top = y + 116.0;
-        if !warnings.is_empty() {
-            self.fill(x + 24.0, top, inner, 148.0, BACKGROUND);
-            self.text(x + 36.0, top + 9.0, format!("{} 项导入警告 · 滚动查看", warnings.len()), 14.0, DELETE_TEXT);
-            let lines = warnings.iter().map(|warning| format!("{}  ·  {}", warning.name, warning.reason)).collect::<Vec<_>>();
-            self.scroll_lines(x + 36.0, top + 34.0, inner - 24.0, top + 140.0, self.shell.mode_offset, &lines);
-            top += 168.0;
-        }
-        for (index, (symbol, title, detail, id)) in [("◉", copy::PREVIEW_TITLE, copy::PREVIEW_DETAIL, ControlId::ChoosePreview), ("✓", copy::PICK_TITLE, copy::PICK_DETAIL, ControlId::ChoosePick)].into_iter().enumerate() {
-            let row_y = top + index as f64 * 90.0;
-            self.card(x + 24.0, row_y, inner, 78.0, id, if self.shell.busy { ButtonStyle::Disabled } else { ButtonStyle::Card });
-            self.text(x + 42.0, row_y + 14.0, symbol, 28.0, ACCENT);
-            self.text(x + 92.0, row_y + 12.0, title, 18.0, TEXT);
-            for (line, text) in wrap_lines(&[detail.to_string()], inner - 82.0).into_iter().take(2).enumerate() {
-                self.bounded_text(x + 92.0, row_y + 36.0 + line as f64 * 19.0, text, 14.0, SECONDARY, Some(inner - 82.0));
-            }
-        }
-        self.bounded_text(x + 24.0, y + panel_h - 48.0, copy::MODE_NOTE, 14.0, SECONDARY, Some(inner));
-    }
-
-    fn analysis(&mut self) {
-        let width = 600.0_f64.min(self.metrics.width - 80.0);
-        let x = (self.metrics.width - width) / 2.0;
-        let y = (self.metrics.height - 450.0) / 2.0;
-        if let Some(failure) = &self.shell.failure {
-            let title = if self.shell.stale_notice().is_some() { "图库已暂停，等待磁盘核对" } else { copy::ANALYSIS_FAILED };
-            self.center_text(x, y + 20.0, width, title, 24.0, DELETE_TEXT);
-            if let Some(manifest) = &self.shell.manifest { self.center_text(x, y + 62.0, width, manifest.name.clone(), 14.0, SECONDARY); }
-            self.fill(x, y + 96.0, width, 190.0, SURFACE);
-            self.scroll_lines(x + 16.0, y + 112.0, width - 32.0, y + 272.0, 0, std::slice::from_ref(&failure.message));
-            self.button(x, y + 302.0, 110.0, "查看详情", ControlId::TrashShowFull(failure.message.clone()), false);
-            if self.shell.stale_notice().is_none() { self.button(x, y + 356.0, 96.0, copy::BACK, ControlId::Back, false); }
-            if failure.input_changed { self.button(x + 120.0, y + 356.0, 120.0, copy::REIMPORT, ControlId::Reimport, false); }
-            if self.shell.can_reconcile() {
-                self.button(x + width - 148.0, y + 356.0, 148.0, "重新核对磁盘", ControlId::ReconcileLibrary, true);
-            } else if self.shell.stale_notice().is_none() {
-                self.button(x + width - 96.0, y + 356.0, 96.0, copy::RETRY, ControlId::RetryAnalysis, true);
-            }
-            return;
-        }
-        self.center_text(x, y + 20.0, width, copy::ANALYSIS_TITLE, 24.0, TEXT);
-        let total = self.shell.manifest.as_ref().map_or(0, |manifest| manifest.photos.len());
-        if let Some(manifest) = &self.shell.manifest { self.center_text(x, y + 64.0, width, format!("{} · {}", manifest.name, copy::photo_count(total)), 14.0, SECONDARY); }
-        self.text(x, y + 120.0, format!("已提取特征  {} / {total}", self.shell.analysis_photos), 16.0, TEXT);
-        self.progress_bar(x, y + 150.0, width, self.shell.analysis_photos as f64 / total.max(1) as f64);
-        self.text(x, y + 190.0, format!("比较相似照片  {} / {}", self.shell.analysis_compared, self.shell.analysis_pairs), 16.0, TEXT);
-        if self.shell.analysis_pairs > 0 { self.progress_bar(x, y + 220.0, width, self.shell.analysis_compared as f64 / self.shell.analysis_pairs as f64); }
-        self.text(x, y + 250.0, format!("已处理日期 {} · 本阶段已用 {} 秒", self.shell.analysis_days, self.shell.analysis_elapsed()), 14.0, SECONDARY);
-        self.button(x + width / 2.0 - 60.0, y + 310.0, 120.0, copy::CANCEL_ANALYSIS, ControlId::CancelAnalysis, false);
     }
 
     fn preview(&mut self) {
@@ -611,139 +557,6 @@ impl Pen<'_> {
         let like = self.shell.viewer.photo_id.as_ref().is_some_and(|id| self.shell.reviews.photo(id).liked);
         self.styled_button(self.metrics.width / 2.0 - 78.0, y, 156.0, if like { "♥ 已喜欢 · 空格" } else { "♡ 喜欢 · 空格" }, ControlId::ToggleLike, if like { ButtonStyle::Selected } else { ButtonStyle::Standard });
         self.zoom_tools((self.metrics.width - 456.0) / 2.0, self.metrics.header_height() + 8.0);
-    }
-
-    fn groups(&mut self) {
-        self.chrome(false);
-        let narrow = self.metrics.narrow();
-        let sidebar = library_sidebar_width(narrow);
-        let header = self.metrics.header_height();
-        self.fill(0.0, header, sidebar, self.metrics.height - header, SURFACE);
-        let view = GroupViewport::new(self.metrics);
-        let Some(snapshot) = &self.shell.snapshot else { return; };
-        self.text(16.0, header + 16.0, format!("{} · {} 天", copy::DATES, snapshot.days.len()), 14.0, TEXT);
-        let total = self.shell.reviews.counts(&self.shell.preview_order());
-        let foot = self.metrics.height - 118.0;
-        self.text(16.0, foot, "图库进度", 14.0, TEXT);
-        self.text(16.0, foot + 24.0, format!("已处理 {} / {} 张", total.processed(), total.total), 14.0, SECONDARY);
-        self.progress_bar(16.0, foot + 48.0, sidebar - 32.0, total.processed() as f64 / total.total.max(1) as f64);
-        self.bounded_text(16.0, foot + 66.0, if self.shell.is_sample() { "示例仅演示标记" } else { "标记不移动原片" }, 14.0, SECONDARY, Some(sidebar - 32.0));
-        let content_x = sidebar + 24.0;
-        let content_w = library_content_width(self.metrics.width);
-        if snapshot.days.is_empty() {
-            self.center_text(content_x, header + 100.0, content_w, "图库中已没有照片", 22.0, TEXT);
-            self.center_text(content_x, header + 142.0, content_w, "可在本次结果中放回原件。", 14.0, SECONDARY);
-            return;
-        }
-        let offset = self.shell.date_offset.min(snapshot.days.len().saturating_sub(view.date_rows));
-        let cover = pickpick_rules::library_cover_side(narrow);
-        let mut y = header + 44.0;
-        for day in snapshot.days.iter().skip(offset).take(view.date_rows) {
-            let selected = self.shell.selected_day.as_deref() == Some(day.day_key.as_str());
-            let counts = self.shell.reviews.counts(&day.ordered_ids);
-            self.fill(8.0, y, sidebar - 16.0, view.date_row_height - 4.0, if selected { SELECTED } else { SURFACE });
-            self.push_hit(HitCmd { x: 8.0, y, width: sidebar - 16.0, height: view.date_row_height - 4.0, id: ControlId::SelectDay(day.day_key.clone()) });
-            if let Some(id) = day.ordered_ids.first() { self.thumbnail(id, 12.0, y + 6.0, cover, cover, selected); }
-            let name_x = 20.0 + cover;
-            self.bounded_text(name_x, y + 5.0, if day.day_key.is_empty() { copy::UNKNOWN_DAY.to_string() } else { day.day_key.replace('-', ".") }, 14.0, if selected { ACCENT } else { TEXT }, Some(sidebar - name_x - 8.0));
-            self.bounded_text(name_x, y + 26.0, if counts.pending() == 0 { format!("{} 张 · 已完成", counts.total) } else { format!("{} 张 · 待选 {}", counts.total, counts.pending()) }, 14.0, SECONDARY, Some(sidebar - name_x - 8.0));
-            y += view.date_row_height;
-        }
-        let Some(day) = snapshot.days.iter().find(|day| Some(&day.day_key) == self.shell.selected_day.as_ref()) else { return; };
-        let counts = self.shell.reviews.counts(&day.ordered_ids);
-        let groups = day.groups();
-        self.text(content_x, header + 12.0, copy::day_heading(&day.day_key), 22.0, TEXT);
-        self.text(content_x, header + 44.0, format!("共 {} 张照片 · {} 个分组", counts.total, groups.len()), 14.0, SECONDARY);
-        self.text(content_x, header + 68.0, format!("保留 {}    喜欢 {}    待删除 {}", counts.kept, counts.liked, counts.deleted), 14.0, SECONDARY);
-        let note = grouping_note(snapshot.source == GroupingSource::Sample, snapshot.source == GroupingSource::DateOnly, &day.day_key);
-        self.bounded_text(content_x, header + 92.0, format!("当日分析 · {note}"), 14.0, TEXT, Some(content_w - 170.0));
-        if !day.failures.is_empty() {
-            let names = self.shell.manifest.iter().flat_map(|manifest| manifest.photos.iter()).map(|photo| (photo.id.as_str(), photo.files.first().map_or(photo.display_name.as_str(), |file| file.relative_name.as_str()))).collect::<std::collections::HashMap<_, _>>();
-            let details = day.failures.iter().enumerate().map(|(index, failure)| {
-                let name = names.get(failure.photo_id.as_str()).copied().unwrap_or("未匹配照片");
-                format!("{}. {name} · {}", index + 1, failure.reason)
-            }).collect::<Vec<_>>().join("\n");
-            self.styled_button(content_x + content_w - 156.0, header + 82.0, 156.0, &format!("{} 张失败 · 详情", day.failures.len()), ControlId::TrashShowFull(details), ButtonStyle::Danger);
-        }
-        let residual = day.ordered_ids.iter().filter(|id| self.shell.is_residual(id)).count();
-        let trash_label = if self.shell.is_sample() { format!("待删除 {} · 示例", counts.deleted) } else if residual > 0 { format!("待删除 {} · 残留 {residual}", counts.deleted) } else { format!("待删除 {}", counts.deleted) };
-        let enabled = !self.shell.is_sample() && (counts.deleted > 0 || residual > 0);
-        self.styled_button(content_x + content_w - 210.0, header + 14.0, 210.0, &trash_label, ControlId::TrashOpen, if enabled { ButtonStyle::Standard } else { ButtonStyle::Disabled });
-        let normal = day.normal_group.is_some();
-        let total_rows = view.rows(groups.len(), normal);
-        let last = view.last_offset(total_rows, normal);
-        let offset = self.shell.group_offset.min(last);
-        if last > 0 {
-            let track = self.metrics.height - view.card_top - 8.0;
-            let thumb = (track * view.visible_rows(offset, total_rows, normal) as f64 / total_rows as f64).max(28.0);
-            let top = view.card_top + (track - thumb) * offset as f64 / last as f64;
-            self.fill(content_x + content_w + 9.0, view.card_top, 5.0, track, DIVIDER);
-            self.fill(content_x + content_w + 9.0, top, 5.0, thumb, SECONDARY);
-        }
-        let card_w = similar_card_width(content_w, day.similar_groups.len(), narrow);
-        if !normal || day.similar_groups.is_empty() {
-            let label = format!("{} · 无", if !normal { copy::NORMAL_PHOTOS } else { copy::SIMILAR_PHOTOS });
-            self.bounded_text(content_x + content_w - 160.0, view.card_top, label, 14.0, SECONDARY, Some(160.0));
-        }
-        for (index, group) in groups.iter().enumerate() {
-            let row = view.row_for(index, normal);
-            if row < offset { continue; }
-            let row_y = view.row_y(row, offset, normal);
-            if row_y >= self.metrics.height { break; }
-            let first = index == 0 || (normal && index == 1);
-            if first {
-                let kind = pages::group_kind_label(group.kind);
-                let title = if group.kind == GroupKind::Normal { format!("{kind} · {} 张", group.member_ids.len()) } else { format!("{kind} · {} 组", day.similar_groups.len()) };
-                self.text(content_x, row_y, title, 16.0, TEXT);
-            }
-            let y = row_y + if row <= usize::from(normal) { 26.0 } else { 0.0 };
-            if y >= self.metrics.height { break; }
-            let (x, width, image_h, label) = if group.kind == GroupKind::Normal {
-                (content_x, content_w, normal_card_height(self.metrics.height), copy::NORMAL_PHOTOS.to_string())
-            } else {
-                let similar = index - usize::from(normal);
-                (content_x + (similar % view.columns) as f64 * (card_w + similar_grid_gap(narrow)), card_w, similar_collage_height(self.metrics.height), format!("相似组 {:02}", similar + 1))
-            };
-            let height = view.row_height(row, normal);
-            self.fill(x, y, width, height, if self.shell.group_focus == Some(index) { SELECTED } else { SURFACE });
-            self.push_hit(HitCmd { x, y, width, height: height.min(self.metrics.height - y), id: ControlId::OpenGroup(group.group_id.clone()) });
-            let image_x = x + 4.0;
-            let image_y = y + 4.0;
-            let image_w = width - 8.0;
-            let image_h = image_h - 4.0;
-            let cover = self.shell.reviews.group_review(&group.group_id).template_photo_id;
-            let mut ids = group.member_ids.clone();
-            if let Some(template) = cover.filter(|id| ids.contains(id)) { ids.retain(|id| id != &template); ids.insert(0, template); }
-            if group.kind == GroupKind::Normal {
-                let columns = normal_card_columns(image_w, ids.len());
-                let sampled = normal_card_sample_ids(&ids, columns);
-                let mut cell_x = image_x;
-                for (id, cell_w) in sampled.iter().zip(normal_card_cell_widths(image_w, columns, 1.0)) {
-                    self.thumbnail_with_fill(id, cell_x, image_y, cell_w, image_h, false, true);
-                    cell_x += cell_w + 2.0;
-                }
-            } else if ids.len() >= 3 {
-                let right_w = similar_three_right_column_width(image_w);
-                let left_w = image_w - right_w - 2.0;
-                self.thumbnail(&ids[0], image_x, image_y, left_w, image_h, false);
-                for (i, id) in ids.iter().skip(1).take(2).enumerate() {
-                    let cell_h = (image_h - 2.0) / 2.0;
-                    self.thumbnail(id, image_x + left_w + 2.0, image_y + i as f64 * (cell_h + 2.0), right_w, cell_h, false);
-                }
-            } else {
-                let count = ids.len().max(1);
-                let cell_w = (image_w - 2.0 * (count - 1) as f64) / count as f64;
-                for (i, id) in ids.iter().enumerate() { self.thumbnail(id, image_x + i as f64 * (cell_w + 2.0), image_y, cell_w, image_h, false); }
-            }
-            let group_counts = self.shell.reviews.counts(&group.member_ids);
-            let state = if group_counts.pending() == 0 { "已完成" } else if group_counts.processed() > 0 { "继续挑选" } else if group.kind == GroupKind::Similar { "开始对比" } else { "开始挑选" };
-            self.text(x + 12.0, y + height - 54.0, format!("{label} · {} 张", group_counts.total), 14.0, TEXT);
-            self.bounded_text(x + width - 92.0, y + height - 54.0, state, 14.0, if group_counts.pending() == 0 { KEEP } else { ACCENT }, Some(84.0));
-            let group_residual = group.member_ids.iter().filter(|id| self.shell.is_residual(id)).count();
-            let detail = if group_residual > 0 { format!("{group_residual} 张残留须复核") } else { group_time_range(self.shell, &group.member_ids) };
-            self.bounded_text(x + 12.0, y + height - 31.0, detail, 14.0, if group_residual > 0 { DELETE_TEXT } else { SECONDARY }, Some(width - 24.0));
-            self.progress_bar(x + 4.0, y + height - 6.0, width - 8.0, group_counts.processed() as f64 / group_counts.total.max(1) as f64);
-        }
     }
 
     fn pick(&mut self, part: PickPart) {
@@ -843,7 +656,7 @@ impl Pen<'_> {
             ("通用", ""), ("选择文件夹（首页、浏览、分组、挑选）", "Ctrl+O"), ("快捷键帮助", "?"), ("返回、关闭、处理期间取消", "Esc"),
             ("放大 / 缩小 / 适应窗口", "+  −  R"), ("旋转、放大后平移", "工具按钮 / 拖动"),
             ("浏览", ""), ("上一张 / 下一张", "←  →"), ("切换喜欢", "空格 / 双击"),
-            ("分组导航", ""), ("选择日期 / 切换分区焦点", "↑  ↓ / Tab"), ("定位组 / 打开组", "←  → / Enter"),
+            ("分组导航", ""), (copy::RETURN_HOME, "Esc"), ("选择日期 / 切换分区焦点", "↑  ↓ / Tab"), ("定位组 / 打开组", "←  → / Enter"),
         ];
         let review = [
             ("正常组", ""), (copy::MARK_DELETE, "←  A"), (copy::KEEP, "→  D"), (copy::LIKE_AND_KEEP, "空格 / 双击"),
@@ -1012,33 +825,37 @@ impl Pen<'_> {
     }
 
     fn recovery(&mut self) {
-        let width = (self.metrics.width - 80.0).min(1000.0);
-        let left = (self.metrics.width - width) / 2.0 + 24.0;
-        self.fill(left - 24.0, 32.0, width, self.metrics.height - 64.0, SURFACE);
-        self.text(left, 50.0, "保护记录 · 启动对账", 22.0, TEXT);
-        self.bounded_text(left, 88.0, "启动时只对账。每次显式放回一份暂存原件，回收站副本保留，无自动续删。", 14.0, SECONDARY, Some(width - 48.0));
-        let candidate = self.shell.recovery_candidate.as_ref();
-        let top = if let Some((token, relative)) = candidate {
-            let prefix = format!("操作 {token} ");
-            let record = self.shell.recovery_lines.iter().skip_while(|line| !line.starts_with(&prefix)).skip(1).take_while(|line| !line.starts_with("操作 ")).find(|line| line.starts_with(&format!("未完成 {relative} 阶段 ")));
-            let detail = record.map_or_else(|| format!("保护记录尾号 {}", &token[token.len().saturating_sub(8)..]), |line| line.to_string());
-            self.fill(left, 118.0, width - 48.0, 76.0, BACKGROUND);
-            self.bounded_text(left + 10.0, 128.0, format!("下一份：{relative}"), 16.0, TEXT, Some(width - 142.0));
-            let original = record.and_then(|line| line.split_once(" 原路径 ")).and_then(|(_, value)| value.split_once(" 暂存 " )).map(|(path, _)| path).unwrap_or("原路径见保护记录");
-            self.bounded_text(left + 10.0, 156.0, format!("记录尾号 {} · {original}", &token[token.len().saturating_sub(8)..]), 14.0, SECONDARY, Some(width - 142.0));
-            self.button(left + width - 128.0, 136.0, 70.0, "全文", ControlId::TrashShowFull(detail), false);
-            210.0
+        let recovery = &self.shell.recovery;
+        let height = if recovery.candidate.is_some() { 292.0 } else { 238.0 };
+        let x = (self.metrics.width - 558.0) / 2.0;
+        let y = (self.metrics.height - height) / 2.0;
+        self.round(x, y, 558.0, height, 20.0, SURFACE);
+        self.icon(IconKind::Shield, x + 27.0, y + 29.0, 23.0, ACCENT);
+        self.text(x + 59.0, y + 26.0, "原件恢复", 21.0, TEXT);
+        self.bold();
+        self.card(x + 506.0, y + 25.0, 28.0, 28.0, ControlId::CancelDialog, ButtonStyle::Close);
+        self.icon(IconKind::Close, x + 513.0, y + 32.0, 14.0, TEXT);
+        self.text(x + 28.0, y + 69.0, "本机回收照片时会暂存原件。重新安装后仍可放回，回收站中的副本会保留。", 13.0, SECONDARY);
+        let footer = y + height - 64.0;
+        if recovery.indexed {
+            self.card(x + 20.0, footer, 102.0, 36.0, ControlId::Records, ButtonStyle::Quiet);
+            self.center_text(x + 20.0, footer + 9.0, 102.0, "查看记录", 14.0, ACCENT);
+        }
+        if let Some((token, relative)) = &recovery.candidate {
+            self.round(x + 28.0, y + 105.0, 502.0, 79.0, 10.0, BACKGROUND);
+            self.bounded_text(x + 43.0, y + 118.0, relative, 16.0, TEXT, Some(367.0));
+            self.bold();
+            self.bounded_text(x + 43.0, y + 148.0, &recovery.original, 13.0, SECONDARY, Some(367.0));
+            self.button(x + 424.0, y + 127.0, 96.0, "完整路径", ControlId::TrashShowFull(recovery.original.clone()), false);
+            let id = ControlId::TrashRetry { token: token.clone(), relative: relative.clone() };
+            self.button(x + 376.0, footer, 154.0, "放回这份原件", id, true);
         } else {
-            self.text(left, 124.0, "当前没有可显式放回的暂存原件", 16.0, SECONDARY);
-            158.0
-        };
-        self.scroll_lines(left, top, width - 48.0, self.metrics.height - 122.0, self.shell.recovery_offset, &self.shell.recovery_lines);
-        let footer = self.metrics.height - 90.0;
-        self.button(left, footer, 88.0, copy::CLOSE, ControlId::CancelDialog, false);
-        self.button(left + 98.0, footer, 64.0, "上", ControlId::TrashScroll(-1), false);
-        self.button(left + 172.0, footer, 64.0, "下", ControlId::TrashScroll(1), false);
-        let id = candidate.map_or_else(|| ControlId::TrashRetry { token: String::new(), relative: String::new() }, |(token, relative)| ControlId::TrashRetry { token: token.clone(), relative: relative.clone() });
-        self.styled_button(left + width - 268.0, footer, 220.0, "放回上述暂存原件", id, if candidate.is_some() { ButtonStyle::Standard } else { ButtonStyle::Disabled });
+            self.text(x + 28.0, y + 106.0, "当前没有可放回的原件", 16.0, TEXT);
+            self.button(x + 432.0, footer, 98.0, copy::CLOSE, ControlId::CancelDialog, false);
+        }
+        if let Some(warning) = &recovery.warning {
+            self.bounded_text(x + 28.0, footer - 32.0, warning, 13.0, DELETE_TEXT, Some(502.0));
+        }
     }
 
     fn scroll_lines(&mut self, x: f64, y: f64, width: f64, bottom: f64, offset: usize, lines: &[String]) {
@@ -1058,22 +875,6 @@ impl Pen<'_> {
             self.bounded_text(x, cursor, line, 14.0, TEXT, Some(width));
             cursor += row;
         }
-    }
-
-    fn chrome(&mut self, preview: bool) {
-        let width = self.metrics.width;
-        self.fill(0.0, 0.0, width, self.metrics.header_height(), SURFACE);
-        self.fill(0.0, self.metrics.header_height() - 1.0, width, 1.0, DIVIDER);
-        self.button(12.0, 12.0, 96.0, copy::RETURN_HOME, ControlId::Back, false);
-        let pick_x = width - 360.0;
-        if let Some(manifest) = &self.shell.manifest {
-            {
-                self.bounded_text(120.0, if self.shell.notice.is_some() && self.shell.dialog.is_none() { 8.0 } else { 20.0 }, format!("{} · {}", manifest.name, copy::photo_count(manifest.photos.len())), 14.0, TEXT, Some(pick_x - 132.0));
-            }
-        }
-        self.button(pick_x, 12.0, 110.0, copy::PREVIEW_TITLE, ControlId::SwitchPreview, preview);
-        self.button(pick_x + 120.0, 12.0, 110.0, copy::PICK_TITLE, ControlId::SwitchPick, !preview);
-        self.button(width - 110.0, 12.0, 90.0, copy::SHORTCUTS, ControlId::Help, false);
     }
 
     fn review_chrome(&mut self, _comparing: bool) {
@@ -1140,6 +941,7 @@ impl Pen<'_> {
                 width: rect.2,
                 height: rect.3,
                 color: CANVAS,
+                radius: 0.0,
             });
             let (image_w, image_h) = placed_size(f64::from(texture.width), f64::from(texture.height), self.shell.canvas.rotation_degrees);
             let fit = if image_w <= 0.0 || image_h <= 0.0 {
@@ -1214,15 +1016,6 @@ impl Pen<'_> {
         format!("{source} · {state}{residual} · {name}")
     }
 
-}
-
-fn group_time_range(shell: &Shell, ids: &[String]) -> String {
-    let time = |id: &String| shell.photo(id).filter(|photo| photo.captured.year > 0).map(|photo| format!("{:02}:{:02}", photo.captured.hour, photo.captured.minute));
-    match (ids.first().and_then(time), ids.last().and_then(time)) {
-        (Some(first), Some(last)) if first != last => format!("{first} – {last}"),
-        (Some(first), _) => first,
-        _ => "拍摄时间未知".to_string(),
-    }
 }
 
 fn source_name(shell: &Shell, key: &crate::canvas::OriginalRequestKey) -> String {

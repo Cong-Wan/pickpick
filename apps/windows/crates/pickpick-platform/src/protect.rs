@@ -1,6 +1,6 @@
-// version: 1.1
+// version: 1.2
 // author: wilbur
-// decription: 副本回收、暂存原件与重启对账
+// decription: 副本回收、暂存原件与手动恢复记录
 
 //! 只把同卷副本交给 Shell。回收凭据核实并落盘后，才用已持有的原件句柄
 //! 同卷、禁止覆盖地移入保护目录。应用放回只归位这份暂存原件。
@@ -233,7 +233,7 @@ pub fn restore_one(token: &str, relative: &str, stop: StopAfter) -> ProtectFileR
 
 pub fn restore_next_staged() -> String {
     let Some(choice) = next_staged_restore() else {
-        return "没有可放回的暂存原件。启动对账不会自动续删，也不会移动回收站副本。".to_string();
+        return "没有可放回的暂存原件。回收站中的副本会保留。".to_string();
     };
     let report = restore_one(&choice.0, &choice.1, StopAfter::RunToEnd);
     format!(
@@ -242,16 +242,40 @@ pub fn restore_next_staged() -> String {
     )
 }
 
-/// Read the next eligible journal and relative file name without moving any file.
+#[derive(Default)]
+pub struct Recovery {
+    pub candidate: Option<(String, String)>,
+    pub original: String,
+    pub indexed: bool,
+    pub warning: Option<String>,
+}
+
 pub fn next_staged_restore() -> Option<(String, String)> {
-    let entries = fs::read_dir(index_dir()).ok()?;
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.extension().and_then(|ext| ext.to_str()) != Some("journal") {
-            continue;
+    recovery().candidate
+}
+
+pub fn recovery() -> Recovery {
+    let mut summary = Recovery::default();
+    let entries = match fs::read_dir(index_dir()) {
+        Ok(entries) => entries,
+        Err(error) => {
+            if error.kind() != std::io::ErrorKind::NotFound {
+                summary.warning = Some(format!("无法读取本机恢复记录。{error}"));
+            }
+            return summary;
         }
-        let token = path.file_stem().and_then(|stem| stem.to_str()).unwrap_or("").to_string();
-        let Ok(record) = load_journal(&token) else {
+    };
+    for entry in entries {
+        let Ok(entry) = entry else {
+            summary.warning = Some("部分恢复记录无法读取。".into());
+            continue;
+        };
+        let path = entry.path();
+        if path.extension().and_then(|ext| ext.to_str()) != Some("journal") { continue; }
+        summary.indexed = true;
+        let token = path.file_stem().and_then(|stem| stem.to_str()).unwrap_or("");
+        let Ok(record) = load_journal(token) else {
+            summary.warning = Some("部分恢复记录无法读取，请查看记录。".into());
             continue;
         };
         if let Some(item) = record.items.iter().find(|item| {
@@ -259,10 +283,12 @@ pub fn next_staged_restore() -> Option<(String, String)> {
                 || item.stage == "restore_intent"
                 || (item.stage == "recycled" && staged_on_disk(&record, item).is_some())
         }) {
-            return Some((token, item.relative.clone()));
+            summary.candidate = Some((token.to_string(), item.relative.clone()));
+            summary.original = item.original_path.clone();
+            break;
         }
     }
-    None
+    summary
 }
 
 pub fn reconcile_lines() -> Vec<String> {

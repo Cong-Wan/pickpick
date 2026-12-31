@@ -1,6 +1,6 @@
-# version: 1.1
+# version: 1.2
 # author: wilbur
-# decription: Stage only the matched Release artifacts and their redistributable runtimes.
+# decription: Stage matched Release artifacts, verify GUI subsystem and bridge exports.
 
 param([Parameter(Mandatory)][string]$Exe, [Parameter(Mandatory)][string]$NativeDir,
       [Parameter(Mandatory)][string]$Destination)
@@ -30,11 +30,15 @@ function readImage($option, $file) {
     if ($LASTEXITCODE) { throw "dumpbin failed: $file" }
     $details -join "`n"
 }
+if ((readImage '/headers' $Exe) -notmatch '(?im)^\s*2\s+subsystem\s+\(Windows GUI\)') {
+    throw 'pickpick.exe must use the Windows GUI subsystem'
+}
 $appImports = readImage '/dependents' $Exe
 $bridgeImports = readImage '/dependents' $bridge
 $bridgeExports = readImage '/exports' $bridge
 if ($appImports -notmatch 'pickpick_bridge\.dll' -or $appImports -notmatch 'VCRUNTIME140\.dll' -or
     $bridgeImports -notmatch 'CONCRT140\.dll' -or $bridgeExports -notmatch 'pickpick_analyze_start' -or
+    $bridgeExports -notmatch 'pickpickAnalysisProgress' -or $bridgeExports -notmatch 'pickpick_analyze_poll' -or
     $bridgeExports -notmatch 'pickpick_raw_display_develop' -or $bridgeExports -notmatch 'pickpick_matcher_probe') {
     throw 'Invalid analysis bridge or MSVC runtime imports'
 }

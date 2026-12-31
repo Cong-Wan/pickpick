@@ -1,6 +1,6 @@
-# version: 1.0
+# version: 1.1
 # author: wilbur
-# decription: Build native targets and the locked Cargo workspace, then pair actual artifacts.
+# decription: Build native targets and the locked Cargo workspace, then stage two-component app versions.
 
 param([ValidateSet('Release','Debug')][string]$Configuration='Release',
       [string]$DependencyRoot, [string]$BuildRoot, [string]$RustBin, [string]$CudaRoot,
@@ -41,6 +41,7 @@ foreach ($file in "$native\pickpick_bridge.dll", $env:PICKPICK_CUDART) {
 Write-Output "Built $exe"
 if ($Stage) {
     $version = ($metadata.packages | Where-Object name -eq 'pickpick-app').version
+    if ($version -match '^(\d+\.\d+)\.0$') { $version = $Matches[1] } else { throw 'App version must use two components with zero patch' }
     & "$platformRoot\pack\stage-package.ps1" -Exe $exe -NativeDir $native -Destination "$outputRoot\stage\$version"
     invokeChecked cmake @('-Dplatform=windows',"-Dstage=$outputRoot\stage\$version",'-P',"$repoRoot\scripts\shared\checkLayout.cmake")
 }

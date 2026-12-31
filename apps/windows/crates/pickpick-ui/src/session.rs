@@ -1,6 +1,6 @@
-// version: 1.0
+// version: 1.1
 // author: wilbur
-// decription: 七类页面的会话状态机
+// decription: 七类页面的会话状态机与手动恢复入口
 
 //! 按键先交给 `map_key` 和 `PressCommit`，再调用选片事务。
 //! 这里不自己判断 A、D、方向键代表哪一个决定。
@@ -42,6 +42,8 @@ use thumbnail::{Thumbnail, ThumbnailCache, ThumbnailKey, THUMBNAIL_LONG_EDGE};
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ControlId {
     OpenFolder,
+    Recovery,
+    Records,
     Help,
     ResumeLibrary,
     Sample(String),
@@ -240,6 +242,10 @@ pub struct GroupViewport {
     pub date_rows: usize,
     pub date_row_height: f64,
     pub card_top: f64,
+    pub dates: f64,
+    pub details: f64,
+    pub heading: f64,
+    pub spacing: f64,
     pub available: f64,
     normal_height: f64,
     similar_height: f64,
@@ -248,16 +254,22 @@ pub struct GroupViewport {
 
 impl GroupViewport {
     pub fn new(metrics: Metrics) -> Self {
-        let date_row_height = pickpick_rules::library_cover_side(metrics.narrow()) + 18.0;
-        let card_top = metrics.header_height() + 128.0;
+        let short = metrics.short();
+        let date_row_height = pickpick_rules::library_cover_side(metrics.narrow()) + if metrics.narrow() { 24.0 } else { 28.0 };
+        let dates = metrics.header_height() + if short { 46.0 } else { 66.0 };
+        let details = metrics.height - if short { 190.0 } else { 226.0 };
+        let card_top = metrics.header_height() + if short { 88.0 } else { 110.0 };
         Self {
             columns: similar_grid_columns(library_content_width(metrics.width), metrics.narrow()),
-            date_rows: (((metrics.height - metrics.header_height() - 164.0) / date_row_height).floor() as usize).max(1),
+            date_rows: (((details - dates - 12.0) / date_row_height).floor() as usize).max(1),
+            dates, details,
+            heading: if short { 30.0 } else { 36.0 },
+            spacing: if short { 20.0 } else { 30.0 },
             date_row_height,
             card_top,
             available: metrics.height - card_top - 14.0,
-            normal_height: pickpick_rules::normal_card_height(metrics.height) + 60.0,
-            similar_height: similar_collage_height(metrics.height) + 60.0,
+            normal_height: pickpick_rules::normal_card_height(metrics.height) + 34.0,
+            similar_height: similar_collage_height(metrics.height) + if short { 63.0 } else { 69.0 },
             gap: pickpick_rules::similar_grid_gap(metrics.narrow()),
         }
     }
@@ -276,8 +288,14 @@ impl GroupViewport {
         if normal && row == 0 { self.normal_height } else { self.similar_height }
     }
 
+    pub fn prefix(self, row: usize, normal: bool) -> f64 {
+        if !normal && row == 0 { return self.heading * 2.0 + 60.0 + self.spacing; }
+        if row <= usize::from(normal) { self.heading } else { 0.0 }
+    }
+
     pub fn row_span(self, row: usize, normal: bool) -> f64 {
-        self.row_height(row, normal) + self.gap + if row <= usize::from(normal) { 26.0 } else { 0.0 }
+        let gap = if normal && row == 0 { self.spacing } else { self.gap };
+        self.row_height(row, normal) + gap + self.prefix(row, normal)
     }
 
     pub fn visible_rows(self, offset: usize, total: usize, normal: bool) -> usize {
@@ -340,10 +358,8 @@ pub struct Shell {
     thumbnails: ThumbnailCache,
     pub failure: Option<FailureState>,
     pub trash: Option<TrashUi>,
-    pub recovery_lines: Vec<String>,
-    pub recovery_candidate: Option<(String, String)>,
+    pub recovery: pickpick_platform::Recovery,
     pub protect_dir_available: bool,
-    pub recovery_offset: usize,
     pub full_text: Option<String>,
     pub full_offset: usize,
     sheet_generation: u64,
@@ -359,6 +375,8 @@ pub struct Shell {
     pub restore_pick: bool,
     pub analysis_calls: u32,
     pub analysis_days: u64,
+    pub batches: u64,
+    pub skipped: u64,
     pub analysis_photos: u64,
     pub analysis_pairs: u64,
     pub analysis_compared: u64,
@@ -391,12 +409,9 @@ impl Default for Shell {
 
 impl Shell {
     pub fn new() -> Self {
-        let recovery_lines = pickpick_platform::reconcile_lines();
-        let recovery_candidate = pickpick_platform::next_staged_restore();
-        let pending = recovery_lines.iter().any(|line| line.contains("未完成"));
         Self {
             route: AppRoute::Home,
-            dialog: if pending { Some(AppDialog::Recovery) } else { None },
+            dialog: None,
             notice: None,
             manifest: None,
             candidate: None,
@@ -419,10 +434,8 @@ impl Shell {
             thumbnails: ThumbnailCache::default(),
             failure: None,
             trash: None,
-            recovery_lines,
-            recovery_candidate,
+            recovery: pickpick_platform::Recovery::default(),
             protect_dir_available: false,
-            recovery_offset: 0,
             full_text: None,
             full_offset: 0,
             sheet_generation: 0,
@@ -438,6 +451,8 @@ impl Shell {
             restore_pick: false,
             analysis_calls: 0,
             analysis_days: 0,
+            batches: 0,
+            skipped: 0,
             analysis_photos: 0,
             analysis_pairs: 0,
             analysis_compared: 0,
@@ -464,11 +479,10 @@ impl Shell {
     }
 
     pub fn load_recovery(&mut self) {
-        self.refresh_recovery();
-        let pending = self.recovery_lines.iter().any(|line| line.contains("未完成"));
-        if pending && self.dialog.is_none() {
-            self.dialog = Some(AppDialog::Recovery);
-        }
+        if self.route != AppRoute::Home || self.dialog.is_some() || self.busy { return; }
+        self.notice = None;
+        self.recovery = pickpick_platform::recovery();
+        self.dialog = Some(AppDialog::Recovery);
     }
 
     pub fn arm_pointer(&mut self, control: ControlId) {
@@ -506,10 +520,8 @@ impl Shell {
             &mut self.full_offset
         } else if matches!(self.dialog, Some(AppDialog::Mode(_))) {
             &mut self.mode_offset
-        } else if matches!(self.dialog, Some(AppDialog::Shortcuts)) {
+        } else if matches!(self.dialog, Some(AppDialog::Shortcuts | AppDialog::Recovery)) {
             return;
-        } else if matches!(self.dialog, Some(AppDialog::Recovery)) {
-            &mut self.recovery_offset
         } else if let Some(trash) = &mut self.trash {
             &mut trash.list_offset
         } else { return; };
@@ -789,7 +801,9 @@ impl Shell {
         if let Some(progress) = progress {
             self.analysis_days = progress.days;
             self.analysis_photos = progress.photos;
-            self.analysis_pairs = progress.pairs;
+            self.batches = progress.batches;
+            self.skipped = progress.skipped;
+            self.analysis_pairs = progress.candidates;
             self.analysis_compared = progress.compared;
             if progress.done {
                 self.finish_analysis();
@@ -999,7 +1013,7 @@ impl Shell {
                 id,
                 ControlId::TrashRestore | ControlId::TrashOpenProtect | ControlId::TrashScroll(_) | ControlId::TrashDismiss | ControlId::ReconcileLibrary
             ),
-            Some(AppDialog::Recovery) => matches!(id, ControlId::CancelDialog | ControlId::TrashScroll(_) | ControlId::TrashShowFull(_) | ControlId::TrashRetry { .. }),
+            Some(AppDialog::Recovery) => matches!(id, ControlId::CancelDialog | ControlId::Records | ControlId::TrashShowFull(_) | ControlId::TrashRetry { .. }),
         }
     }
 
@@ -1009,6 +1023,17 @@ impl Shell {
         }
         match id {
             ControlId::OpenFolder => self.effect = ShellEffect::PickFolder,
+            ControlId::Recovery => self.load_recovery(),
+            ControlId::Records => {
+                if self.dialog != Some(AppDialog::Recovery) { return; }
+                let records = pickpick_platform::reconcile_lines();
+                if records.is_empty() {
+                    self.recovery = pickpick_platform::recovery();
+                    self.notice = Some("未读取到本机恢复记录。".into());
+                } else {
+                    self.activate(ControlId::TrashShowFull(records.join("\n")));
+                }
+            }
             ControlId::Help => self.apply_input(InputAction::Help),
             ControlId::ResumeLibrary => self.resume_library(),
             ControlId::Sample(sample_id) => self.open_sample(&sample_id),
@@ -1285,6 +1310,8 @@ impl Shell {
         self.slots.iter_mut().for_each(TextureSlot::invalidate);
         self.analysis_started = Some(std::time::Instant::now());
         self.analysis_days = 0;
+        self.batches = 0;
+        self.skipped = 0;
         self.analysis_photos = 0;
         self.analysis_pairs = 0;
         self.analysis_compared = 0;
@@ -1730,7 +1757,10 @@ impl Shell {
                 self.dialog = None;
             }
             Some(AppDialog::TrashExecuting { .. }) => {}
-            Some(AppDialog::Recovery) => self.dialog = None,
+            Some(AppDialog::Recovery) => {
+                self.dialog = None;
+                self.recovery = pickpick_platform::Recovery::default();
+            }
             _ => self.dialog = None,
         }
     }
@@ -2382,24 +2412,23 @@ impl Shell {
         }
     }
 
-    fn refresh_recovery(&mut self) {
-        self.recovery_lines = pickpick_platform::reconcile_lines();
-        self.recovery_candidate = pickpick_platform::next_staged_restore();
-    }
-
     fn retry_protect(&mut self, token: String, relative: String) {
-        if self.cancel_requested() { return; }
+        if self.dialog != Some(AppDialog::Recovery) || self.cancel_requested() { return; }
         let displayed = (token, relative);
-        if self.recovery_candidate.as_ref() != Some(&displayed) || pickpick_platform::next_staged_restore().as_ref() != Some(&displayed) {
-            self.refresh_recovery();
+        let latest = pickpick_platform::recovery();
+        if self.recovery.candidate.as_ref() != Some(&displayed) || latest.candidate.as_ref() != Some(&displayed) || latest.original != self.recovery.original {
+            self.recovery = latest;
             self.notice = Some("下一份保护记录已变化，请重新核对。此次未移动文件。".to_string());
             return;
         }
         if self.cancel_requested() { return; }
         let report = pickpick_platform::restore_one(&displayed.0, &displayed.1, pickpick_platform::StopAfter::RunToEnd);
-        let note = format!("{}：{}。这次只归位暂存原件，未续删，也未消耗回收站副本。", displayed.1, report.note);
-        self.refresh_recovery();
-        self.recovery_offset = 0;
+        let note = if report.stage == "restored" {
+            format!("已将 {} 放回原处。回收站中的副本已保留。", displayed.1)
+        } else {
+            format!("{} 放回失败。{}", displayed.1, report.note)
+        };
+        self.recovery = pickpick_platform::recovery();
         if self.imported.is_some() && self.manifest.is_some() {
             self.pre_delete = None;
             self.invalidate_disk_view(format!("{note} 请重新导入以核对恢复后的文件"));
@@ -2505,7 +2534,6 @@ impl Shell {
         self.review = None;
         self.full_text = None;
         self.slots.iter_mut().for_each(TextureSlot::invalidate);
-        self.refresh_recovery();
         if let Some(trash) = &mut self.trash { trash.selected.clear(); }
     }
 

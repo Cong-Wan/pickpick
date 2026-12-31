@@ -1,6 +1,6 @@
-// version: 1.2
+// version: 1.3
 // author: wilbur
-// decription: 把照片清单交给 similarityCore 并按错误码 1 到 6 返回，RAW 显影失败时清空输出元数据，显示与解码共用进程许可
+// decription: 把照片清单交给 similarityCore 并按错误码 1 到 6 返回，RAW 显影失败时清空输出元数据，显示与解码共用进程许可，发布候选精比较进度
 
 #include "c_api.h"
 
@@ -47,6 +47,8 @@ struct pickpick_analyze_handle {
     int hasInputChanges = 0;
     std::string message;
     pickpick_progress progress{};
+    std::uint64_t batches = 0;
+    std::uint64_t candidates = 0;
     std::optional<pickpick::similarity::analysisResult> result;
 };
 
@@ -288,6 +290,8 @@ void runAnalysis(pickpick_analyze_handle* handle, std::vector<std::uint8_t> list
         request.cancel = &handle->cancel;
         request.progress = [handle](const pickpick::similarity::analysisProgress& state) {
             std::lock_guard<std::mutex> guard(handle->mutex);
+            handle->batches = state.daysTotal;
+            handle->candidates = state.comparedPairsTotal;
             handle->progress.days = state.daysDone;
             handle->progress.photos = state.photosDone;
             handle->progress.pairs = state.pairsTotal;
@@ -511,6 +515,12 @@ void pickpick_analyze_cancel(pickpick_analyze_handle* handle) {
 }
 
 int pickpick_analyze_poll(pickpick_analyze_handle* handle, pickpick_progress* out) {
+    return pickpickAnalysisProgress(handle, out, nullptr, nullptr);
+}
+
+int pickpickAnalysisProgress(pickpick_analyze_handle* handle, pickpick_progress* out, std::uint64_t* batches, std::uint64_t* candidates) {
+    if (batches) *batches = 0;
+    if (candidates) *candidates = 0;
     if (handle == nullptr) {
         if (out != nullptr) {
             *out = {};
@@ -518,6 +528,8 @@ int pickpick_analyze_poll(pickpick_analyze_handle* handle, pickpick_progress* ou
         return 6;
     }
     std::lock_guard<std::mutex> guard(handle->mutex);
+    if (batches) *batches = handle->batches;
+    if (candidates) *candidates = handle->candidates;
     if (out != nullptr) {
         *out = handle->progress;
     }

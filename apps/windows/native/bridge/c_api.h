@@ -1,6 +1,6 @@
-// version: 1.1
+// version: 1.2
 // author: wilbur
-// decription: similarityCore 的 C ABI 声明与 RAW 显影输出约定
+// decription: similarityCore 的 C ABI 声明、RAW 显影约定与进度查询
 
 #ifndef PICKPICK_C_API_H
 #define PICKPICK_C_API_H
@@ -95,6 +95,7 @@ PICKPICK_API pickpick_analyze_handle* pickpick_analyze_start(const uint8_t* phot
 PICKPICK_API void pickpick_analyze_cancel(pickpick_analyze_handle* handle);
 
 PICKPICK_API int pickpick_analyze_poll(pickpick_analyze_handle* handle, pickpick_progress* out);
+PICKPICK_API int pickpickAnalysisProgress(pickpick_analyze_handle* handle, pickpick_progress* out, uint64_t* batches, uint64_t* candidates);
 
 PICKPICK_API int pickpick_analyze_finished(const pickpick_analyze_handle* handle);
 

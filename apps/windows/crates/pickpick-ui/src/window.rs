@@ -1,6 +1,6 @@
-// version: 1.0
+// version: 1.1
 // author: wilbur
-// decription: winit 窗口与 wgpu 绘制
+// decription: winit 窗口、wgpu 绘制与圆角界面图层
 
 //! 内容区初始 1360×860 DIP，最小 960×640。标题栏固定浅色，画布颜色仍用 sRGB 令牌。
 //! 照片是单独的 GPU 纹理。缩放只改四边形，不重新上传。界面文字叠在上面。
@@ -20,6 +20,9 @@ use winit::window::{Icon, Theme, Window, WindowId};
 
 use crate::canvas::{rgba_len, resize_rgba, OriginalRequestKey, TextureSlot};
 use crate::present::{ButtonCmd, ButtonStyle, DisplayList, IconKind};
+#[path = "artwork.rs"]
+mod artwork;
+use artwork::Painter;
 #[path = "desktop.rs"]
 mod desktop;
 use desktop::{Desktop, Frame};
@@ -48,6 +51,7 @@ enum PointerTarget {
 struct App {
     desktop: Desktop,
     gpu: Option<Gpu>,
+    failure: Option<String>,
     font_system: FontSystem,
     swash: SwashCache,
     modifiers: ModifiersState,
@@ -76,6 +80,7 @@ pub fn run() -> Result<(), String> {
     let mut app = App {
         desktop: Desktop::start_with_wake(Some(Arc::new(move || { let _ = proxy.send_event(()); })))?,
         gpu: None,
+        failure: None,
         font_system: FontSystem::new(),
         swash: SwashCache::new(),
         modifiers: ModifiersState::empty(),
@@ -98,6 +103,7 @@ pub fn run() -> Result<(), String> {
     };
     let result = event_loop.run_app(&mut app).map_err(|error| error.to_string());
     app.desktop.finish()?;
+    if let Some(message) = app.failure { return Err(message); }
     result
 }
 
@@ -112,7 +118,7 @@ impl ApplicationHandler for App {
                 self.gpu = Some(gpu);
             }
             Err(message) => {
-                eprintln!("{message}");
+                self.failure = Some(message);
                 event_loop.exit();
             }
         }
@@ -329,6 +335,7 @@ impl App {
 
     fn clear_hover(&mut self) {
         self.hover = None;
+        if let Some(gpu) = &self.gpu { gpu.window.set_cursor(winit::window::CursorIcon::Default); }
         self.invalidate_pointer_paint();
     }
 
@@ -337,6 +344,10 @@ impl App {
             .filter(|target| matches!(target, PointerTarget::Control(_) | PointerTarget::CancelImport(_)));
         if next != self.hover {
             self.hover = next;
+            if let Some(gpu) = &self.gpu {
+                let icon = if self.hover.is_some() { winit::window::CursorIcon::Pointer } else { winit::window::CursorIcon::Default };
+                gpu.window.set_cursor(icon);
+            }
             self.invalidate_pointer_paint();
         }
     }
@@ -482,6 +493,7 @@ impl App {
             Err(error) => {
                 self.photo_textures = photos;
                 if error == wgpu::SurfaceError::OutOfMemory {
+                    self.failure = Some("图形设备内存不足，请关闭其他应用后重试。".into());
                     self.desktop.shutdown();
                     event_loop.exit();
                 } else {
@@ -817,25 +829,10 @@ fn raster_into(
 ) {
     pixels.resize(width as usize * height as usize * 4, 0);
     pixels.fill(0);
-    for rect in &list.rects {
-        fill_rect(pixels, width, height, scale, rect.x, rect.y, rect.width, rect.height, rect.color);
-    }
+    let mut painter = Painter { pixels, width, height, scale };
+    for rect in &list.rects { painter.rect(rect, false); }
     for hole in &list.holes {
         clear_canvas_hole(pixels, width, height, scale, hole);
-    }
-    for thumb in list.thumbnails.iter().filter(|thumb| !thumb.overlay) {
-        if let Some(Ok(image)) = &thumb.value {
-            let aspect = f64::from(image.width) / f64::from(image.height);
-            let sparse = thumb.sparse && pickpick_rules::normal_card_uses_sparse_fill(thumb.width, thumb.height, aspect);
-            blit_rgba_region(pixels, width, height, scale, thumb.x, thumb.y, thumb.width, thumb.height,
-                image.width, image.height, &image.rgba, true);
-            if sparse {
-                fill_rect(pixels, width, height, scale, thumb.x, thumb.y, thumb.width, thumb.height, Srgb::rgb(0x000000).with_alpha(115));
-                let factor = (thumb.width / f64::from(image.width)).min(thumb.height / f64::from(image.height));
-                let (w, h) = (f64::from(image.width) * factor, f64::from(image.height) * factor);
-                blit_rgba(pixels, width, height, scale, thumb.x + (thumb.width - w)/2.0, thumb.y + (thumb.height - h)/2.0, w, h, image.width, image.height, &image.rgba);
-            }
-        }
     }
     for histogram in &list.histograms {
         let (box_w, box_h) = crate::canvas::histogram_box();
@@ -847,84 +844,24 @@ fn raster_into(
         draw_curve(pixels, width, height, scale, histogram.x, histogram.y, box_w, box_h, &histogram.green, Srgb::rgb(0x168058));
         draw_curve(pixels, width, height, scale, histogram.x, histogram.y, box_w, box_h, &histogram.blue, Srgb::rgb(0x1769ED));
     }
-    for button in &list.buttons { draw_button(pixels, width, height, scale, button); }
-    for icon in &list.icons {
-        draw_icon(pixels, width, height, scale, icon.kind, icon.x, icon.y, icon.size, icon.color);
-    }
+    Painter { pixels, width, height, scale }.layer(list, false);
     for text in &list.texts {
         draw_text(pixels, width, height, scale, font_system, swash, text);
     }
-    for rect in &list.overlay_rects {
-        fill_rect(pixels, width, height, scale, rect.x, rect.y, rect.width, rect.height, rect.color);
-    }
-    for button in &list.overlay_buttons { draw_button(pixels, width, height, scale, button); }
-    for thumb in list.thumbnails.iter().filter(|thumb| thumb.overlay) {
-        if let Some(Ok(image)) = &thumb.value {
-            let aspect = f64::from(image.width) / f64::from(image.height);
-            let sparse = thumb.sparse && pickpick_rules::normal_card_uses_sparse_fill(thumb.width, thumb.height, aspect);
-            blit_rgba_region(pixels, width, height, scale, thumb.x, thumb.y, thumb.width, thumb.height,
-                image.width, image.height, &image.rgba, true);
-            if sparse {
-                fill_rect(pixels, width, height, scale, thumb.x, thumb.y, thumb.width, thumb.height, Srgb::rgb(0x000000).with_alpha(115));
-                let factor = (thumb.width / f64::from(image.width)).min(thumb.height / f64::from(image.height));
-                let (w, h) = (f64::from(image.width) * factor, f64::from(image.height) * factor);
-                blit_rgba(pixels, width, height, scale, thumb.x + (thumb.width - w)/2.0, thumb.y + (thumb.height - h)/2.0, w, h, image.width, image.height, &image.rgba);
-            }
-        }
-    }
+    let mut painter = Painter { pixels, width, height, scale };
+    for rect in &list.overlay_rects { painter.rect(rect, true); }
+    painter.layer(list, true);
     for text in &list.overlay_texts {
         draw_text(pixels, width, height, scale, font_system, swash, text);
     }
-    for rect in &list.sheet_rects {
-        fill_rect(pixels, width, height, scale, rect.x, rect.y, rect.width, rect.height, rect.color);
-    }
-    for button in &list.sheet_buttons { draw_button(pixels, width, height, scale, button); }
+    let mut painter = Painter { pixels, width, height, scale };
+    for rect in &list.sheet_rects { painter.rect(rect, false); }
+    for button in &list.sheet_buttons { painter.button(button); }
     if let Some(thumb) = &list.review_thumb {
         blit_thumb(pixels, width, height, scale, thumb);
     }
     for text in &list.sheet_texts {
         draw_text(pixels, width, height, scale, font_system, swash, text);
-    }
-}
-
-fn draw_button(pixels: &mut [u8], width: u32, height: u32, scale: f64, button: &ButtonCmd) {
-    use crate::theme::{ACCENT, BACKGROUND, DIVIDER, SELECTED, SURFACE};
-    let (fill, edge) = match button.style {
-        ButtonStyle::Checkbox { locked: true, .. } => (BACKGROUND, DIVIDER),
-        ButtonStyle::Checkbox { checked: true, .. } => (ACCENT, ACCENT),
-        ButtonStyle::Checkbox { .. } => (SURFACE, if button.hovered { ACCENT } else { crate::theme::SECONDARY }),
-        ButtonStyle::Quiet if !button.hovered => return,
-        ButtonStyle::Quiet => (BACKGROUND, BACKGROUND),
-        ButtonStyle::Primary => (if button.hovered { Srgb::rgb(0x105BD4) } else { ACCENT }, ACCENT),
-        ButtonStyle::Selected => (SELECTED, ACCENT),
-        ButtonStyle::Destructive => (if button.hovered { Srgb::rgb(0xA32121) } else { crate::theme::DELETE_TEXT }, crate::theme::DELETE_TEXT),
-        ButtonStyle::Danger => (if button.hovered { Srgb::rgb(0xFFE4E3) } else { Srgb::rgb(0xFFF2F1) }, Srgb::rgb(0xE39B9B)),
-        ButtonStyle::Disabled => (BACKGROUND, DIVIDER),
-        ButtonStyle::Card | ButtonStyle::DropZone => (if button.hovered { SELECTED } else { SURFACE }, if button.hovered { ACCENT } else { DIVIDER }),
-        ButtonStyle::Standard => (if button.hovered { BACKGROUND } else { SURFACE }, if button.hovered { Srgb::rgb(0xA8B2C2) } else { DIVIDER }),
-    };
-    let fill = if button.pressed { if button.style == ButtonStyle::Primary { Srgb::rgb(0x0D4DAF) } else if button.style == ButtonStyle::Destructive { Srgb::rgb(0x862020) } else { Srgb::rgb(0xD6E0F0) } } else { fill };
-    let hit = &button.hit;
-    let (x, y, w, h, radius) = if matches!(button.style, ButtonStyle::Checkbox { .. }) {
-        ((hit.x + 11.0) * scale, (hit.y + hit.height / 2.0 - 10.0) * scale, 20.0 * scale, 20.0 * scale, 4.0 * scale)
-    } else {
-        let radius = if matches!(button.style, ButtonStyle::Card | ButtonStyle::DropZone) { 14.0 } else { 8.0 };
-        (hit.x * scale, hit.y * scale, hit.width * scale, hit.height * scale, radius * scale)
-    };
-    for py in (y.floor() as i32).max(0)..((y+h).ceil() as i32).min(height as i32) {
-        for px in (x.floor() as i32).max(0)..((x+w).ceil() as i32).min(width as i32) {
-            let dx = (px as f64 + 0.5 - x - w / 2.0).abs() - w / 2.0 + radius;
-            let dy = (py as f64 + 0.5 - y - h / 2.0).abs() - h / 2.0 + radius;
-            let distance = dx.max(0.0).hypot(dy.max(0.0)) + dx.max(dy).min(0.0) - radius;
-            let coverage = (0.5 - distance).clamp(0.0, 1.0);
-            let dash = button.style != ButtonStyle::DropZone || ((px as f64 + py as f64) / (6.0 * scale)).floor() as i64 % 2 == 0;
-            let color = if distance > -scale && dash { edge } else { fill };
-            blend(pixels, width, px as u32, py as u32, color.with_alpha((coverage * 255.0).round() as u8));
-        }
-    }
-    if let ButtonStyle::Checkbox { checked: true, locked: false } = button.style {
-        line(pixels, width, height, x + 4.5 * scale, y + 10.0 * scale, x + 8.5 * scale, y + 14.0 * scale, 2.2 * scale, SURFACE);
-        line(pixels, width, height, x + 8.5 * scale, y + 14.0 * scale, x + 15.5 * scale, y + 6.0 * scale, 2.2 * scale, SURFACE);
     }
 }
 
@@ -1066,35 +1003,6 @@ fn draw_curve(
     }
 }
 
-fn draw_icon(pixels: &mut [u8], width: u32, height: u32, scale: f64, kind: IconKind, x: f64, y: f64, size: f64, color: Srgb) {
-    let stroke = (crate::theme::ICON_STROKE * scale).max(1.0);
-    let x0 = x * scale;
-    let y0 = y * scale;
-    let s = size * scale;
-    match kind {
-        IconKind::Brand => {
-            static ARTWORK: std::sync::OnceLock<Option<crate::canvas::RgbaImage>> = std::sync::OnceLock::new();
-            let image = ARTWORK.get_or_init(|| {
-                let icon = include_bytes!("../../../resources/appIcon.ico");
-                let length = u32::from_le_bytes(icon[14..18].try_into().ok()?) as usize;
-                let offset = u32::from_le_bytes(icon[18..22].try_into().ok()?) as usize;
-                let (image, _) = pickpick_ffi::decode_still_bytes(icon.get(offset..offset + length)?).ok()?;
-                Some(crate::canvas::rgb_to_rgba(image))
-            });
-            if let Some(image) = image {
-                blit_rgba(pixels, width, height, scale, x, y, size, size, image.width, image.height, &image.rgba);
-                return;
-            }
-            let outline = |pixels: &mut [u8], pts: &[(f64,f64)], ink| {
-                for pair in pts.windows(2) { line(pixels,width,height,x0+s*pair[0].0,y0+s*pair[0].1,x0+s*pair[1].0,y0+s*pair[1].1,stroke,ink); }
-            };
-            outline(pixels, &[(0.07,0.18),(0.68,0.07),(0.78,0.69),(0.18,0.8),(0.07,0.18)], color);
-            fill_rect(pixels,width,height,scale,x+size*0.29,y+size*0.25,size*0.63,size*0.63,color);
-            outline(pixels, &[(0.42,0.56),(0.55,0.69),(0.79,0.41)], crate::theme::SURFACE);
-        }
-    }
-}
-
 fn line(pixels: &mut [u8], width: u32, height: u32, x0: f64, y0: f64, x1: f64, y1: f64, stroke: f64, color: Srgb) {
     let radius = stroke * 0.5;
     let dx = x1 - x0;
@@ -1124,7 +1032,7 @@ fn draw_text(
     let mut buffer = Buffer::new(font_system, metrics);
     buffer.set_wrap(font_system, Wrap::None);
     buffer.set_size(font_system, None, Some(height as f32));
-    shape_text(&mut buffer, font_system, &text.text);
+    shape_text(&mut buffer, font_system, &text.text, text.bold);
     if let Some(max_width) = text.max_width {
         let limit = (max_width * scale) as f32;
         if buffer.layout_runs().any(|run| run.line_w > limit) {
@@ -1134,18 +1042,18 @@ fn draw_text(
             let mut high = ends.len();
             while low + 1 < high {
                 let mid = (low + high) / 2;
-                shape_text(&mut buffer, font_system, &format!("{}…", &text.text[..ends[mid]]));
+                shape_text(&mut buffer, font_system, &format!("{}…", &text.text[..ends[mid]]), text.bold);
                 if buffer.layout_runs().all(|run| run.line_w <= limit) {
                     low = mid;
                 } else {
                     high = mid;
                 }
             }
-            shape_text(&mut buffer, font_system, &format!("{}…", &text.text[..ends[low]]));
+            shape_text(&mut buffer, font_system, &format!("{}…", &text.text[..ends[low]]), text.bold);
         }
     }
+    let line_width = buffer.layout_runs().map(|run| run.line_w).fold(0.0_f32, f32::max) as f64;
     let center_offset = if text.centered {
-        let line_width = buffer.layout_runs().map(|run| run.line_w).fold(0.0_f32, f32::max) as f64;
         (text.max_width.unwrap_or(0.0) * scale - line_width).max(0.0) / 2.0
     } else { 0.0 };
     let x = (text.x * scale + center_offset).round() as i32;
@@ -1170,12 +1078,22 @@ fn draw_text(
             }
         }
     });
+    if let Some((suffix, size)) = &text.suffix {
+        if suffix.is_empty() { return; }
+        let trailing = crate::present::TextCmd {
+            x: x as f64 / scale + line_width / scale + 9.0,
+            y: text.y + f64::from(text.size - size), text: suffix.clone(), size: *size,
+            color: crate::theme::SECONDARY, max_width: None, centered: false, bold: false, suffix: None,
+        };
+        draw_text(pixels, width, height, scale, font_system, swash, &trailing);
+    }
 }
 
-fn shape_text(buffer: &mut Buffer, font_system: &mut FontSystem, text: &str) {
+fn shape_text(buffer: &mut Buffer, font_system: &mut FontSystem, text: &str, bold: bool) {
+    let weight = if bold { cosmic_text::Weight::BOLD } else { cosmic_text::Weight::NORMAL };
     let spans = split_runs(text).into_iter().map(|(chunk, cjk)| {
         let family = if cjk { Family::Name(FONT_CJK) } else { Family::Name(FONT_LATIN) };
-        (chunk, Attrs::new().family(family))
+        (chunk, Attrs::new().family(family).weight(weight))
     });
     buffer.set_rich_text(font_system, spans, Attrs::new().family(Family::Name(FONT_LATIN)), Shaping::Advanced);
 }

@@ -1,6 +1,6 @@
-// version: 1.1
+// version: 1.2
 // author: wilbur
-// decription: C ABI 分组与直接 analyze 的对照检查，覆盖 CUDA 少行非法视图与 UTF-8 诊断
+// decription: C ABI 分组对照检查，覆盖进度接口、CUDA 非法视图与 UTF-8 诊断
 
 #include "c_api.h"
 #include "cuda_neighbor_matcher.h"
@@ -779,6 +779,23 @@ int main() {
     good.id = "large";
     good.files.push_back({utf8Path(root / "large.jpg"), false});
     expectSame({good}, "合格 JPG");
+    writeBytes(root / "duplicate.jpg", encoded);
+    checkPhoto duplicate;
+    duplicate.id = "duplicate";
+    duplicate.files.push_back({utf8Path(root / "duplicate.jpg"), false});
+    const auto progressList = photoList({good, duplicate});
+    auto* job = pickpick_analyze_start(progressList.data(), progressList.size(), "abi-check");
+    pickpick_progress legacy{}, current{};
+    std::uint64_t batches = 0, candidates = 0;
+    if (pickpick_analyze_wait(job, nullptr) != 0 || pickpick_analyze_poll(job, &legacy) != 0 ||
+        pickpickAnalysisProgress(job, &current, &batches, &candidates) != 0 ||
+        current.sequence != legacy.sequence || current.days != legacy.days || current.photos != legacy.photos ||
+        current.pairs != legacy.pairs || current.compared_pairs != legacy.compared_pairs || current.skipped_pairs != legacy.skipped_pairs ||
+        batches != 1 || current.days != batches || current.photos != 2 || current.pairs != 1 ||
+        candidates != 1 || current.compared_pairs != candidates || current.skipped_pairs != 0) {
+        fail("同日两张相同照片的分析进度与分组结果不一致");
+    }
+    pickpick_analyze_release(job);
     encoded.resize(encoded.size() / 4);
     writeBytes(root / "truncated.jpg", encoded);
     checkPhoto truncated;

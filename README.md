@@ -5,7 +5,7 @@ pickpick 在本机扫描照片文件夹，按拍摄日期整理 JPG 和 RAW，�
 | 平台 | 构建入口 | 实现与版本 |
 | --- | --- | --- |
 | [macOS](apps/macOS/README.md) | `sh scripts/macOS/build.sh Release` | Apple Silicon、SwiftUI、Objective-C++、Metal。应用 2.3，构建号 4 |
-| [Windows](apps/windows/README.md) | `powershell.exe -NoProfile -File scripts/windows/build.ps1 -Configuration Release` | x64、Rust、Win32、wgpu、CUDA。应用 V1.1（包版本 1.1.0） |
+| [Windows](apps/windows/README.md) | `powershell.exe -NoProfile -File scripts/windows/build.ps1 -Configuration Release` | x64、Rust、Win32、wgpu、CUDA。应用 V1.2 |
 
 两端使用 [C++20 相似度核心](core/similarityCore)，各自维护应用标识、构建、签名和版本。首次构建见[离线依赖](third_party/README.md)。输出位于 `.build/`。Windows 文件保护目录和恢复索引须单独保留，详见 [P0 验收](docs/report/windowsP0Acceptance.md)。
 

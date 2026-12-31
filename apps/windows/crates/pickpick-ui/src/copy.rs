@@ -1,6 +1,6 @@
-// version: 1.0
+// version: 1.1
 // author: wilbur
-// decription: 从 Mac 界面摘来的中文文案
+// decription: 中文界面文案与两段应用版本显示
 
 //! 句子保持 Mac 界面的说法。快捷键说明里把 ⌘ 写成 Ctrl，这是方案规定的替换。
 //! “尚未进行相似度分析”只给按日检查路径，不出现在示例预置分组上。
@@ -10,12 +10,17 @@ static APP_VERSION: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new
 
 pub fn set_version(version: &'static str) { let _ = APP_VERSION.set(version); }
 
-pub fn version() -> String { format!("版本 {}", APP_VERSION.get().copied().unwrap_or(env!("CARGO_PKG_VERSION"))) }
+pub fn version() -> String {
+    match APP_VERSION.get() {
+        Some(version) => format!("版本 {version}"),
+        None => format!("版本 V{}", env!("CARGO_PKG_VERSION").strip_suffix(".0").unwrap_or(env!("CARGO_PKG_VERSION"))),
+    }
+}
 pub const DROP_TITLE: &str = "将照片文件夹拖到这里";
 pub const DROP_DETAIL: &str = "支持 JPG、PNG、CR2、RW2；同名 JPG 与 RAW 自动配对";
 pub const CHOOSE_FOLDER: &str = "选择文件夹";
 pub const SHORTCUTS: &str = "快捷键";
-pub const SAFETY_CONFIRMED: &str = "本地处理 · 标记不移动原片 · 确认后回收副本、保护原件";
+pub const SAFETY_CONFIRMED: &str = "本地处理，标记不移动原片，确认后回收副本并保护原件";
 pub const SAMPLE_MARK_ONLY: &str = "示例图库只演示待删除标记，不会移动文件";
 pub const SAMPLE_GROUPING: &str = "示例图库，使用预置分组";
 pub const NOT_ANALYZED: &str = "尚未进行相似度分析";
@@ -23,11 +28,11 @@ pub const UNKNOWN_DAY_PICK: &str = "日期未知，仅逐张挑选";
 pub const UNKNOWN_DAY: &str = "日期未知";
 pub const MODE_TITLE: &str = "选择打开方式";
 pub const PREVIEW_TITLE: &str = "预览照片";
-pub const PREVIEW_DETAIL: &str = "浏览照片并标记喜欢，原片保持不变";
+pub const PREVIEW_DETAIL: &str = "浏览文件夹中的照片，可标记喜欢，不会移动原片";
 pub const PICK_TITLE: &str = "挑选照片";
 pub const PICK_DETAIL: &str = "按拍摄日期分组，逐张挑选或对比相似照片";
 pub const MODE_NOTE: &str = "仅在当前图库中记录选择，接受新图库或退出应用后重置。";
-pub const ANALYSIS_TITLE: &str = "正在分析照片";
+pub const ANALYSIS_TITLE: &str = "正在分析相似照片";
 pub const CANCEL_ANALYSIS: &str = "取消分析";
 pub const ANALYSIS_FAILED: &str = "分析失败";
 pub const BACK: &str = "返回";

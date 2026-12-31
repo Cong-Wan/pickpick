@@ -1,6 +1,6 @@
-// version: 1.0
+// version: 1.1
 // author: wilbur
-// decription: Windows 扫描、拍摄时间与回收站
+// decription: Windows 扫描、拍摄时间、回收站与原件恢复
 
 //! 顶层扫描、7 级拍摄时间和回收站。
 //!
@@ -26,7 +26,7 @@ pub use scan::{
 };
 pub use protect::{
     confirm_notice, index_dir, new_token, next_staged_restore, open_recorded_dir, planned_protect_dir, reconcile_lines, refuse_if_space_short,
-    restore_next_staged, restore_one, run, run_cancellable, ProtectFileReport, ProtectReport, ProtectRequest, ProtectTarget,
+    recovery, Recovery, restore_next_staged, restore_one, run, run_cancellable, ProtectFileReport, ProtectReport, ProtectRequest, ProtectTarget,
     StopAfter,
 };
 pub use shell_trash::{restore_block_reason, shell_delete_flags, shell_recycle_move, shell_restore_recorded};

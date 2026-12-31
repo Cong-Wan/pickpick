@@ -1,6 +1,6 @@
-// version: 1.0
+// version: 1.1
 // author: wilbur
-// decription: 分析 C ABI 的链接状态与分组结果
+// decription: 分析 C ABI 的链接状态、候选进度与分组结果
 
 //! 找到 `pickpick_bridge.dll` 时，真实图库走 `pickpick_analyze_start`。
 //! 没找到时返回错误码 6，不制造空的分组结果。
@@ -45,6 +45,9 @@ pub struct AnalysisProgress {
     pub photos: u64,
     pub pairs: u64,
     pub compared: u64,
+    pub candidates: u64,
+    pub skipped: u64,
+    pub batches: u64,
     pub done: bool,
 }
 
@@ -127,8 +130,12 @@ mod linked {
 
     pub fn poll(analysis: &NativeAnalysis) -> AnalysisProgress {
         let mut progress = PickpickProgress::default();
-        unsafe { pickpick_analyze_poll(analysis.handle, &mut progress) };
+        let (mut batches, mut candidates) = (0, 0);
+        unsafe { pickpickAnalysisProgress(analysis.handle, &mut progress, &mut batches, &mut candidates) };
         AnalysisProgress {
+            batches,
+            candidates,
+            skipped: progress.skipped_pairs,
             days: progress.days,
             photos: progress.photos,
             pairs: progress.pairs,
@@ -570,7 +577,7 @@ enum PickpickAnalyzeHandle {}
 extern "C" {
     fn pickpick_analyze_start(photo_list: *const u8, photo_list_bytes: usize, library_id: *const i8) -> *mut PickpickAnalyzeHandle;
     fn pickpick_analyze_cancel(handle: *mut PickpickAnalyzeHandle);
-    fn pickpick_analyze_poll(handle: *mut PickpickAnalyzeHandle, out: *mut PickpickProgress) -> i32;
+    fn pickpickAnalysisProgress(handle: *mut PickpickAnalyzeHandle, out: *mut PickpickProgress, batches: *mut u64, candidates: *mut u64) -> i32;
     fn pickpick_analyze_finished(handle: *const PickpickAnalyzeHandle) -> i32;
     fn pickpick_analyze_wait(handle: *mut PickpickAnalyzeHandle, out: *mut PickpickAnalyzeResult) -> i32;
     fn pickpick_analyze_release(handle: *mut PickpickAnalyzeHandle);
