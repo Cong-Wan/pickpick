@@ -1,6 +1,6 @@
-// version: 1.0
+// version: 1.1
 // author: wilbur
-// decription: 顶层扫描、句柄身份与复核
+// decription: 顶层扫描、句柄身份（含 exFAT 回退）与复核
 
 //! 只用 `FindFirstFileEx` 扫顶层。跳过 `.`、`..`、点开头、隐藏、系统、重解析点。
 //! 读内容走已经打开的句柄，避免枚举之后路径被换成别的对象。
@@ -21,13 +21,13 @@ use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, FindClose, FindFirstFileExW, FindNextFileW, GetFileInformationByHandleEx, GetFinalPathNameByHandleW,
     ReadFile, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_SYSTEM,
     FILE_BASIC_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_FLAG_OVERLAPPED, FILE_GENERIC_READ,
-    FILE_ID_INFO, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_STANDARD_INFO, OPEN_EXISTING,
-    FindExInfoBasic, FindExSearchNameMatch, FIND_FIRST_EX_LARGE_FETCH, FileBasicInfo, FileIdInfo, FileStandardInfo,
+    FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_STANDARD_INFO, OPEN_EXISTING,
+    FindExInfoBasic, FindExSearchNameMatch, FIND_FIRST_EX_LARGE_FETCH, FileBasicInfo, FileStandardInfo,
 };
 use windows_sys::Win32::System::IO::{GetOverlappedResult, OVERLAPPED};
 
 use crate::failure::{failure, input_changed, ChangeScope, InputChange, PlatformError};
-use crate::identity::{content_version, file_version, DirectoryIdentity, FileIdentity};
+use crate::identity::{content_version, file_version, readFileIdentity, DirectoryIdentity, FileIdentity};
 use crate::time::{filetime_to_instant, read_mapped_clock, read_rw2_capture, read_source_clock, resolve_capture_time, ImportZone, SourceClock};
 
 const VOLUME_NAME_DOS: u32 = 0;
@@ -555,8 +555,7 @@ fn open_child(root: &DirectoryIdentity, name: &str) -> Result<OpenedFile, OpenEr
     if standard.Directory != 0 {
         return Err(OpenError::Skip("不是普通文件".to_string()));
     }
-    let id = file_info::<FILE_ID_INFO>(&handle, FileIdInfo).map_err(|error| classify_open(error, "身份"))?;
-    let identity = FileIdentity::from_bytes(id.VolumeSerialNumber, &id.FileId.Identifier);
+    let identity = readFileIdentity(handle.0).map_err(|error| classify_open(error, "身份"))?;
     let byte_size = u64::try_from(standard.EndOfFile).unwrap_or(0);
     let modified = filetime_to_instant(basic.LastWriteTime);
     let changed = filetime_to_instant(basic.ChangeTime);
@@ -603,10 +602,10 @@ fn read_observed(root_open: &str, name: &str, access: u32) -> Result<ObservedSou
     };
     let basic = file_info::<FILE_BASIC_INFO>(&handle, FileBasicInfo).map_err(|error| failure(6, format!("{name}：无法读取属性（{error}）")))?;
     let standard = file_info::<FILE_STANDARD_INFO>(&handle, FileStandardInfo).map_err(|error| failure(6, format!("{name}：无法读取大小（{error}）")))?;
-    let id = file_info::<FILE_ID_INFO>(&handle, FileIdInfo).map_err(|error| failure(6, format!("{name}：无法读取身份（{error}）")))?;
+    let identity = readFileIdentity(handle.0).map_err(|error| failure(6, format!("{name}：无法读取身份（{error}）")))?;
     Ok(ObservedSource {
         relative_name: name.to_string(),
-        identity: FileIdentity::from_bytes(id.VolumeSerialNumber, &id.FileId.Identifier),
+        identity,
         byte_size: u64::try_from(standard.EndOfFile).unwrap_or(0),
         modified: filetime_to_instant(basic.LastWriteTime),
         changed: filetime_to_instant(basic.ChangeTime),
@@ -674,7 +673,7 @@ fn open_file(open_path: &str, access: u32) -> Result<OwnedHandle, u32> {
 }
 
 fn directory_identity(handle: &OwnedHandle, open_path: &str) -> Result<DirectoryIdentity, u32> {
-    let id = file_info::<FILE_ID_INFO>(handle, FileIdInfo)?;
+    let identity = readFileIdentity(handle.0)?;
     let guid = final_path(handle.0, VOLUME_NAME_GUID)?;
     let display = final_path(handle.0, VOLUME_NAME_DOS)
         .map(|path| strip_extended(&path))
@@ -683,8 +682,8 @@ fn directory_identity(handle: &OwnedHandle, open_path: &str) -> Result<Directory
         final_path: guid,
         open_path: open_path.to_string(),
         display_path: display,
-        volume_serial: id.VolumeSerialNumber,
-        file_id: u128::from_le_bytes(id.FileId.Identifier),
+        volume_serial: identity.volume_serial,
+        file_id: identity.file_id,
     })
 }
 

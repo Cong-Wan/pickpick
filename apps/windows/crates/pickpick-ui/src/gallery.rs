@@ -1,6 +1,6 @@
-// version: 1.0
+// version: 1.1
 // author: wilbur
-// decription: 首页、模式选择、分析进度和图库导航
+// decription: 首页分析历史入口、打开方式、分析进度和图库导航
 
 use super::*;
 
@@ -80,6 +80,9 @@ impl Pen<'_> {
         let safety = if self.shell.is_sample() { copy::SAMPLE_MARK_ONLY } else { copy::SAFETY_CONFIRMED };
         self.text(margin + 23.0, foot, safety, 12.0, SECONDARY);
         let right = width - margin;
+        self.card(right - 286.0, foot - 9.0, 96.0, 34.0, ControlId::HistoryOpen, ButtonStyle::Quiet);
+        self.center_text(right - 286.0, foot, 96.0, copy::historyEntryLabel(self.shell.history.entries.len()), 12.0, SECONDARY);
+        self.fill(right - 182.0, foot + 2.0, 1.0, 12.0, DIVIDER);
         self.card(right - 175.0, foot - 9.0, 78.0, 34.0, ControlId::Recovery, ButtonStyle::Quiet);
         self.center_text(right - 175.0, foot, 78.0, "原件恢复", 12.0, SECONDARY);
         self.fill(right - 89.0, foot + 2.0, 1.0, 12.0, DIVIDER);
@@ -124,7 +127,12 @@ impl Pen<'_> {
             top += 90.0;
         }
         self.icon(IconKind::Info, x + 26.0, top + 11.0, 16.0, SECONDARY);
-        self.bounded_text(x + 50.0, top + 9.0, copy::MODE_NOTE, 12.0, SECONDARY, Some(399.0));
+        let note = if self.shell.candidate.as_ref().or(self.shell.manifest.as_ref()).is_some_and(|album| album.is_sample()) {
+            "示例图库的挑选结果仅在当前会话内保留。"
+        } else {
+            copy::MODE_NOTE
+        };
+        self.bounded_text(x + 50.0, top + 9.0, note, 12.0, SECONDARY, Some(399.0));
     }
 
     pub(super) fn analysis(&mut self) {
@@ -197,9 +205,13 @@ impl Pen<'_> {
         self.icon(IconKind::Back, left, h / 2.0 - 9.0, 18.0, SECONDARY);
         let center = width / 2.0;
         if let Some(manifest) = &self.shell.manifest {
-            let y = if self.shell.notice.is_some() && self.shell.dialog.is_none() { 6.0 } else { h / 2.0 - 10.0 };
+            let restored = self.shell.history.restoredLabel.as_ref().filter(|_| !preview && self.shell.notice.is_none());
+            let y = if (self.shell.notice.is_some() || restored.is_some()) && self.shell.dialog.is_none() { 6.0 } else { h / 2.0 - 10.0 };
             self.bounded_text(left + 36.0, y, &manifest.name, 15.0, TEXT, Some(center - 280.0));
             self.suffix(format!("{} 张", manifest.photos.len()), 12.0);
+            if let Some(label) = restored.filter(|_| self.shell.dialog.is_none()) {
+                self.bounded_text(left + 36.0, 30.0, label, 12.0, KEEP, Some(center - 190.0));
+            }
         }
         self.round(center - 118.0, h / 2.0 - 18.0, 236.0, 36.0, 10.0, Srgb::rgb(0xEFF1F5));
         for (x, title, symbol, active, id) in [
@@ -210,6 +222,10 @@ impl Pen<'_> {
             self.card(x, h / 2.0 - 15.0, 115.0, 30.0, id, ButtonStyle::Segment(active));
             self.icon(symbol, x + 17.0, h / 2.0 - 10.0, 20.0, color);
             self.text(x + 45.0, h / 2.0 - 9.0, title, 13.0, color);
+        }
+        if self.shell.canReanalyze() {
+            self.card(center + 134.0, h / 2.0 - 15.0, 78.0, 30.0, ControlId::Reanalyze, ButtonStyle::Quiet);
+            self.center_text(center + 134.0, h / 2.0 - 7.0, 78.0, copy::REANALYZE, 13.0, SECONDARY);
         }
         self.help(h, left);
     }

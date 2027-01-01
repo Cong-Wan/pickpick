@@ -1,6 +1,6 @@
-// version: 1.0
+// version: 1.1
 // author: wilbur
-// decription: 七类页面，不合并成一套导航
+// decription: 七类页面与分析历史、原件恢复等弹窗
 
 //! 首页、打开方式、分析、预览、日期分组、挑选、待删除清单分开保留。
 //! 挑选里面再分单图、双图、模板、缓冲和快捷键，但它们不是第八类主导航。
@@ -30,6 +30,7 @@ pub enum Surface {
     Pick(PickPart),
     Trash(TrashPhase),
     Recovery,
+    History,
 }
 
 pub fn visible(shell: &Shell) -> Vec<Surface> {
@@ -73,6 +74,7 @@ fn overlay(shell: &Shell) -> Option<Surface> {
         Some(AppDialog::TrashExecuting { .. }) => Some(Surface::Trash(TrashPhase::Executing)),
         Some(AppDialog::TrashResult { .. }) => Some(Surface::Trash(TrashPhase::Result)),
         Some(AppDialog::Recovery) => Some(Surface::Recovery),
+        Some(AppDialog::History) => Some(Surface::History),
         None => None,
     }
 }

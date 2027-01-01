@@ -1,6 +1,6 @@
-// version: 1.1
+// version: 1.2
 // author: wilbur
-// decription: 把会话画成首页、日期分组、恢复弹窗与画布指令
+// decription: 首页、分析历史、日期分组、原件恢复与画布指令
 
 //! 布局用 DIP。直方图用画布显示区域的左上角加 12，不跟窗口左上角，也不跟放大后的图像。
 
@@ -250,6 +250,7 @@ pub fn present(shell: &Shell, width: f64, height: f64) -> DisplayList {
             Surface::Pick(_) => {}
             Surface::Trash(phase) => pen.trash(phase),
             Surface::Recovery => pen.recovery(),
+            Surface::History => pen.history(),
         }
     }
     if shell.full_text.is_some() || shell.review.is_some() {
@@ -284,7 +285,7 @@ pub fn present(shell: &Shell, width: f64, height: f64) -> DisplayList {
         } else {
             let title = if shell.dialog == Some(pickpick_core::AppDialog::Recovery) {
                 if shell.full_text.as_ref() == Some(&shell.recovery.original) { "原件放回位置" } else { "本机恢复记录" }
-            } else { "全文" };
+            } else if shell.dialog == Some(pickpick_core::AppDialog::History) { "文件夹路径" } else { "全文" };
             pen.text(48.0, 28.0, title, 20.0, TEXT);
         }
         let lines = vec![shell.full_text.clone().unwrap_or_default()];
@@ -324,6 +325,16 @@ fn fit_thumb(width: u32, height: u32, max_w: f64, max_h: f64) -> (f64, f64) {
     let height = f64::from(height).max(1.0);
     let scale = (max_w / width).min(max_h / height).min(1.0);
     (width * scale, height * scale)
+}
+
+#[allow(non_snake_case)]
+fn pathTail(path: &str, maxChars: usize) -> String {
+    let count = path.chars().count();
+    if count <= maxChars {
+        return path.to_string();
+    }
+    let start = path.char_indices().nth(count - maxChars).map_or(0, |(index, _)| index);
+    format!("…{}", &path[start..])
 }
 
 fn wrap_lines(lines: &[String], width: f64) -> Vec<String> {
@@ -855,6 +866,53 @@ impl Pen<'_> {
         }
         if let Some(warning) = &recovery.warning {
             self.bounded_text(x + 28.0, footer - 32.0, warning, 13.0, DELETE_TEXT, Some(502.0));
+        }
+    }
+
+    #[allow(non_snake_case)]
+    fn history(&mut self) {
+        let width = 640.0_f64.min(self.metrics.width - 80.0);
+        let entries = &self.shell.history.entries;
+        let height = 202.0 + 64.0 * (entries.len().clamp(2, 5) as f64);
+        let x = (self.metrics.width - width) / 2.0;
+        let y = (self.metrics.height - height) / 2.0;
+        let left = x + 24.0;
+        let inner = width - 48.0;
+        self.round(x, y, width, height, 20.0, SURFACE);
+        self.icon(IconKind::Folder, x + 27.0, y + 29.0, 23.0, ACCENT);
+        self.text(x + 59.0, y + 26.0, copy::HISTORY_TITLE, 21.0, TEXT);
+        self.bold();
+        self.card(x + width - 54.0, y + 25.0, 28.0, 28.0, ControlId::CancelDialog, ButtonStyle::Close);
+        self.icon(IconKind::Close, x + width - 47.0, y + 32.0, 14.0, TEXT);
+        self.bounded_text(left, y + 69.0, copy::HISTORY_DETAIL, 13.0, SECONDARY, Some(inner));
+        let top = y + 96.0;
+        let footer = y + height - 64.0;
+        let rowHeight = 64.0;
+        let visible = 5;
+        self.list.scroll_limit = entries.len().saturating_sub(visible);
+        let offset = self.shell.history.offset.min(self.list.scroll_limit);
+        if entries.is_empty() {
+            self.center_text(left, top + 40.0, inner, copy::HISTORY_EMPTY, 16.0, SECONDARY);
+        }
+        for (index, entry) in entries.iter().skip(offset).take(visible).enumerate() {
+            let rowY = top + index as f64 * rowHeight;
+            self.card(left, rowY, inner, rowHeight - 8.0, ControlId::HistoryEntry(entry.libraryId.clone()), ButtonStyle::Card);
+            self.icon(IconKind::Folder, left + 14.0, rowY + 17.0, 20.0, ACCENT);
+            self.bounded_text(left + 46.0, rowY + 7.0, &entry.name, 15.0, TEXT, Some(inner - 308.0));
+            self.bold();
+            let details = format!("{} · {}", copy::photo_count(entry.photoCount as usize), entry.savedLabel);
+            self.bounded_text(left + inner - 260.0, rowY + 9.0, details, 12.0, SECONDARY, Some(180.0));
+            self.bounded_text(left + 46.0, rowY + 31.0, pathTail(&entry.displayPath, 36), 12.0, SECONDARY, Some(inner - 126.0));
+            self.button(left + inner - 70.0, rowY + 10.0, 60.0, copy::SHOW_FULL_PATH, ControlId::TrashShowFull(entry.displayPath.clone()), false);
+        }
+        self.bounded_text(left, footer - 26.0, copy::HISTORY_FOOTER, 12.0, SECONDARY, Some(inner));
+        self.button(left, footer, 88.0, copy::CLOSE, ControlId::CancelDialog, false);
+        if self.list.scroll_limit > 0 {
+            self.button(left + 100.0, footer, 56.0, "上", ControlId::TrashScroll(-1), false);
+            self.button(left + 164.0, footer, 56.0, "下", ControlId::TrashScroll(1), false);
+        }
+        if !entries.is_empty() {
+            self.bounded_text(left + 236.0, footer + 9.0, format!("第 {}–{} 项，共 {} 个文件夹", offset + 1, (offset + visible).min(entries.len()), entries.len()), 13.0, SECONDARY, Some(inner - 236.0));
         }
     }
 

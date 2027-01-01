@@ -1,6 +1,6 @@
-// version: 1.0
+// version: 1.1
 // author: wilbur
-// decription: 选片会话纯模型入口
+// decription: 选片会话、分析历史与分组校验模型入口
 
 //! 选片会话里与平台无关的模型。
 //!
@@ -11,6 +11,7 @@
 
 mod grouping_validate;
 mod histogram;
+mod history;
 mod ids;
 mod models;
 mod partition;
@@ -21,6 +22,7 @@ mod validate;
 
 pub use grouping_validate::{publish_if_valid, validate_request, validate_snapshot};
 pub use histogram::{compute_histogram, RgbHistogram, HISTOGRAM_BOX_HEIGHT, HISTOGRAM_BOX_WIDTH};
+pub use history::{HistoryEntry, HistoryFile, HistoryPhotoProgress, HistoryProgressRecord, HistorySnapshotRecord};
 pub use ids::{
     library_id, normalize_relative_path, photo_id, selection_group_id, stable_group_id, SessionId,
 };

@@ -1,6 +1,6 @@
-// version: 1.1
+// version: 1.2
 // author: wilbur
-// decription: 只回收已核对的副本并重绑定回收项
+// decription: 只回收已核对的副本、重绑定回收项并支持 exFAT 文件身份
 
 //! `IFileOperation` 只接收保护目录里的副本。原件不交给 Shell。
 //! 回调对象和 COM 指针留在本次 STA，跨线程只带回解析名、PIDL 字节和文件身份。
@@ -17,8 +17,8 @@ use windows_sys::core::GUID;
 use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, HANDLE, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, GetFileInformationByHandleEx, ReadFile, SetFilePointerEx, FILE_ATTRIBUTE_REPARSE_POINT,
-    FILE_BASIC_INFO, FILE_BEGIN, FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ, FILE_ID_INFO, FILE_SHARE_DELETE,
-    FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_STANDARD_INFO, OPEN_EXISTING, FileBasicInfo, FileIdInfo, FileStandardInfo,
+    FILE_BASIC_INFO, FILE_BEGIN, FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ, FILE_SHARE_DELETE,
+    FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_STANDARD_INFO, OPEN_EXISTING, FileBasicInfo, FileStandardInfo,
 };
 use windows_sys::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED,
@@ -28,7 +28,7 @@ use windows_sys::Win32::UI::Shell::{
     ILGetSize, SHCreateItemFromIDList, SHCreateItemFromParsingName, SHGetIDListFromObject, SIGDN_DESKTOPABSOLUTEPARSING,
 };
 
-use crate::identity::FileIdentity;
+use crate::identity::{readFileIdentity, FileIdentity};
 use crate::trash::{TrashMove, TrashMoveEffect};
 
 const RPC_E_CHANGED_MODE: i32 = 0x8001_0106u32 as i32;
@@ -802,10 +802,10 @@ fn verify_open_copy(handle: &OwnedHandle, expected: &CopyExpectation) -> Result<
 fn read_facts(handle: &OwnedHandle) -> Result<Facts, u32> {
     let basic = file_info::<FILE_BASIC_INFO>(handle, FileBasicInfo)?;
     let standard = file_info::<FILE_STANDARD_INFO>(handle, FileStandardInfo)?;
-    let id = file_info::<FILE_ID_INFO>(handle, FileIdInfo)?;
+    let identity = readFileIdentity(handle.0)?;
     Ok(Facts {
-        volume: id.VolumeSerialNumber,
-        file_id: u128::from_le_bytes(id.FileId.Identifier),
+        volume: identity.volume_serial,
+        file_id: identity.file_id,
         size: u64::try_from(standard.EndOfFile).unwrap_or(0),
         links: standard.NumberOfLinks,
         reparse: basic.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0,
@@ -818,8 +818,7 @@ fn parent_identity(path: &str) -> Result<FileIdentity, String> {
         return Err("副本没有父目录".to_string());
     };
     let handle = open_directory(parent)?;
-    let id = file_info::<FILE_ID_INFO>(&handle, FileIdInfo).map_err(|code| format!("无法读取父目录身份（{code}）"))?;
-    Ok(FileIdentity::from_bytes(id.VolumeSerialNumber, &id.FileId.Identifier))
+    readFileIdentity(handle.0).map_err(|code| format!("无法读取父目录身份（{code}）"))
 }
 
 fn open_directory(path: &str) -> Result<OwnedHandle, String> {

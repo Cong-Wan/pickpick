@@ -1,20 +1,51 @@
-// version: 1.0
+// version: 1.1
 // author: wilbur
-// decription: 卷序列号与 128 位文件身份
+// decription: 卷序列号、128 位文件身份与 exFAT 回退
 
 //! Windows 没有 inode。文件身份是卷序列号加 `FILE_ID_128`。
 //!
 //! `FILE_ID_128` 按小端读成 `u128`，低 64 位是 NTFS 上的传统文件号。
 //! 清单里的 `FileVersion.inode` 只放得下这低 64 位，高 64 位留在 `FileIdentity`，
 //! 并进入 `content_version`。复核比的是完整 128 位，不是只比 inode。
+//! exFAT 卷不支持 `FileIdInfo`，改用 `GetFileInformationByHandle` 的 64 位文件号。
 
 use pickpick_core::{FileInstant, FileVersion};
 use sha2::{Digest, Sha256};
+use windows_sys::Win32::Foundation::{GetLastError, HANDLE};
+use windows_sys::Win32::Storage::FileSystem::{
+    GetFileInformationByHandle, GetFileInformationByHandleEx, FileIdInfo, BY_HANDLE_FILE_INFORMATION, FILE_ID_INFO,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct FileIdentity {
     pub volume_serial: u64,
     pub file_id: u128,
+}
+
+#[allow(non_snake_case)]
+pub fn readFileIdentity(handle: HANDLE) -> Result<FileIdentity, u32> {
+    let mut extended = unsafe { std::mem::zeroed::<FILE_ID_INFO>() };
+    let extendedOk = unsafe {
+        GetFileInformationByHandleEx(
+            handle,
+            FileIdInfo,
+            (&mut extended as *mut FILE_ID_INFO).cast(),
+            std::mem::size_of::<FILE_ID_INFO>() as u32,
+        )
+    };
+    if extendedOk != 0 {
+        return Ok(FileIdentity::from_bytes(extended.VolumeSerialNumber, &extended.FileId.Identifier));
+    }
+    let mut legacy = unsafe { std::mem::zeroed::<BY_HANDLE_FILE_INFORMATION>() };
+    let legacyOk = unsafe { GetFileInformationByHandle(handle, &mut legacy) };
+    if legacyOk == 0 {
+        return Err(unsafe { GetLastError() });
+    }
+    let index = ((legacy.nFileIndexHigh as u64) << 32) | legacy.nFileIndexLow as u64;
+    Ok(FileIdentity {
+        volume_serial: legacy.dwVolumeSerialNumber as u64,
+        file_id: index as u128,
+    })
 }
 
 impl FileIdentity {

@@ -1,6 +1,6 @@
-// version: 1.1
+// version: 1.2
 // author: wilbur
-// decription: 中文界面文案与两段应用版本显示
+// decription: 中文界面文案、分析历史提示与两段应用版本显示
 
 //! 句子保持 Mac 界面的说法。快捷键说明里把 ⌘ 写成 Ctrl，这是方案规定的替换。
 //! “尚未进行相似度分析”只给按日检查路径，不出现在示例预置分组上。
@@ -31,7 +31,7 @@ pub const PREVIEW_TITLE: &str = "预览照片";
 pub const PREVIEW_DETAIL: &str = "浏览文件夹中的照片，可标记喜欢，不会移动原片";
 pub const PICK_TITLE: &str = "挑选照片";
 pub const PICK_DETAIL: &str = "按拍摄日期分组，逐张挑选或对比相似照片";
-pub const MODE_NOTE: &str = "仅在当前图库中记录选择，接受新图库或退出应用后重置。";
+pub const MODE_NOTE: &str = "完成分析后，分组和挑选进度会自动保存在本机。";
 pub const ANALYSIS_TITLE: &str = "正在分析相似照片";
 pub const CANCEL_ANALYSIS: &str = "取消分析";
 pub const ANALYSIS_FAILED: &str = "分析失败";
@@ -81,9 +81,36 @@ pub const SIMILAR_PHOTOS: &str = "相似照片";
 pub const FIT: &str = "适应";
 pub const CLOSE: &str = "关闭";
 pub const CANCEL_TEMPLATE: &str = "取消模板窗口";
+pub const HISTORY_TITLE: &str = "分析历史";
+pub const HISTORY_DETAIL: &str = "选择文件夹后点击“挑选照片”。照片未变时恢复分组，有变化时重新分析。";
+pub const HISTORY_FOOTER: &str = "显示最近挑选的 12 个文件夹。更早的文件夹可手动打开。";
+pub const HISTORY_EMPTY: &str = "完成首次照片分析后，文件夹会显示在这里。";
+pub const PROGRESS_UNAVAILABLE: &str = "无法读取原挑选进度，继续标记将保存新进度。";
+pub const REANALYZE: &str = "重新分析";
+pub const SHOW_FULL_PATH: &str = "路径";
 
 pub fn resume_title(name: &str) -> String {
     format!("返回 {name}")
+}
+
+#[allow(non_snake_case)]
+pub fn historyEntryLabel(count: usize) -> String {
+    if count == 0 { HISTORY_TITLE.to_string() } else { format!("{HISTORY_TITLE} ({count})") }
+}
+
+#[allow(non_snake_case)]
+pub fn historyReused(label: &str) -> String {
+    format!("已恢复 {label} 的分析结果")
+}
+
+#[allow(non_snake_case)]
+pub fn historyUnavailable(name: &str) -> String {
+    format!("无法打开文件夹“{name}”。请检查设备连接或重新选择文件夹。")
+}
+
+#[allow(non_snake_case)]
+pub fn historySaveFailed(reason: &str) -> String {
+    format!("分析历史保存失败（{reason}）")
 }
 
 pub fn photo_count(count: usize) -> String {

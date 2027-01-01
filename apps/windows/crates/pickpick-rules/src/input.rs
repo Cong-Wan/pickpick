@@ -1,6 +1,6 @@
-// version: 1.0
+// version: 1.1
 // author: wilbur
-// decription: 逻辑键到选片动作的映射
+// decription: 选片动作与分析历史等弹窗的按键映射
 
 //! 逻辑键到动作。不读取操作系统事件。
 //!
@@ -51,6 +51,7 @@ pub enum DialogKind {
         operation_id: String,
     },
     Recovery,
+    History,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -294,7 +295,7 @@ fn dialog_action(dialog: &DialogKind, key: LogicalKey) -> Option<InputAction> {
             }
         }
         DialogKind::TrashExecuting { .. } => None,
-        DialogKind::Recovery => {
+        DialogKind::Recovery | DialogKind::History => {
             if key == LogicalKey::Escape {
                 Some(InputAction::DismissDialog)
             } else {

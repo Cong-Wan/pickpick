@@ -1,6 +1,6 @@
-// version: 1.0
+// version: 1.1
 // author: wilbur
-// decription: 窗口与后台会话之间的有界事件队列和最新帧
+// decription: 窗口与后台会话的事件队列、最新帧和选片进度保存
 
 //! 窗口只持有已经发布的绘制表。会话独占原生任务、磁盘凭据与解码，
 //! 分析句柄在同一工作线程创建、取消和释放，不跨线程共享原生指针。
@@ -255,6 +255,7 @@ fn publish(shared: &Shared, shell: &Shell, size: (f64, f64), serial: u64, wait: 
 
 fn drive(shared: Arc<Shared>, events: Receiver<Event>) {
     let mut shell = Shell::new();
+    shell.loadHistoryEntries();
     let mut size = (INITIAL_WIDTH, INITIAL_HEIGHT);
     let mut serial = 0;
     let mut dirty = true;
@@ -272,6 +273,9 @@ fn drive(shared: Arc<Shared>, events: Receiver<Event>) {
         if shared.overflow.swap(false, Ordering::AcqRel) {
             shell.cancel_pointer();
             shell.notice = Some("输入队列已满，未接收后续动作，请重新操作".to_string());
+            dirty = true;
+        }
+        if shell.flushProgressHistory() {
             dirty = true;
         }
         if shared.cancel_analysis.swap(false, Ordering::AcqRel) && shell.route == AppRoute::Analysis {
@@ -310,6 +314,8 @@ fn drive(shared: Arc<Shared>, events: Receiver<Event>) {
                 }
                 if shell.route == AppRoute::Analysis {
                     std::thread::park_timeout(Duration::from_millis(30).saturating_sub(last_analysis.elapsed()));
+                } else if let Some(delay) = shell.progressSaveDelay() {
+                    std::thread::park_timeout(delay);
                 } else {
                     std::thread::park();
                 }

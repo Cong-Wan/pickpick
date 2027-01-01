@@ -1,6 +1,6 @@
-// version: 1.1
+// version: 1.2
 // author: wilbur
-// decription: 分析 C ABI 的链接状态、候选进度与分组结果
+// decription: 分析 C ABI 的配置指纹、链接状态、候选进度与分组结果
 
 //! 找到 `pickpick_bridge.dll` 时，真实图库走 `pickpick_analyze_start`。
 //! 没找到时返回错误码 6，不制造空的分组结果。
@@ -56,6 +56,20 @@ pub struct NativeAnalysis {
     handle: *mut PickpickAnalyzeHandle,
     #[cfg(not(pickpick_native))]
     _private: (),
+}
+
+#[allow(non_snake_case)]
+pub fn analysisFingerprint() -> Option<String> {
+    #[cfg(pickpick_native)]
+    {
+        let mut buffer = [0u8; 128];
+        let status = unsafe { pickpickAnalysisFingerprint(buffer.as_mut_ptr().cast(), buffer.len()) };
+        if status != 0 { return None; }
+        let text = std::ffi::CStr::from_bytes_until_nul(&buffer).ok()?.to_str().ok()?;
+        (!text.is_empty()).then(|| text.to_owned())
+    }
+    #[cfg(not(pickpick_native))]
+    None
 }
 
 pub fn start_analysis(manifest: &LibraryManifest) -> Result<NativeAnalysis, String> {
@@ -577,6 +591,7 @@ enum PickpickAnalyzeHandle {}
 extern "C" {
     fn pickpick_analyze_start(photo_list: *const u8, photo_list_bytes: usize, library_id: *const i8) -> *mut PickpickAnalyzeHandle;
     fn pickpick_analyze_cancel(handle: *mut PickpickAnalyzeHandle);
+    fn pickpickAnalysisFingerprint(buffer: *mut i8, capacity: usize) -> i32;
     fn pickpickAnalysisProgress(handle: *mut PickpickAnalyzeHandle, out: *mut PickpickProgress, batches: *mut u64, candidates: *mut u64) -> i32;
     fn pickpick_analyze_finished(handle: *const PickpickAnalyzeHandle) -> i32;
     fn pickpick_analyze_wait(handle: *mut PickpickAnalyzeHandle, out: *mut PickpickAnalyzeResult) -> i32;

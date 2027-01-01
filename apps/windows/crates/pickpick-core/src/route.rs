@@ -1,6 +1,6 @@
-// version: 1.0
+// version: 1.1
 // author: wilbur
-// decription: 路由、弹窗阶段与会话标识核对
+// decription: 页面路由、分析历史与文件操作弹窗、会话标识核对
 
 //! 路由对齐 `appRoute.swift`。废纸篓弹窗是四个阶段：清单、确认、执行、结果。
 //!
@@ -63,6 +63,7 @@ pub enum AppDialog {
         operation_id: SessionId,
     },
     Recovery,
+    History,
 }
 
 impl AppDialog {
@@ -85,7 +86,7 @@ impl AppDialog {
             | Self::TrashConfirm { manifest_id, .. }
             | Self::TrashExecuting { manifest_id, .. }
             | Self::TrashResult { manifest_id, .. } => Some(*manifest_id),
-            Self::Shortcuts | Self::Template { .. } | Self::Recovery => None,
+            Self::Shortcuts | Self::Template { .. } | Self::Recovery | Self::History => None,
         }
     }
 }

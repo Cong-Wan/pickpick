@@ -1,6 +1,6 @@
-# version: 1.2
+# version: 1.3
 # author: wilbur
-# decription: Stage matched Release artifacts, verify GUI subsystem and bridge exports.
+# decription: 核对 Release 产物、图形子系统、分析指纹与桥接导出
 
 param([Parameter(Mandatory)][string]$Exe, [Parameter(Mandatory)][string]$NativeDir,
       [Parameter(Mandatory)][string]$Destination)
@@ -38,7 +38,8 @@ $bridgeImports = readImage '/dependents' $bridge
 $bridgeExports = readImage '/exports' $bridge
 if ($appImports -notmatch 'pickpick_bridge\.dll' -or $appImports -notmatch 'VCRUNTIME140\.dll' -or
     $bridgeImports -notmatch 'CONCRT140\.dll' -or $bridgeExports -notmatch 'pickpick_analyze_start' -or
-    $bridgeExports -notmatch 'pickpickAnalysisProgress' -or $bridgeExports -notmatch 'pickpick_analyze_poll' -or
+    $bridgeExports -notmatch 'pickpickAnalysisFingerprint' -or $bridgeExports -notmatch 'pickpickAnalysisProgress' -or
+    $bridgeExports -notmatch 'pickpick_analyze_poll' -or
     $bridgeExports -notmatch 'pickpick_raw_display_develop' -or $bridgeExports -notmatch 'pickpick_matcher_probe') {
     throw 'Invalid analysis bridge or MSVC runtime imports'
 }

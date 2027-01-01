@@ -6,6 +6,14 @@
 
 启动后将照片文件夹拖到首页，或按 `Ctrl+O` 选择文件夹。选择“预览照片”可以浏览和标记喜欢。选择“挑选照片”后，左侧按拍摄日期导航，右侧可逐张挑选正常照片或进入相似组对比。点击首页右下角的“原件恢复”可查看本机保存的记录，核对放回位置，再手动放回暂存的原件。
 
+## 分析历史
+
+首次完成“挑选照片”分析后，应用在本机保存该文件夹最近一次有效的分析结果。下次从首页右下角打开“分析历史”，选中文件夹并点击“挑选照片”，即可继续上次的挑选。也可以拖入原目录或按 `Ctrl+O`。列表按最近使用顺序显示 12 个文件夹，点击“路径”可查看完整位置。较早的目录仍可手动打开。
+
+应用每次重新导入都会扫描并复核原片。照片和分析配置一致时直接恢复日期分组、相似组、选中日期以及保留、喜欢和待删除标记。分组页左上角会显示上次分析时间。增减、替换照片或更改 JPG 与 RAW 的配对会触发重新分析，只有身份和版本均一致的照片保留原标记。点击分组页的“重新分析”可以主动重算，取消时返回原分组。
+
+记录位于 `%LOCALAPPDATA%\pickpick\analysis-history`。选片进度有改动时约每 2 秒写入一次，返回首页、切换文件夹和正常关闭窗口时保存余下改动。首次仅预览、示例图库和未成功完成的分析不会新增历史。重新打开待删除清单时需要重新勾选和确认。历史与原件保护、放回索引分别保存。详见[设计方案](../../docs/plan/analysisHistory.md)和[验收记录](../../docs/report/windowsAnalysisHistoryAcceptance.md)。
+
 ## 构建
 
 在 Windows x64 构建时需要 VS 2022 Build Tools 的 C++ 工具、Windows SDK、CMake、Ninja、NASM、CUDA Toolkit 13.5 和 Rust 1.101.0 MSVC。预先准备 Cargo 锁文件对应的离线缓存及[依赖源包](../../third_party/windows/README.md)。用 PowerShell 5.1 从仓库根目录运行。示例使用 PATH 中的 Rust。如需指定工具链，向各入口传入 `-RustBin <目录>`。脚本从自身位置定位仓库。构建机无需 NVIDIA 设备即可编译所有 CPU 和 CUDA 后端，但必须提供所列 Toolkit、JPEG、OpenCV、LibRaw、Exiv2 静态库和 MSVC 动态 CRT。
@@ -42,7 +50,7 @@
 
 ## 验证与文件保护
 
-`verify.ps1` 核对桥接和 CUDA 运行库摘要并运行 `clusteringCheck`、`rawDevelopCheck`、`abiCheck` 和 `folderCheck`，只使用生成样本。CUDA 不可用时原生检查报告跳过 CUDA 对照。额外显式传入 `-ShellCopies` 才会调用 `trash_drill --shell` 执行真实 Shell 副本回收和放回。此入口独立创建 `.tmp/trashDrill` 下的随机目录和索引。子进程放回校验目录身份与日志摘要。禁止拿真实索引运行验收。
+`verify.ps1` 核对桥接和 CUDA 运行库摘要并运行 `clusteringCheck`、`rawDevelopCheck`、`abiCheck`、`folderCheck` 和 `analysisHistoryCheck`。分析历史检查在 `.tmp/` 下使用生成的照片、独立子进程和隔离的用户目录，覆盖切换、重启、选片进度、记录损坏和配对变化。CUDA 不可用时原生检查报告跳过 CUDA 对照。额外显式传入 `-ShellCopies` 才会调用 `trash_drill --shell` 执行真实 Shell 副本回收和放回。此入口独立创建 `.tmp/trashDrill` 下的随机目录和索引。子进程放回校验目录身份与日志摘要。禁止拿真实索引运行验收。
 
 正式应用打开“原件恢复”时读取 `%LOCALAPPDATA%\pickpick\protect-index`。启动时直接显示首页。同卷 `pickpick-protect` 目录保存待放回的原件。清单确认时回收的是副本，应用放回取回原件。根目录替换拒绝场景会保留待放回的隔离记录。不要将保护目录、索引或验收副本纳入构建清理。详见 [P0 验收](../../docs/report/windowsP0Acceptance.md)。
 

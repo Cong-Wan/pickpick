@@ -1,6 +1,6 @@
-// version: 1.3
+// version: 1.4
 // author: wilbur
-// decription: 把照片清单交给 similarityCore 并按错误码 1 到 6 返回，RAW 显影失败时清空输出元数据，显示与解码共用进程许可，发布候选精比较进度
+// decription: 分析请求与结果、当前算法和检索配置指纹、RAW 显影及进度查询
 
 #include "c_api.h"
 
@@ -11,6 +11,7 @@
 #include "utf8Prefix.h"
 #include "win_image_source.h"
 
+#include "similarityCore/analysisConfig.h"
 #include "similarityCore/similarityAnalyzer.h"
 
 #ifndef WIN32_LEAN_AND_MEAN
@@ -677,6 +678,20 @@ int pickpick_result_copy_failure(const pickpick_analyze_handle* handle, int day,
     const int idCode = copyText(failures[static_cast<std::size_t>(index)].photoId, photo_id, photo_id_capacity);
     const int reasonCode = copyText(failures[static_cast<std::size_t>(index)].reason, reason, reason_capacity);
     return idCode != 0 ? idCode : reasonCode;
+}
+
+int pickpickAnalysisFingerprint(char* buffer, std::size_t capacity) {
+    try {
+        const auto config = pickpick::win::coreDefaultConfig();
+        const auto matcher = pickpick::win::environmentUtf8(L"PICKPICK_MATCHER");
+        const auto raw = pickpick::win::environmentUtf8(L"PICKPICK_RAW");
+        const auto fingerprint = pickpick::similarity::configFingerprint(config) + ":" +
+            pickpick::similarity::retrievalFingerprint(config) + ":" +
+            (matcher.empty() ? "auto" : matcher) + ":" + (raw.empty() ? "auto" : raw);
+        return copyText(fingerprint, buffer, capacity);
+    } catch (...) {
+        return 6;
+    }
 }
 
 int pickpick_result_copy_fingerprint(const pickpick_analyze_handle* handle, int which, char* buffer, std::size_t capacity) {

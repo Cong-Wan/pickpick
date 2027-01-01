@@ -1,6 +1,6 @@
-# version: 1.0
+# version: 1.1
 # author: wilbur
-# decription: Run native checks on generated samples. Shell operations require an explicit switch.
+# decription: Check the native libraries and cross-process analysis history using generated samples.
 
 param([ValidateSet('Release','Debug')][string]$Configuration='Release',
       [string]$DependencyRoot, [string]$BuildRoot, [string]$RustBin, [string]$CudaRoot,
@@ -27,6 +27,11 @@ foreach ($name in 'a','b') { Copy-Item -LiteralPath "$($fixtures[0])\large.jpg" 
 $result = invokeChecked "$native\folderCheck.exe" @($album) | Tee-Object "$logs\folder-$Configuration.log"
 $result
 if (!($result -match 'a b |b a ')) { throw 'Expected a group containing both copies' }
+$historyArgs = @('run','--locked','--offline','--manifest-path',"$platformRoot\Cargo.toml",'-p','pickpick-ui','--example','analysisHistoryCheck')
+if ($Configuration -eq 'Release') { $historyArgs += '--release' }
+if ($Target) { $historyArgs += @('--target',$Target) }
+$env:PATH = "$bin;$env:PATH"
+invokeChecked cargo ($historyArgs + @('--',"$($fixtures[0])\large.jpg")) | Tee-Object "$logs\history-$Configuration.log"
 if ($ShellCopies) {
     invokeChecked "$bin\trash_drill.exe" @('--shell')
 }

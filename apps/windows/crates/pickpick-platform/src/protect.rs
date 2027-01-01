@@ -1,6 +1,6 @@
-// version: 1.2
+// version: 1.3
 // author: wilbur
-// decription: 副本回收、暂存原件与手动恢复记录
+// decription: 副本回收、暂存原件与手动恢复记录（支持 exFAT 文件身份）
 
 //! 只把同卷副本交给 Shell。回收凭据核实并落盘后，才用已持有的原件句柄
 //! 同卷、禁止覆盖地移入保护目录。应用放回只归位这份暂存原件。
@@ -33,9 +33,9 @@ use windows_sys::Win32::Storage::FileSystem::{
     GetFinalPathNameByHandleW, GetVolumeInformationW, GetVolumePathNamesForVolumeNameW, MoveFileExW, ReadFile,
     SetFileInformationByHandle, SetFilePointerEx, WriteFile, CREATE_NEW, FILE_ATTRIBUTE_NORMAL,
     FILE_ATTRIBUTE_REPARSE_POINT, FILE_BASIC_INFO, FILE_BEGIN, FILE_FLAG_BACKUP_SEMANTICS,
-    FILE_FLAG_OPEN_REPARSE_POINT, FILE_FLAG_WRITE_THROUGH, FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_ID_INFO,
+    FILE_FLAG_OPEN_REPARSE_POINT, FILE_FLAG_WRITE_THROUGH, FILE_GENERIC_READ, FILE_GENERIC_WRITE,
     FILE_RENAME_INFO, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_STANDARD_INFO, FILE_WRITE_DATA, MOVEFILE_REPLACE_EXISTING,
-    MOVEFILE_WRITE_THROUGH, OPEN_EXISTING, DELETE, FileBasicInfo, FileIdInfo, FileRenameInfo, FileRenameInfoEx,
+    MOVEFILE_WRITE_THROUGH, OPEN_EXISTING, DELETE, FileBasicInfo, FileRenameInfo, FileRenameInfoEx,
     FileStandardInfo,
 };
 use windows_sys::Win32::System::Registry::{RegGetValueW, HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, RRF_RT_REG_DWORD};
@@ -44,7 +44,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
 use pickpick_rules::{post_delete_succeeded, TSF_DELETE_RECYCLE_IF_POSSIBLE};
 
-use crate::identity::{DirectoryIdentity, FileIdentity};
+use crate::identity::{readFileIdentity, DirectoryIdentity, FileIdentity};
 use crate::shell_trash::{shell_recycle_verified_copy, CopyExpectation, ShellCopyOutcome};
 use crate::time::filetime_to_instant;
 
@@ -1142,10 +1142,10 @@ struct Facts {
 fn facts(handle: HANDLE) -> Result<Facts, u32> {
     let basic = info::<FILE_BASIC_INFO>(handle, FileBasicInfo)?;
     let standard = info::<FILE_STANDARD_INFO>(handle, FileStandardInfo)?;
-    let id = info::<FILE_ID_INFO>(handle, FileIdInfo)?;
+    let identity = readFileIdentity(handle)?;
     Ok(Facts {
-        volume: id.VolumeSerialNumber,
-        file_id: u128::from_le_bytes(id.FileId.Identifier),
+        volume: identity.volume_serial,
+        file_id: identity.file_id,
         size: u64::try_from(standard.EndOfFile).unwrap_or(0),
         links: standard.NumberOfLinks,
         reparse: basic.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0,

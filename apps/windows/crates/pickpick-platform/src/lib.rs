@@ -1,6 +1,6 @@
-// version: 1.1
+// version: 1.2
 // author: wilbur
-// decription: Windows 扫描、拍摄时间、回收站与原件恢复
+// decription: Windows 图库扫描、分析历史、拍摄时间、回收站与原件恢复
 
 //! 顶层扫描、7 级拍摄时间和回收站。
 //!
@@ -9,6 +9,7 @@
 
 mod dialog;
 mod failure;
+mod history;
 mod identity;
 mod protect;
 mod scan;
@@ -18,6 +19,10 @@ mod trash;
 
 pub use dialog::{pick_folder, system_folder_dialog, FolderPicker};
 pub use failure::{ChangeScope, InputChange, PlatformError};
+pub use history::{
+    historyDir, loadHistoryIndex, loadProgressHistory, loadSnapshotHistory, localTimeLabel, manifestFingerprint,
+    rememberAnalysis, storeProgressHistory, storeSnapshotHistory,
+};
 pub use identity::{content_version, file_version, DirectoryIdentity, FileIdentity};
 pub use scan::{
     classify_entry, import_folder, probe_image_child, probe_trash_child, refresh_directory, scan_directory, verify_against, verify_library,

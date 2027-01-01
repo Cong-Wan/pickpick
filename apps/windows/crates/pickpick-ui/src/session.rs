@@ -1,6 +1,6 @@
-// version: 1.1
+// version: 1.2
 // author: wilbur
-// decription: 七类页面的会话状态机与手动恢复入口
+// decription: 页面会话状态机、图库分析历史与原件恢复入口
 
 //! 按键先交给 `map_key` 和 `PressCommit`，再调用选片事务。
 //! 这里不自己判断 A、D、方向键代表哪一个决定。
@@ -38,6 +38,8 @@ use crate::theme::{Metrics, INITIAL_WIDTH, INITIAL_HEIGHT};
 #[path = "thumbnail.rs"]
 pub(crate) mod thumbnail;
 use thumbnail::{Thumbnail, ThumbnailCache, ThumbnailKey, THUMBNAIL_LONG_EDGE};
+#[path = "history.rs"]
+mod history;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ControlId {
@@ -91,6 +93,9 @@ pub enum ControlId {
     TrashRestore,
     TrashDismiss,
     ShowAllPhotos,
+    HistoryOpen,
+    HistoryEntry(String),
+    Reanalyze,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -398,6 +403,7 @@ pub struct Shell {
     residual_ids: BTreeSet<String>,
     armed: Option<ArmedPointer>,
     pub(crate) work_cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    pub(crate) history: history::HistoryState,
     pub(crate) before_operation: Option<Box<dyn Fn(&Shell) -> bool>>,
 }
 
@@ -475,6 +481,7 @@ impl Shell {
             armed: None,
             work_cancel: None,
             before_operation: None,
+            history: history::HistoryState::default(),
         }
     }
 
@@ -520,6 +527,8 @@ impl Shell {
             &mut self.full_offset
         } else if matches!(self.dialog, Some(AppDialog::Mode(_))) {
             &mut self.mode_offset
+        } else if matches!(self.dialog, Some(AppDialog::History)) {
+            &mut self.history.offset
         } else if matches!(self.dialog, Some(AppDialog::Shortcuts | AppDialog::Recovery)) {
             return;
         } else if let Some(trash) = &mut self.trash {
@@ -551,6 +560,7 @@ impl Shell {
     }
 
     pub fn close_window(&mut self) {
+        self.writeProgressHistory();
         self.stop_analysis();
         self.dialog = None;
         self.candidate = None;
@@ -646,6 +656,7 @@ impl Shell {
             self.selected_day = Some(day);
             self.group_focus = None;
             self.reveal_group_focus();
+            self.markProgressDirty();
         }
     }
 
@@ -761,7 +772,7 @@ impl Shell {
             self.notice = Some(DROP_FOLDER.to_string());
             return;
         }
-        self.import_path(&paths[0]);
+        self.import_path(&paths[0], false);
     }
 
     pub fn complete_folder_pick(&mut self) {
@@ -769,7 +780,7 @@ impl Shell {
             return;
         }
         match system_folder_dialog() {
-            Ok(Some(path)) if !self.cancel_requested() => self.import_path(&path),
+            Ok(Some(path)) if !self.cancel_requested() => self.import_path(&path, false),
             Ok(Some(_)) => {}
             Ok(None) => {}
             Err(error) => self.notice = Some(error.message),
@@ -915,9 +926,10 @@ impl Shell {
         self.import_progress = None;
     }
 
-    fn import_path(&mut self, path: &std::path::Path) {
+    #[allow(non_snake_case)]
+    fn import_path(&mut self, path: &std::path::Path, fromHistory: bool) {
         let folder = path.file_name().unwrap_or(path.as_os_str()).to_string_lossy().into_owned();
-        self.begin_import_work(folder, "正在读取文件夹", None);
+        self.begin_import_work(folder.clone(), "正在读取文件夹", None);
         let mut options = ScanOptions::with_zone(ImportZone::capture());
         options.cancel = self.work_cancel.clone();
         let scanned = scan_directory_with_progress(path, &options, |done, total| {
@@ -953,7 +965,9 @@ impl Shell {
                 }
             }
             Err(error) => {
-                self.notice = Some(if error.code == 2 {
+                self.notice = Some(if fromHistory {
+                    crate::copy::historyUnavailable(&folder)
+                } else if error.code == 2 {
                     error.message
                 } else {
                     DROP_UNREADABLE.to_string()
@@ -983,7 +997,7 @@ impl Shell {
         if self.sheet_open() {
             return matches!(id, ControlId::CancelDialog | ControlId::TrashScroll(_));
         }
-        if self.library_stale.is_some() && self.dialog.is_none() && !matches!(id, ControlId::Reimport | ControlId::OpenFolder | ControlId::ReconcileLibrary | ControlId::Help | ControlId::Sample(_) | ControlId::TrashShowFull(_)) {
+        if self.library_stale.is_some() && self.dialog.is_none() && !matches!(id, ControlId::Reimport | ControlId::OpenFolder | ControlId::ReconcileLibrary | ControlId::Help | ControlId::Sample(_) | ControlId::TrashShowFull(_) | ControlId::HistoryOpen | ControlId::HistoryEntry(_)) {
             return false;
         }
         match &self.dialog {
@@ -1014,6 +1028,7 @@ impl Shell {
                 ControlId::TrashRestore | ControlId::TrashOpenProtect | ControlId::TrashScroll(_) | ControlId::TrashDismiss | ControlId::ReconcileLibrary
             ),
             Some(AppDialog::Recovery) => matches!(id, ControlId::CancelDialog | ControlId::Records | ControlId::TrashShowFull(_) | ControlId::TrashRetry { .. }),
+            Some(AppDialog::History) => matches!(id, ControlId::CancelDialog | ControlId::HistoryEntry(_) | ControlId::TrashScroll(_) | ControlId::TrashShowFull(_)),
         }
     }
 
@@ -1024,6 +1039,9 @@ impl Shell {
         match id {
             ControlId::OpenFolder => self.effect = ShellEffect::PickFolder,
             ControlId::Recovery => self.load_recovery(),
+            ControlId::HistoryOpen => self.openHistory(),
+            ControlId::HistoryEntry(id) => self.importHistoryEntry(&id),
+            ControlId::Reanalyze => self.reanalyze(),
             ControlId::Records => {
                 if self.dialog != Some(AppDialog::Recovery) { return; }
                 let records = pickpick_platform::reconcile_lines();
@@ -1078,6 +1096,7 @@ impl Shell {
                         self.viewer.index = Some(index);
                         self.canvas.fit();
                         self.sync_slots();
+                        self.markProgressDirty();
                     }
                 }
             }
@@ -1096,6 +1115,7 @@ impl Shell {
             ControlId::TrashClear(photo_id) => {
                 self.reviews.clear_delete_mark(&photo_id);
                 self.rebuild_trash();
+                self.markProgressDirty();
             }
             ControlId::TrashClearSelected => {
                 let ids: Vec<String> = self
@@ -1105,6 +1125,7 @@ impl Shell {
                     .unwrap_or_default();
                 self.reviews.clear_selected_delete_marks(&ids);
                 self.rebuild_trash();
+                self.markProgressDirty();
             }
             ControlId::TrashConfirmRequest => self.trash_confirm(),
             ControlId::TrashExecute(operation_id) => self.trash_execute(operation_id),
@@ -1127,6 +1148,7 @@ impl Shell {
             ControlId::ShowAllPhotos => {
                 set_favorites_only(false, &self.preview_order(), &mut self.viewer, &self.reviews);
                 self.sync_slots();
+                self.markProgressDirty();
             }
         }
     }
@@ -1255,7 +1277,9 @@ impl Shell {
         let Some(manifest) = self.candidate.take() else {
             return false;
         };
+        self.writeProgressHistory();
         self.revision = self.next_id();
+        self.request_id = None;
         self.reviews = ReviewBook::default();
         self.snapshot = None;
         self.selected_day = None;
@@ -1286,6 +1310,7 @@ impl Shell {
         if self.is_sample() {
             self.imported = None;
         }
+        self.restoreProgressHistory();
         true
     }
 
@@ -1306,8 +1331,17 @@ impl Shell {
             self.publish_sample();
             return;
         }
-        self.stop_analysis();
         self.slots.iter_mut().for_each(TextureSlot::invalidate);
+        match self.restoreFromHistory() {
+            Ok(true) => {}
+            Ok(false) => self.startNewAnalysis(),
+            Err(message) => self.fail_analysis(message),
+        }
+    }
+
+    #[allow(non_snake_case)]
+    fn startNewAnalysis(&mut self) {
+        self.stop_analysis();
         self.analysis_started = Some(std::time::Instant::now());
         self.analysis_days = 0;
         self.batches = 0;
@@ -1336,6 +1370,8 @@ impl Shell {
         if input_changed {
             self.snapshot = None;
             self.slots = [TextureSlot::default(), TextureSlot::default()];
+        } else if let Some(snapshot) = &self.snapshot {
+            self.request_id = Some(snapshot.request_id);
         }
         self.route = AppRoute::Failure;
         self.failure = Some(FailureState { message, input_changed });
@@ -1384,16 +1420,24 @@ impl Shell {
         }
         let request = request_for(&manifest, request_id, self.revision);
         let library = accepted(&manifest, self.revision);
-        let mut current = self.snapshot.clone().unwrap_or_else(|| snapshot.clone());
-        if let Err(message) = publish_if_valid(&mut current, snapshot, &request, &library, GroupingSource::Similarity) {
+        if let Err(message) = pickpick_core::validate_snapshot(&snapshot, &request, &library, GroupingSource::Similarity) {
             self.fail_analysis(message);
             return;
         }
-        self.snapshot = Some(current);
+        self.publishAnalysis(snapshot);
+        self.saveSnapshotHistory();
+    }
+
+    #[allow(non_snake_case)]
+    fn publishAnalysis(&mut self, snapshot: GroupingSnapshot) {
+        self.reconcileHistory(&snapshot);
+        self.request_id = Some(snapshot.request_id);
+        self.snapshot = Some(snapshot);
         self.route = AppRoute::Groups;
-        if self.selected_day.is_none() {
-            self.selected_day = self.snapshot.as_ref().and_then(|item| item.days.first().map(|day| day.day_key.clone()));
-        }
+        self.failure = None;
+        self.dialog = None;
+        self.keep_selected_day();
+        self.reveal_group_focus();
     }
 
     fn publish_sample(&mut self) {
@@ -1574,6 +1618,7 @@ impl Shell {
             self.route = AppRoute::Buffer;
         }
         self.sync_slots();
+        self.markProgressDirty();
     }
 
     fn undo(&mut self) {
@@ -1593,6 +1638,7 @@ impl Shell {
         }
         self.canvas.fit();
         self.sync_slots();
+        self.markProgressDirty();
     }
 
     fn toggle_like(&mut self) {
@@ -1605,6 +1651,7 @@ impl Shell {
         let order = self.preview_order();
         toggle_like_with_viewer(&id, &order, &mut self.viewer, &mut self.reviews);
         self.sync_slots();
+        self.markProgressDirty();
     }
 
     fn toggle_favorites(&mut self) {
@@ -1614,6 +1661,7 @@ impl Shell {
         let order = self.preview_order();
         set_favorites_only(!self.viewer.favorites_only, &order, &mut self.viewer, &self.reviews);
         self.sync_slots();
+        self.markProgressDirty();
     }
 
     fn move_photo(&mut self, delta: i32) {
@@ -1635,6 +1683,7 @@ impl Shell {
         self.viewer.index = Some(next);
         self.canvas.fit();
         self.sync_slots();
+        self.markProgressDirty();
     }
 
     fn rotate(&mut self, degrees: i32) {
@@ -1688,7 +1737,10 @@ impl Shell {
                 self.route = AppRoute::Groups;
                 self.dialog = None;
             }
-            AppRoute::Groups | AppRoute::Preview => self.route = AppRoute::Home,
+            AppRoute::Groups | AppRoute::Preview => {
+                self.writeProgressHistory();
+                self.route = AppRoute::Home;
+            }
             AppRoute::Failure => {
                 self.failure = None;
                 if self.restore_pick && self.snapshot.is_some() {
@@ -1718,6 +1770,11 @@ impl Shell {
         if self.route == AppRoute::Analysis || self.busy {
             self.stop_analysis();
             self.busy = false;
+            if let Some(snapshot) = &self.snapshot {
+                self.request_id = Some(snapshot.request_id);
+                self.route = AppRoute::Groups;
+                return;
+            }
             self.request_id = None;
             self.route = AppRoute::Home;
             self.open_current_mode();
@@ -1773,7 +1830,7 @@ impl Shell {
             self.publish_sample();
             return;
         }
-        self.enter_pick();
+        self.startNewAnalysis();
     }
 
     fn open_current_mode(&mut self) {
@@ -2518,6 +2575,7 @@ impl Shell {
     }
 
     fn invalidate_disk_view(&mut self, message: String) {
+        self.resetLibraryHistory();
         self.cancel_pointer();
         self.confirm = None;
         self.stop_analysis();
@@ -2634,6 +2692,7 @@ impl Shell {
         self.reviews = reviews;
         self.revision = revision;
         self.imported = Some(ImportedFolder { folder: pre.imported.folder.clone(), root: scanned.root, sources: scanned.sources, zone: pre.imported.zone });
+        self.refreshHistoryManifest();
         self.library_stale = None;
         self.failure = None;
         self.route = AppRoute::Groups;
@@ -2735,6 +2794,7 @@ impl Shell {
                 operation_id: operation_id.0.to_string(),
             },
             AppDialog::Recovery => DialogKind::Recovery,
+            AppDialog::History => DialogKind::History,
         })
     }
 
